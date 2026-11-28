@@ -2,9 +2,9 @@
 
 [Leer en Español](./README.es.md)
 
-**A 5-layer evolving memory harness for AI coding agents — built on pure Python stdlib, SQLite FTS5, local Ollama embeddings, deterministic output validators, and lifecycle hooks.**
+**A 5-layer evolving memory harness for AI coding agents (`v0.3.0`): pure Python stdlib, physically isolated SQLite FTS5 databases with prefix matching and forgetting-curve decay, 2-step progressive disclosure, atomic Layer 5 task guidance, episodic cards, drift detection, fail-closed 8-tool MCP server, and Style Compliance Validator.**
 
-Named after *57 Mnemosyne* (asteroid and Titaness of memory), **Project Mnemosine** is designed as a core star inside a modular **Constellation** of local-first AI developer tools. Instead of cramming bloated prompts into every chat or letting models overwrite sensitive context, Mnemosine keeps raw knowledge lossless, retrieves only what the current turn needs, and prevents regressions across generations.
+Named after *57 Mnemosyne* (asteroid and Titaness of memory), **Project Mnemosine** is designed as a core star inside a modular **Constellation** of developer agent tools. Instead of stuffing bloated prompts into every chat or letting models overwrite sensitive context, Mnemosine keeps raw knowledge lossless, retrieves only what the current turn needs, and prevents regressions across generations.
 
 ---
 
@@ -13,9 +13,9 @@ Named after *57 Mnemosyne* (asteroid and Titaness of memory), **Project Mnemosin
 Stateless coding agents suffer from three recurring failures:
 1. **Lossy summarization:** Compressing rich project notes or writing samples into tiny summaries destroys nuance and style.
 2. **Instruction drift:** Writing "always remember X" inside Markdown files fails silently whenever the model ignores the rule.
-3. **Privacy leakage:** Keeping personal notes, work context, and technical specs in one flat vector store mixes unrelated data into normal queries.
+3. **Privacy leakage:** Keeping personal notes, work context, and technical specs in one flat store mixes unrelated data, and prompt-only tool restrictions fail when write paths or MCP clients bypass read filters.
 
-Mnemosine solves these with **lossless chunk retrieval**, **hard compartment isolation**, **deterministic code gates**, and an **offline evolutionary loop**.
+Mnemosine solves these with **lossless chunk retrieval**, **physical database isolation**, **deterministic code gates**, **secret scrubbing**, and a **cloud-first evolutionary loop**.
 
 ---
 
@@ -23,32 +23,35 @@ Mnemosine solves these with **lossless chunk retrieval**, **hard compartment iso
 
 ```mermaid
 flowchart TD
-    L1["L1: Lightweight Router<br/>Compact index + compartment triggers"] --> L2
-    L2["L2: Lossless Hybrid Engine<br/>SQLite WAL + FTS5 + nomic-embed-text"] --> L3
-    L3["L3: Style & Output Gates<br/>Golden samples + OOXML/Java validators + hooks"] --> L4
-    L4["L4: Offline Consolidator<br/>Local LLM mines user corrections to staging inbox"] --> L5
-    L5["L5: Evolutionary Loop<br/>Antibodies registry + DPO dataset + Benchmark"] --> L2
+    L1["L1: Lightweight Router (Compact index + compartment triggers)"] --> L2
+    L2["L2: Lossless Hybrid Engine (SQLite WAL + FTS5 + Physical Personal DB)"] --> L3
+    L3["L3: Style Compliance Validator & Hooks (Samples + OOXML/Java + Reflexes)"] --> L4
+    L4["L4: Cloud-First Consolidator (User-only filter + untrusted delimiters)"] --> L5
+    L5["L5: Evolutionary Loop (Antibodies registry + DPO dataset + Benchmark)"] --> L2
 ```
 
 ### Layer Breakdown
-- **L1 (Lightweight Router):** Keeps startup context small while routing agents to exact compartments and progressive skills.
-- **L2 (Lossless Hybrid Engine):** Indexes Markdown and JSONL files by section headers with SHA-256 incremental updates. Combines `SQLite FTS5` BM25 with L2-normalized local `nomic-embed-text` vectors (automatically falling back to pure FTS5 if Ollama is offline).
-- **L3 (Style & Deterministic Gates):** Enforces style rules and output quality via zero-dependency validators (`.docx`, `.pptx` font size `>= 16 pt`, `.java` Allman braces, AI-footprint regexes) and runtime lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse`).
-- **L4 (Offline Consolidator):** Uses a local Ollama model (`qwen3.8:9b`, `think=False`) to extract candidate facts, preference diffs, and failure modes from session logs into a staging inbox without mutating baseline profiles.
-- **L5 (Evolutionary Loop):** Converts real mistakes into regression-proof **antibodies**, stores `[rejected -> approved]` pairs in `dataset.jsonl` for few-shot or LoRA distillation, and gates every change with `benchmark.py`.
+- **L1 (Lightweight Router):** Keeps startup context small while routing agents to exact compartments, operational cognitive preferences (`cognitive-profile.md`), and progressive skills.
+- **L2 (Lossless Hybrid Engine):** Indexes Markdown (including atomic row-by-row `antibodies.md` splitting) and JSONL by section headers with SHA-256 incremental updates, exact per-chunk line ranges, and 4 memory scopes (`one_off`, `recurring`, `global_rule`, `contextual_exception`). Runs pure `SQLite FTS5` with prefix wildcard `*` matching (`len >= 4`), `one_off` half-life forgetting decay, active reuse reinforcement, `max_per_file=2` deduplication, and `search_index` -> `get_details` 2-step progressive disclosure, while physically isolating `personal` in `mnemosine_personal.db` and scrubbing secrets on every write.
+- **L3 (Style Compliance Validator & Hooks):** Enforces deterministic rules via zero-dependency validators (`.docx` body + headers/footers, `.pptx` font size `>= 16 pt`, `.java` Allman braces ignoring `/* ... */` multiline comments, style blacklists) and runtime lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse`).
+- **L4 (Cloud-First Consolidator & Decay):** Strictly filters user turns (`user`/`human` only, never assistant/tool messages), wraps text in `<UNTRUSTED_TRANSCRIPT_DATA>` delimiters, validates strict JSON schemas, routes accepted entries to compartment inboxes via `--extract-only` / `--apply-json`, and runs `--decay` / `--days 60` to archive expired `one_off` entries and flag repeated patterns for promotion.
+- **L5 (Evolutionary Loop & Episodic Cards):** Converts real mistakes into atomic row-level **antibodies**, accumulates `[rejected -> approved]` pairs in `dpo_dataset.jsonl`, injects bounded task-specific rules via `get_task_guidance` (weighted by feedback utility `[0.3, 2.0]`), records 5-field technical **Episodic Cards**, audits stale paths with `drift_scan`, and gates changes with `benchmark.py` (`Gen 3`).
 
 ---
 
-## Compartmentalized Memory & Hard Isolation
+## Physical Compartment Isolation & Fail-Closed MCP
 
-| Compartment | Purpose | Default Search (`search_memory`) |
+| Compartment | Purpose | Storage & Default MCP Access |
 |---|---|---|
-| `style` | Voice samples, writing blacklists, slide typography diffs | Included |
-| `technical` | Architecture notes, antibodies registry, DPO pairs, staging inbox | Included |
-| `academic` | Coursework notes, formatting rules, subject constraints | Included |
-| `personal` | Private profiles, cognitive preferences, sensitive records | **Blocked (`include_personal=False`)** |
+| `style` | Voice samples, writing blacklists, style diffs | `mnemosine.db` (Read/Write enabled) |
+| `technical` | Architecture notes, antibodies registry, DPO pairs, inbox | `mnemosine.db` (Read/Write enabled) |
+| `academic` | Coursework notes, formatting rules, subject constraints | `mnemosine.db` (Read/Write enabled) |
+| `personal` | Private profiles, cognitive preferences, sensitive records | `mnemosine_personal.db` (**Blocked: Read=0, Write=0**) |
 
-The `personal` compartment is enforced at both the API and SQL query level: ordinary searches return zero results from `personal` even if the caller passes `compartments=["personal"]`. Only an explicit `query_personal_profile` call (`include_personal=True`) can access it.
+Both read and write paths enforce physical separation:
+- `search_memory` never opens `mnemosine_personal.db` and rejects `personal` even if requested.
+- `save_fact` routes each compartment to its own inbox (`inbox_by_compartment`), blocks antibodies in `personal`, redacts keys/tokens (`sk-`, `ghp_`, `AIza`, `Bearer`, PEM blocks, URL credentials), and verifies `classify_compartment()` matches before writing.
+- `query_personal_profile` and personal `save_fact` calls are **fail-closed by default** at the MCP server level unless explicitly enabled with `MNEMOSINE_ALLOW_PERSONAL_READ=1` / `--allow-personal-read` and `MNEMOSINE_ALLOW_PERSONAL_WRITE=1` / `--allow-personal-write`.
 
 ---
 
@@ -56,7 +59,7 @@ The `personal` compartment is enforced at both the API and SQL query level: ordi
 
 ### Requirements
 - **Python 3.10+** (zero `pip` dependencies; standard library only)
-- **Optional:** [Ollama](https://ollama.com) running locally with `nomic-embed-text:latest` (for semantic embeddings) and `qwen3.8:9b` (for offline L4 consolidation)
+- **Optional:** Cloud OpenAI-compatible endpoint (via `MNEMOSINE_CONSOLIDATOR_API_URL` / `MNEMOSINE_CONSOLIDATOR_MODEL`) or local Ollama if opted in explicitly
 
 ### 1. Clone and Run the Benchmark
 ```bash
@@ -68,17 +71,27 @@ python src/mnemosine/benchmark.py
 ### 2. CLI Usage
 Copy `mnemosine.config.example.json` to `mnemosine.config.json` and point `memory_dir` to your workspace notes:
 ```bash
-# Index memory directory
+# Index memory directory into separated public and personal FTS5 DBs
 python src/mnemosine/engine.py index
 
-# Hybrid search (public compartments only)
-python src/mnemosine/engine.py search "SQLite WAL embeddings"
+# Search public compartments (zero GPU, FTS5 prefix BM25)
+python src/mnemosine/engine.py search "SQLite WAL FTS5"
 
-# Validate deliverables (text, .docx, .pptx >= 16 pt, .java Allman)
+# 2-step Progressive Disclosure (compact index first, lossless details by ID)
+python src/mnemosine/engine.py search-index "writing style typography" --top-k 5
+python src/mnemosine/engine.py details 1 2 --max-tokens 1200
+
+# Active Layer 5 guidance, 5-field Episodic Cards, and broken-path drift audit
+python src/mnemosine/engine.py guidance "pptx slide typography 16 pt"
+python src/mnemosine/engine.py drift
+
+# Validate deliverables (text, .docx body + headers, .pptx >= 16 pt, .java Allman)
 python src/mnemosine/validator.py path/to/slides.pptx
 
-# Consolidate session logs offline into staging inbox
-python src/mnemosine/consolidator.py --text "User: good draft, but remove em-dashes" --dry-run
+# Extract user-only delimited payload, apply validated JSON, or run inbox decay check
+python src/mnemosine/consolidator.py --text "good draft, but remove em-dashes" --extract-only
+python src/mnemosine/consolidator.py --apply-json '{"new_facts":[{"compartment":"style","project":"docs","fact":"avoid em-dashes","scope":"global_rule"}],"dpo_pairs":[],"antibodies":[]}' --dry-run
+python src/mnemosine/consolidator.py --decay --days 60 --dry-run
 ```
 
 ### 3. Connect as an MCP Server (Antigravity / OpenCode / Claude Code)
@@ -88,35 +101,44 @@ Add `mnemosine` to your MCP config (`mcp_config.json` or `opencode.jsonc`):
   "mcpServers": {
     "mnemosine": {
       "command": "python",
-      "args": ["/absolute/path/to/project-mnemosine/src/mnemosine/mcp_server.py"]
+      "args": ["/absolute/path/to/project-mnemosine/src/mnemosine/mcp_server.py"],
+      "env": {
+        "MNEMOSINE_ALLOW_PERSONAL_READ": "0",
+        "MNEMOSINE_ALLOW_PERSONAL_WRITE": "0"
+      }
     }
   }
 }
 ```
-Exposed tools: `search_memory`, `query_personal_profile`, `save_fact`, and `log_dpo_pair`.
+Exposed tools (`8`): `search_memory`, `search_index`, `get_details`, `get_task_guidance`, `query_personal_profile`, `save_fact`, `log_dpo_pair`, and `save_episode`.
 
 ### 4. Lifecycle Hooks & Skills
-Copy `templates/hooks/hooks.example.json` and `templates/hooks/*.py` into `.agents/` (plus `templates/skills/*` into `.agents/skills/`) to enable automatic startup task injection, destructive command gating, and post-write validation.
+Copy `templates/hooks/hooks.example.json` and `templates/hooks/*.py` into `.agents/` (plus `templates/skills/*` into `.agents/skills/`) to enable automatic startup task injection across public inboxes, destructive command gating, and post-write validation.
 
 ---
 
-## Verified Benchmark Results (`Gen 1`)
+## Verified Benchmark Results (`Gen 3 / V4.3`)
 
-Measured on `examples/` with Python 3.14 + SQLite FTS5 + `nomic-embed-text:latest` (`7` files, `23` chunks, `23/23` embeddings):
+Measured in isolated temporary directories on `examples/` with Python 3.14 + pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`):
 
 | Suite | Scope | Result |
 |---|---|---|
-| **Suite A** | Top-3 hybrid retrieval precision across `style`, `technical`, `academic` | `4/4` (`100%`) |
-| **Suite B** | Hard isolation of `personal` compartment (`3` trap queries + `1` explicit) | `0` leaks (`PASS`) |
-| **Suite C** | Deterministic validators (clean prose, AI footprints, Java K&R vs Allman) | `3/3` (`PASS`) |
-| **Suite D** | MCP `stdio` JSON-RPC (`initialize`, `tools/list`, `tools/call`) | `3/3` (`PASS`) |
-| **Suite E** | Lifecycle hook templates (`SessionStart`, `PreToolUse`, `PostToolUse`) | `3/3` (`PASS`) |
+| **Suite A** | Pure FTS5 retrieval (10 queries), `MRR`, `max_per_file=2`, contradiction/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `3.96 ms` avg) |
+| **Suite B** | Physical read + write isolation, secret scrubbing, and `scope` persistence | `0` personal rows in public DB, `0` leaks (`PASS`) |
+| **Suite C** | Style Compliance Validator (prose, Java `/* ... */`, `.docx` headers, V4.3 fixtures) | `7/7` (`PASS`) |
+| **Suite D** | Progressive Disclosure token reduction (`search_index` vs full `search_memory`, top-5) | `66.3%` savings (`214` vs `636` est. tokens, `PASS`) |
+| **Suite E** | 8-tool fail-closed MCP, zero ID collision, consolidator `--decay`, and hooks | `8/8` (`PASS`) |
+| **Suite F** | Synthetic + repo `drift_scan`, atomic L5 task guidance (`ANT-003`), utility clamp | `4/4` (`7` scanned, `0` broken, L5 `96` tokens, `PASS`) |
 
 ---
 
 ## Inspiration & Credits
 
-- **[rsc-harness](https://github.com/ericrisco/rsc-harness)** by Eric Risco de la Torre — inspired the use of deterministic runtime **reflexes (lifecycle hooks)**, single-source config synchronization, and **progressive skill loading** rather than relying solely on passive prompt instructions.
+- **[rsc-harness](https://github.com/ericrisco/rsc-harness)** by Eric Risco de la Torre: inspired deterministic runtime **reflexes (lifecycle hooks)**, single-source config synchronization, and **progressive skill loading** rather than relying solely on passive prompt instructions.
+- **[rohitg00/agentmemory](https://github.com/rohitg00/agentmemory)**: inspired automatic **write-path secret scrubbing** before committing memories to disk.
+- **[thedotmack/claude-mem](https://github.com/thedotmack/claude-mem)**: inspired **2-step Progressive Disclosure** (`search_index` -> `get_details`) to cut retrieval token overhead before fetching lossless chunks.
+- **[ipiton/agent-memory-mcp](https://github.com/ipiton/agent-memory-mcp)**: inspired explicit **memory scopes**, **semantic/structural chunk separation**, and utility feedback weighting.
+- **[Emmimal/memory-decay-engine](https://github.com/Emmimal/memory-decay-engine)**: inspired **forgetting-curve half-life decay** for ephemeral `one_off` observations combined with active reuse reinforcement.
 
 ---
 

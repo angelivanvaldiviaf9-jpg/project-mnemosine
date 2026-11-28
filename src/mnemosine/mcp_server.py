@@ -1,10 +1,14 @@
 """
-Project Mnemosine - MCP Server (JSON-RPC 2.0 over stdio)
---------------------------------------------------------
-Exposes compartment-isolated retrieval and evolutionary learning tools
-compatible with Antigravity, OpenCode, Claude Code, and other MCP clients.
+Project Mnemosine - MCP Server (JSON-RPC 2.0 over stdio, V4.3)
+--------------------------------------------------------------
+Exposes 8 compartment-isolated retrieval and evolutionary learning tools with
+fail-closed permission gates for the physically isolated `personal` DB,
+2-step progressive disclosure (`search_index` -> `get_details`), active L5
+task guidance (`get_task_guidance`), 5-field episodic cards (`save_episode`),
+strict input clamping, and sanitized error responses.
 """
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -24,38 +28,114 @@ from mnemosine import engine
 from mnemosine.config import load_config
 
 CFG = load_config()
+ALLOW_PERSONAL_READ = bool(CFG.get("allow_personal_read", False))
+ALLOW_PERSONAL_WRITE = bool(CFG.get("allow_personal_write", False))
+
+ALLOWED_PUBLIC_COMPS = ("style", "technical", "academic")
+ALLOWED_ALL_COMPS = ("style", "technical", "academic", "personal")
+ALLOWED_FACT_TYPES = ("fact", "preference", "decision", "antibody", "quote")
+ALLOWED_VALIDITY = ("active", "historical")
+ALLOWED_SCOPES = ("one_off", "recurring", "global_rule", "contextual_exception")
+ALLOWED_EPISODE_STATES = ("active", "historical", "superseded")
+
+
+class ValidationError(ValueError):
+    """Safe input validation error surfaced without internal paths or tracebacks."""
+
 
 MCP_TOOLS = [
     {
         "name": "search_memory",
         "description": (
-            "Search lossless raw chunks in Project Mnemosine using hybrid SQLite FTS5 + local embeddings. "
-            "Searches only `style`, `technical`, and `academic` compartments; never exposes `personal` records."
+            "Search lossless raw chunks in Project Mnemosine using SQLite FTS5. "
+            "Searches only `style`, `technical`, and `academic` compartments; never opens or exposes the isolated `personal` DB."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Topic or query to retrieve."},
+                "query": {"type": "string", "description": "Topic or query to retrieve (max 500 chars)."},
                 "compartments": {
                     "type": "array",
                     "items": {"type": "string", "enum": ["style", "technical", "academic"]},
                     "description": "Optional subset of non-personal compartments.",
                 },
-                "top_k": {"type": "integer", "default": 5},
+                "top_k": {"type": "integer", "default": 5, "description": "Max results (clamped 1-12)."},
+                "max_tokens": {"type": "integer", "description": "Optional approximate token budget (clamped 200-4000)."},
             },
             "required": ["query"],
         },
     },
     {
-        "name": "query_personal_profile",
+        "name": "search_index",
         "description": (
-            "Explicitly query the isolated `personal` compartment. Use ONLY when the user "
-            "discusses personal, cognitive, or private preference topics."
+            "Step 1 (Progressive Disclosure): search memory and return only compact index entries "
+            "(id, compartment, score, path, lines, scope, short preview) to save tokens before fetching details. "
+            "Searches only public compartments (`style`, `technical`, `academic`)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string"},
+                "query": {"type": "string", "description": "Topic or query to scan (max 500 chars)."},
+                "compartments": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["style", "technical", "academic"]},
+                },
+                "top_k": {"type": "integer", "default": 8, "description": "Max index items (clamped 1-12)."},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "get_details",
+        "description": (
+            "Step 2 (Progressive Disclosure): fetch lossless full chunks for selected IDs returned by `search_index`. "
+            "Setting `include_personal=true` requires MNEMOSINE_ALLOW_PERSONAL_READ=1 or --allow-personal-read."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "List of chunk IDs to retrieve (max 10).",
+                },
+                "max_tokens": {"type": "integer", "default": 2000, "description": "Token cap (clamped 200-4000)."},
+                "include_personal": {"type": "boolean", "default": False},
+            },
+            "required": ["ids"],
+        },
+    },
+    {
+        "name": "get_task_guidance",
+        "description": (
+            "Active Layer 5 feedback: retrieve the most relevant [REJECTED -> APPROVED] DPO pairs "
+            "and atomic antibodies for a specific task within a bounded token budget."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "Brief description of the upcoming task (max 500 chars)."},
+                "compartments": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["style", "technical", "academic"]},
+                },
+                "max_pairs": {"type": "integer", "default": 3},
+                "max_antibodies": {"type": "integer", "default": 3},
+                "max_tokens": {"type": "integer", "default": 700},
+            },
+            "required": ["task"],
+        },
+    },
+    {
+        "name": "query_personal_profile",
+        "description": (
+            "Explicitly query the physically isolated `personal` DB. Disabled by default; "
+            "requires MNEMOSINE_ALLOW_PERSONAL_READ=1 or --allow-personal-read on the MCP server."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Personal topic to query (max 500 chars)."},
                 "top_k": {"type": "integer", "default": 4},
             },
             "required": ["query"],
@@ -63,7 +143,11 @@ MCP_TOOLS = [
     },
     {
         "name": "save_fact",
-        "description": "Append a new observation, decision, or antibody and reindex incrementally.",
+        "description": (
+            "Append a new observation, decision, or antibody into its compartment inbox with secret scrubbing "
+            "and scope (`one_off`, `recurring`, `global_rule`, `contextual_exception`). "
+            "Writing to `personal` requires MNEMOSINE_ALLOW_PERSONAL_WRITE=1 or --allow-personal-write."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -72,13 +156,19 @@ MCP_TOOLS = [
                 "type": {"type": "string", "enum": ["fact", "preference", "decision", "antibody", "quote"]},
                 "content": {"type": "string"},
                 "validity": {"type": "string", "enum": ["active", "historical"], "default": "active"},
+                "scope": {
+                    "type": "string",
+                    "enum": ["one_off", "recurring", "global_rule", "contextual_exception"],
+                    "default": "one_off",
+                },
+                "supersedes": {"type": "string"},
             },
             "required": ["compartment", "project", "type", "content"],
         },
     },
     {
         "name": "log_dpo_pair",
-        "description": "Append an evolutionary [rejected -> approved] preference pair to the DPO dataset.",
+        "description": "Append an evolutionary [rejected -> approved] preference pair to the DPO dataset with secret scrubbing.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -90,6 +180,25 @@ MCP_TOOLS = [
             "required": ["prompt", "rejected", "chosen"],
         },
     },
+    {
+        "name": "save_episode",
+        "description": (
+            "Record a 5-field technical Episodic Card (Problem, Discarded and why, Decision, Evidence, Status) "
+            "into episodes_path and reindex into the public SQLite DB."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "problem": {"type": "string"},
+                "discarded": {"type": "string"},
+                "decision": {"type": "string"},
+                "evidence": {"type": "string"},
+                "status": {"type": "string", "enum": ["active", "historical", "superseded"], "default": "active"},
+            },
+            "required": ["title", "problem", "discarded", "decision", "evidence"],
+        },
+    },
 ]
 
 
@@ -98,20 +207,104 @@ def send_response(resp_obj: dict) -> None:
     sys.stdout.flush()
 
 
-def _format_results(items: list[dict]) -> str:
+def _parse_int_clamped(val: object, default: int, low: int, high: int, name: str) -> int:
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, int):
+        if isinstance(val, str) and val.strip().lstrip("-").isdigit():
+            val = int(val.strip())
+        else:
+            raise ValidationError(f"Invalid integer parameter: {name}")
+    return max(low, min(high, val))
+
+
+def _parse_str(val: object, max_len: int, name: str, required: bool = True) -> str:
+    if val is None and not required:
+        return ""
+    if not isinstance(val, str):
+        raise ValidationError(f"Invalid string parameter: {name}")
+    s = val.strip()
+    if required and not s:
+        raise ValidationError(f"Missing required parameter: {name}")
+    return s[:max_len]
+
+
+def _parse_comps(comps_raw: object) -> list[str] | None:
+    if comps_raw is None:
+        return None
+    if not isinstance(comps_raw, list) or not all(isinstance(c, str) for c in comps_raw):
+        raise ValidationError("compartments must be a list of strings")
+    return [c for c in comps_raw if c in ALLOWED_PUBLIC_COMPS]
+
+
+def _format_results(items: list[dict], max_tokens: int | None = None) -> str:
     if not items:
         return "No matching records in queried compartments."
+    max_chars = (max_tokens * 4) if max_tokens is not None else None
     blocks = []
+    used = 0
     for i, r in enumerate(items, 1):
-        blocks.append(
-            f"[{i}] ({r['compartment']} | score={r['score']} | {r['path']}:{r['lines']} | {r['validity']})\n"
+        block = (
+            f"[{i}] (id={r['id']} | {r['compartment']} | score={r['score']} | "
+            f"{r['path']}:{r['lines']} | {r['validity']} | {r.get('scope', 'global_rule')})\n"
             f"Section: {r['heading']}\n"
             f"{r['text']}"
         )
+        if max_chars is not None and blocks and (used + len(block) > max_chars):
+            break
+        blocks.append(block)
+        used += len(block) + 7
     return "\n\n---\n\n".join(blocks)
 
 
-def handle_request(req: dict) -> dict | None:
+def _format_index(items: list[dict]) -> str:
+    if not items:
+        return "No matching records in queried compartments."
+    lines = []
+    for r in items:
+        fname = Path(r["path"]).name
+        head = r["heading"][:50]
+        prev = r["preview"][:60]
+        lines.append(
+            f"[id={r['id']}] ({r['compartment']} | {r['score']} | {fname}:{r['lines']} | {r['scope']}) "
+            f"{head} :: {prev}"
+        )
+    return "\n".join(lines)
+
+
+def _format_task_guidance(guidance: dict) -> str:
+    parts = [f"Active L5 guidance for: {guidance['task']} (~{guidance['tokens_est']} tokens)"]
+    if guidance["antibodies"]:
+        parts.append("\n[Relevant Antibodies]")
+        for a in guidance["antibodies"]:
+            parts.append(f"- ({a['compartment']} | util={a['utility']}) {a.get('text', '')}")
+    if guidance["dpo_pairs"]:
+        parts.append("\n[Relevant DPO Pairs]")
+        for p in guidance["dpo_pairs"]:
+            parts.append(f"- ({p['compartment']} | util={p['utility']})\n{p['text']}")
+    if not guidance["antibodies"] and not guidance["dpo_pairs"]:
+        parts.append("No matching antibodies or DPO pairs found for this task.")
+    return "\n".join(parts)
+
+
+def _tool_error(req_id: object, message: str) -> dict:
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {"content": [{"type": "text", "text": message}], "isError": True},
+    }
+
+
+def handle_request(
+    req: dict,
+    allow_personal_read: bool | None = None,
+    allow_personal_write: bool | None = None,
+    cfg: dict | None = None,
+) -> dict | None:
+    read_priv = ALLOW_PERSONAL_READ if allow_personal_read is None else allow_personal_read
+    write_priv = ALLOW_PERSONAL_WRITE if allow_personal_write is None else allow_personal_write
+    active_cfg = cfg or CFG
+
     method = req.get("method", "")
     req_id = req.get("id")
     params = req.get("params", {}) or {}
@@ -123,7 +316,7 @@ def handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "project-mnemosine", "version": "0.1.0"},
+                "serverInfo": {"name": "project-mnemosine", "version": "0.3.0"},
             },
         }
     if method.startswith("notifications/"):
@@ -133,63 +326,172 @@ def handle_request(req: dict) -> dict | None:
     if method == "tools/call":
         name = params.get("name", "")
         args = params.get("arguments", {}) or {}
+        if not isinstance(args, dict):
+            return _tool_error(req_id, "Invalid parameters for Project Mnemosine.")
+
         orig_stdout = sys.stdout
         sys.stdout = sys.stderr
         try:
             if name == "search_memory":
-                res = engine.search(
-                    query=args.get("query", ""),
-                    compartments=args.get("compartments"),
-                    include_personal=False,
-                    top_k=int(args.get("top_k", 5)),
-                    cfg=CFG,
+                query = _parse_str(args.get("query"), 500, "query")
+                top_k = _parse_int_clamped(args.get("top_k"), 5, 1, 12, "top_k")
+                max_tok = (
+                    _parse_int_clamped(args.get("max_tokens"), 1200, 200, 4000, "max_tokens")
+                    if args.get("max_tokens") is not None
+                    else None
                 )
-                text = _format_results(res)
-            elif name == "query_personal_profile":
+                comps = _parse_comps(args.get("compartments"))
                 res = engine.search(
-                    query=args.get("query", ""),
+                    query=query,
+                    compartments=comps,
+                    include_personal=False,
+                    top_k=top_k,
+                    max_tokens=max_tok,
+                    cfg=active_cfg,
+                )
+                text = _format_results(res, max_tokens=max_tok)
+            elif name == "search_index":
+                query = _parse_str(args.get("query"), 500, "query")
+                top_k = _parse_int_clamped(args.get("top_k"), 8, 1, 12, "top_k")
+                comps = _parse_comps(args.get("compartments"))
+                res = engine.search_index(
+                    query=query,
+                    compartments=comps,
+                    include_personal=False,
+                    top_k=top_k,
+                    cfg=active_cfg,
+                )
+                text = _format_index(res)
+            elif name == "get_details":
+                raw_ids = args.get("ids")
+                if not isinstance(raw_ids, list) or not raw_ids:
+                    raise ValidationError("ids must be a non-empty list of integers")
+                parsed_ids = [_parse_int_clamped(x, 0, 1, 10**9, "id") for x in raw_ids[:10]]
+                inc_priv = bool(args.get("include_personal", False))
+                if inc_priv and not read_priv:
+                    return _tool_error(
+                        req_id,
+                        "Access denied: personal compartment read is disabled on this MCP server.",
+                    )
+                max_tok = _parse_int_clamped(args.get("max_tokens"), 2000, 200, 4000, "max_tokens")
+                res = engine.get_details(
+                    parsed_ids,
+                    include_personal=inc_priv,
+                    max_tokens=max_tok,
+                    cfg=active_cfg,
+                )
+                text = _format_results(res, max_tokens=max_tok)
+            elif name == "get_task_guidance":
+                task = _parse_str(args.get("task"), 500, "task")
+                comps = _parse_comps(args.get("compartments"))
+                max_pairs = _parse_int_clamped(args.get("max_pairs"), 3, 1, 5, "max_pairs")
+                max_anti = _parse_int_clamped(args.get("max_antibodies"), 3, 1, 5, "max_antibodies")
+                max_tok = _parse_int_clamped(args.get("max_tokens"), 700, 200, 1500, "max_tokens")
+                guidance = engine.get_task_guidance(
+                    task=task,
+                    compartments=comps,
+                    max_pairs=max_pairs,
+                    max_antibodies=max_anti,
+                    max_tokens=max_tok,
+                    cfg=active_cfg,
+                )
+                text = _format_task_guidance(guidance)
+            elif name == "query_personal_profile":
+                if not read_priv:
+                    return _tool_error(
+                        req_id,
+                        "Access denied: personal compartment read is disabled on this MCP server.",
+                    )
+                query = _parse_str(args.get("query"), 500, "query")
+                top_k = _parse_int_clamped(args.get("top_k"), 4, 1, 12, "top_k")
+                res = engine.search(
+                    query=query,
                     compartments=["personal"],
                     include_personal=True,
-                    top_k=int(args.get("top_k", 4)),
-                    cfg=CFG,
+                    top_k=top_k,
+                    cfg=active_cfg,
                 )
                 text = _format_results(res)
             elif name == "save_fact":
+                comp = _parse_str(args.get("compartment", "technical"), 32, "compartment")
+                if comp not in ALLOWED_ALL_COMPS:
+                    raise ValidationError("Disallowed compartment")
+                if comp == "personal" and not write_priv:
+                    return _tool_error(
+                        req_id,
+                        "Access denied: personal compartment write is disabled on this MCP server.",
+                    )
+                project = _parse_str(args.get("project"), 120, "project")
+                fact_type = _parse_str(args.get("type", "fact"), 32, "type")
+                if fact_type not in ALLOWED_FACT_TYPES:
+                    raise ValidationError("Disallowed fact type")
+                content = _parse_str(args.get("content"), 2000, "content")
+                validity = _parse_str(args.get("validity", "active"), 32, "validity")
+                if validity not in ALLOWED_VALIDITY:
+                    raise ValidationError("Disallowed validity")
+                scope = _parse_str(args.get("scope", "one_off"), 32, "scope")
+                if scope not in ALLOWED_SCOPES:
+                    raise ValidationError("Disallowed scope")
+                supersedes = _parse_str(args.get("supersedes"), 120, "supersedes", required=False)
                 res = engine.save_fact(
-                    compartment=args.get("compartment", "technical"),
-                    project=args.get("project", "general"),
-                    fact_type=args.get("type", "fact"),
-                    content=args.get("content", ""),
-                    validity=args.get("validity", "active"),
-                    cfg=CFG,
+                    compartment=comp,
+                    project=project,
+                    fact_type=fact_type,
+                    content=content,
+                    validity=validity,
+                    scope=scope,
+                    supersedes=supersedes,
+                    cfg=active_cfg,
                 )
                 text = json.dumps(res, ensure_ascii=False)
             elif name == "log_dpo_pair":
+                prompt = _parse_str(args.get("prompt"), 2000, "prompt")
+                rejected = _parse_str(args.get("rejected"), 2000, "rejected")
+                chosen = _parse_str(args.get("chosen"), 2000, "chosen")
+                category = _parse_str(args.get("category", "style"), 32, "category")
+                if category not in ALLOWED_PUBLIC_COMPS:
+                    raise ValidationError("Disallowed DPO category")
                 res = engine.log_dpo_pair(
-                    prompt=args.get("prompt", ""),
-                    rejected=args.get("rejected", ""),
-                    chosen=args.get("chosen", ""),
-                    category=args.get("category", "style"),
-                    cfg=CFG,
+                    prompt=prompt,
+                    rejected=rejected,
+                    chosen=chosen,
+                    category=category,
+                    cfg=active_cfg,
+                )
+                text = json.dumps(res, ensure_ascii=False)
+            elif name == "save_episode":
+                title = _parse_str(args.get("title"), 120, "title")
+                problem = _parse_str(args.get("problem"), 1000, "problem")
+                discarded = _parse_str(args.get("discarded"), 1000, "discarded")
+                decision = _parse_str(args.get("decision"), 1000, "decision")
+                evidence = _parse_str(args.get("evidence"), 1000, "evidence")
+                status = _parse_str(args.get("status", "active"), 32, "status")
+                if status not in ALLOWED_EPISODE_STATES:
+                    raise ValidationError("Disallowed episode status")
+                res = engine.save_episode(
+                    title=title,
+                    problem=problem,
+                    discarded=discarded,
+                    decision=decision,
+                    evidence=evidence,
+                    status=status,
+                    cfg=active_cfg,
                 )
                 text = json.dumps(res, ensure_ascii=False)
             else:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True},
-                }
+                return _tool_error(req_id, f"Unknown tool: {name}")
+
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {"content": [{"type": "text", "text": text}], "isError": False},
             }
+        except ValidationError as ve:
+            sys.stderr.write(f"[mnemosine-mcp] Validation warning: {ve}\n")
+            return _tool_error(req_id, "Invalid parameters for Project Mnemosine.")
         except Exception as e:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"content": [{"type": "text", "text": f"Mnemosine error: {e}"}], "isError": True},
-            }
+            sys.stderr.write(f"[mnemosine-mcp] Internal error: {type(e).__name__}: {e}\n")
+            return _tool_error(req_id, "Internal error while processing Mnemosine request.")
         finally:
             sys.stdout = orig_stdout
 
@@ -199,6 +501,17 @@ def handle_request(req: dict) -> dict | None:
 
 
 def main() -> None:
+    global ALLOW_PERSONAL_READ, ALLOW_PERSONAL_WRITE
+    parser = argparse.ArgumentParser(description="Project Mnemosine MCP Server (V4.3)")
+    parser.add_argument("--allow-personal-read", action="store_true", help="Enable reading the isolated personal DB")
+    parser.add_argument("--allow-personal-write", action="store_true", help="Enable writing to the isolated personal inbox")
+    args, _unknown = parser.parse_known_args()
+
+    if args.allow_personal_read:
+        ALLOW_PERSONAL_READ = True
+    if args.allow_personal_write:
+        ALLOW_PERSONAL_WRITE = True
+
     for line in sys.stdin:
         line = line.strip()
         if not line:

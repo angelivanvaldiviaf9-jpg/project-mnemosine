@@ -1,8 +1,11 @@
 """
-Project Mnemosine - Hybrid Compartmentalized Memory Engine (Layer 2)
---------------------------------------------------------------------
-Lossless Markdown/JSONL indexer using SQLite WAL + FTS5 + optional local
-embeddings (Ollama), enforcing strict isolation of the `personal` compartment.
+Project Mnemosine - Hybrid Compartmentalized Memory Engine (Layer 2, V4.3)
+--------------------------------------------------------------------------
+Lossless Markdown/JSONL indexer using SQLite WAL + FTS5 BM25 by default
+(zero GPU required; optional local/cloud embeddings), physically isolating
+the `personal` compartment into a separate SQLite database, scrubbing secrets
+on every write path, and supporting 4 memory scopes with forgetting-curve decay,
+2-step progressive disclosure, atomic L5 guidance, episodic cards, and drift scan.
 """
 
 import argparse
@@ -16,7 +19,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from array import array
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 if hasattr(sys.stdin, "reconfigure"):
@@ -34,6 +37,7 @@ from mnemosine.config import load_config
 
 COMPARTMENTS_PUBLIC = ("style", "technical", "academic")
 COMPARTMENTS_ALL = ("style", "technical", "academic", "personal")
+VALID_SCOPES = ("one_off", "recurring", "global_rule", "contextual_exception")
 
 STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is",
@@ -41,6 +45,45 @@ STOPWORDS = {
     "al", "con", "de", "del", "el", "en", "es", "la", "las", "lo", "los", "para",
     "por", "que", "se", "sin", "su", "un", "una", "y",
 }
+
+_SCOPE_RE = re.compile(r"scope\s*:\s*(one_off|recurring|global_rule|contextual_exception)", re.I)
+_SUPERSEDES_RE = re.compile(r"supersedes\s*:\s*([^\n|)\]]+)", re.I)
+_DRIFT_BACKTICK_RE = re.compile(r"`((?:src|templates|examples|docs|scripts|tests|\.agents)/[^`\n]+)`")
+_DRIFT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/\\])((?:src|templates|examples|docs|scripts|tests|\.agents)/[A-Za-z0-9_.\-/]+)")
+
+_SECRET_PATTERNS = (
+    (
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (
+        re.compile(
+            r"\b(?:sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+            r"AIza[0-9A-Za-z_\-]{30,}|xox[baprs]-[0-9A-Za-z\-]{10,}|AKIA[0-9A-Z]{16})\b"
+        ),
+        "[REDACTED_SECRET]",
+    ),
+    (
+        re.compile(r"\b(Bearer\s+)[A-Za-z0-9._\-]{16,}\b", re.I),
+        r"\1[REDACTED_TOKEN]",
+    ),
+    (
+        re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@", re.I),
+        r"\1[REDACTED_CREDS]@",
+    ),
+)
+
+
+def scrub_secrets(text: str) -> tuple[str, int]:
+    """Redacts private key blocks, API tokens, and URL credentials before persistence."""
+    if not text:
+        return "", 0
+    cleaned = text
+    total = 0
+    for pattern, replacement in _SECRET_PATTERNS:
+        cleaned, n = pattern.subn(replacement, cleaned)
+        total += n
+    return cleaned, total
 
 
 def normalize_text(text: str) -> str:
@@ -89,10 +132,33 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
             line_end INTEGER NOT NULL,
             doc_date TEXT NOT NULL,
             validity TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT 'global_rule',
+            access_count INTEGER NOT NULL DEFAULT 0,
+            last_accessed TEXT NOT NULL DEFAULT '',
+            utility REAL NOT NULL DEFAULT 1.0,
+            supersedes TEXT NOT NULL DEFAULT '',
             text TEXT NOT NULL,
             text_norm TEXT NOT NULL,
             embedding BLOB
         );
+        """
+    )
+
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
+    migrations = (
+        ("scope", "TEXT NOT NULL DEFAULT 'global_rule'"),
+        ("access_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_accessed", "TEXT NOT NULL DEFAULT ''"),
+        ("utility", "REAL NOT NULL DEFAULT 1.0"),
+        ("supersedes", "TEXT NOT NULL DEFAULT ''"),
+        ("text_norm", "TEXT NOT NULL DEFAULT ''"),
+    )
+    for col_name, col_def in migrations:
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE chunks ADD COLUMN {col_name} {col_def}")
+
+    conn.executescript(
+        """
         CREATE INDEX IF NOT EXISTS idx_chunks_comp ON chunks(compartment);
         CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path);
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
@@ -189,7 +255,7 @@ def get_embeddings(texts: list[str], cfg: dict) -> list[list[float] | None]:
                 sys.stderr.write(f"[mnemosine] Embedding HTTP warning: {e}\n")
                 results.extend([None] * len(batch))
         except Exception as e:
-            sys.stderr.write(f"[mnemosine] Ollama offline/unavailable ({e}); falling back to FTS5.\n")
+            sys.stderr.write(f"[mnemosine] Embeddings offline/unavailable ({e}); falling back to FTS5.\n")
             results.extend([None] * len(batch))
     return results
 
@@ -202,54 +268,93 @@ def _extract_doc_date(rel_path: str, content: str) -> str:
     return m2.group(1) if m2 else ""
 
 
-def _split_long_section(text: str, max_chars: int = 900, overlap: int = 120) -> list[str]:
-    if len(text) <= max_chars:
-        return [text]
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    if len(paragraphs) <= 1:
-        parts = []
-        idx = 0
-        step = max(200, max_chars - overlap)
-        while idx < len(text):
-            parts.append(text[idx : idx + max_chars].strip())
-            if idx + max_chars >= len(text):
-                break
-            idx += step
-        return parts
+def _split_lines_with_ranges(
+    sec_lines: list[str],
+    base_line: int,
+    max_chars: int = 900,
+    overlap_lines: int = 2,
+) -> list[tuple[str, int, int]]:
+    """Splits a section into chunks while preserving exact 1-based line ranges."""
+    if not sec_lines:
+        return []
 
-    parts = []
-    cur = ""
-    for p in paragraphs:
-        if not cur:
-            cur = p
-        elif len(cur) + 2 + len(p) <= max_chars:
-            cur = f"{cur}\n\n{p}"
-        else:
-            parts.append(cur)
-            tail = cur[-overlap:].strip() if len(cur) > overlap else ""
-            cur = f"{tail}\n\n{p}".strip() if tail else p
-    if cur:
-        parts.append(cur)
+    first = 0
+    last = len(sec_lines) - 1
+    while first <= last and not sec_lines[first].strip():
+        first += 1
+    while last >= first and not sec_lines[last].strip():
+        last -= 1
+    if first > last:
+        return []
+
+    trimmed = sec_lines[first : last + 1]
+    base = base_line + first
+    full_text = "\n".join(trimmed).strip()
+    if len(full_text) <= max_chars:
+        return [(full_text, base, base + len(trimmed) - 1)]
+
+    parts: list[tuple[str, int, int]] = []
+    i = 0
+    n = len(trimmed)
+    while i < n:
+        cur_line = trimmed[i]
+        if len(cur_line) > max_chars:
+            step = max(200, max_chars - 120)
+            pos = 0
+            while pos < len(cur_line):
+                piece = cur_line[pos : pos + max_chars].strip()
+                if piece:
+                    parts.append((piece, base + i, base + i))
+                if pos + max_chars >= len(cur_line):
+                    break
+                pos += step
+            i += 1
+            continue
+
+        cur_len = 0
+        j = i
+        while j < n:
+            add_len = len(trimmed[j]) + (1 if j > i else 0)
+            if j > i and cur_len + add_len > max_chars:
+                break
+            cur_len += add_len
+            j += 1
+
+        sub_slice = trimmed[i:j]
+        s_start = 0
+        s_end = len(sub_slice) - 1
+        while s_start <= s_end and not sub_slice[s_start].strip():
+            s_start += 1
+        while s_end >= s_start and not sub_slice[s_end].strip():
+            s_end -= 1
+        if s_start <= s_end:
+            sub_txt = "\n".join(sub_slice[s_start : s_end + 1]).strip()
+            if sub_txt:
+                parts.append((sub_txt, base + i + s_start, base + i + s_end))
+
+        if j >= n:
+            break
+        i = max(i + 1, j - overlap_lines)
+
     return parts
 
 
 def chunk_markdown(rel_path: str, content: str, doc_date: str) -> list[dict]:
     lines = content.splitlines()
-    sections = []
+    sections: list[tuple[str, int, list[str]]] = []
     stack: dict[int, str] = {}
     cur_heading = Path(rel_path).stem
     cur_start = 1
     buf: list[str] = []
 
-    def flush(end_line: int) -> None:
-        body = "\n".join(buf).strip()
-        if body:
-            sections.append((cur_heading, cur_start, end_line, body))
+    def flush() -> None:
+        if any(l.strip() for l in buf):
+            sections.append((cur_heading, cur_start, list(buf)))
 
     for num, line in enumerate(lines, start=1):
         m = re.match(r"^(#{1,3})\s+(.+?)\s*$", line)
         if m:
-            flush(num - 1)
+            flush()
             level = len(m.group(1))
             stack[level] = m.group(2).strip()
             for k in list(stack.keys()):
@@ -260,27 +365,81 @@ def chunk_markdown(rel_path: str, content: str, doc_date: str) -> list[dict]:
             buf = [line]
         else:
             buf.append(line)
-    flush(len(lines))
+    flush()
 
     if not sections and content.strip():
-        sections.append((Path(rel_path).stem, 1, len(lines), content.strip()))
+        sections.append((Path(rel_path).stem, 1, lines))
 
+    is_inbox = "inbox" in Path(rel_path).name.lower()
     chunks = []
-    for heading, l_start, l_end, body in sections:
-        for part in _split_long_section(body):
+    for heading, l_start, sec_lines in sections:
+        for part, real_start, real_end in _split_lines_with_ranges(sec_lines, l_start):
             norm = normalize_text(part)
-            validity = "historical" if "[historical" in norm or "[superseded" in norm else "active"
+            if "[superseded" in norm or "status: superseded" in norm or "validity: superseded" in norm:
+                validity = "superseded"
+            elif "[historical" in norm or "status: historical" in norm or "validity: historical" in norm:
+                validity = "historical"
+            else:
+                validity = "active"
+
+            m_scope = _SCOPE_RE.search(norm)
+            scope = m_scope.group(1).lower() if m_scope else ("one_off" if is_inbox else "global_rule")
+            m_sup = _SUPERSEDES_RE.search(part)
+            supersedes = m_sup.group(1).strip()[:120] if m_sup else ""
+
+            m_date = re.search(r"(\d{4}-\d{2}-\d{2})", part[:200])
+            chunk_date = m_date.group(1) if m_date else doc_date
+
             chunks.append(
                 {
                     "heading": heading,
-                    "line_start": l_start,
-                    "line_end": l_end,
-                    "doc_date": doc_date,
+                    "line_start": real_start,
+                    "line_end": real_end,
+                    "doc_date": chunk_date,
                     "validity": validity,
+                    "scope": scope,
+                    "supersedes": supersedes,
                     "text": part,
                     "text_norm": norm,
                 }
             )
+    return chunks
+
+
+def chunk_antibodies(rel_path: str, content: str, doc_date: str) -> list[dict]:
+    """Splits antibodies.md atomically per ANT-* row to eliminate cross-row noise in L5 guidance."""
+    chunks = []
+    row_re = re.compile(r"^\|\s*(ANT-[A-Za-z0-9\-]+)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|")
+    for num, raw in enumerate(content.splitlines(), start=1):
+        m = row_re.match(raw.strip())
+        if not m:
+            continue
+        ant_id = m.group(1).strip()
+        area = normalize_text(m.group(2).strip())
+        comp = area if area in COMPARTMENTS_PUBLIC else "technical"
+        symptom = m.group(3).strip()
+        rule = m.group(4).strip()
+        text = f"[{ant_id} | {comp}] Symptom: {symptom}\nRule: {rule}"
+        norm = normalize_text(text)
+        validity = "superseded" if "[superseded" in norm else ("historical" if "[historical" in norm else "active")
+        m_scope = _SCOPE_RE.search(norm)
+        scope = m_scope.group(1).lower() if m_scope else "global_rule"
+        chunks.append(
+            {
+                "compartment_override": comp,
+                "heading": f"Antibody {ant_id} [{comp}]",
+                "line_start": num,
+                "line_end": num,
+                "doc_date": doc_date,
+                "validity": validity,
+                "scope": scope,
+                "supersedes": "",
+                "text": text,
+                "text_norm": norm,
+            }
+        )
+    if not chunks:
+        return chunk_markdown(rel_path, content, doc_date)
     return chunks
 
 
@@ -300,7 +459,7 @@ def chunk_jsonl(content: str) -> list[dict]:
         rejected = obj.get("rejected", "")
         chosen = obj.get("chosen", "")
         gen = obj.get("generation", "gen1")
-        date = obj.get("date", "")
+        date_str = obj.get("date", "")
         text = f"[{gen} | {cat}] Prompt: {prompt}\nREJECTED: {rejected}\nAPPROVED: {chosen}"
         chunks.append(
             {
@@ -308,8 +467,10 @@ def chunk_jsonl(content: str) -> list[dict]:
                 "heading": f"DPO [{cat}] {prompt[:70]}",
                 "line_start": num,
                 "line_end": num,
-                "doc_date": date,
+                "doc_date": date_str,
                 "validity": "active",
+                "scope": "global_rule",
+                "supersedes": "",
                 "text": text,
                 "text_norm": normalize_text(text),
             }
@@ -330,12 +491,20 @@ def list_source_files(cfg: dict) -> list[tuple[Path, str, str]]:
         comp = classify_compartment(rel_mem, cfg)
         if comp is None:
             continue
-        rel_ws = fp.relative_to(ws_root).as_posix()
+        rel_ws = fp.relative_to(ws_root).as_posix() if fp.is_relative_to(ws_root) else rel_mem
         candidates.append((fp, rel_ws, comp))
     return candidates
 
 
-def index_file(conn: sqlite3.Connection, fp: Path, rel: str, default_comp: str, cfg: dict, force: bool = False) -> tuple[bool, int]:
+def index_file(
+    conn: sqlite3.Connection,
+    fp: Path,
+    rel: str,
+    default_comp: str,
+    cfg: dict,
+    force: bool = False,
+    use_embeddings: bool = False,
+) -> tuple[bool, int]:
     content = fp.read_text(encoding="utf-8", errors="replace")
     sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
     mtime = fp.stat().st_mtime
@@ -344,9 +513,30 @@ def index_file(conn: sqlite3.Connection, fp: Path, rel: str, default_comp: str, 
     if row and row["sha256"] == sha and not force:
         return False, 0
 
+    prev_meta: dict[tuple[str, int], tuple[int, str, float]] = {}
+    for pr in conn.execute(
+        "SELECT heading, line_start, access_count, last_accessed, utility FROM chunks WHERE path = ?",
+        (rel,),
+    ).fetchall():
+        prev_meta[(pr["heading"], pr["line_start"])] = (
+            int(pr["access_count"] or 0),
+            str(pr["last_accessed"] or ""),
+            float(pr["utility"] if pr["utility"] is not None else 1.0),
+        )
+
     doc_date = _extract_doc_date(rel, content)
-    new_chunks = chunk_jsonl(content) if fp.suffix.lower() == ".jsonl" else chunk_markdown(rel, content, doc_date)
-    embs = get_embeddings([f"{c['heading']}\n{c['text']}" for c in new_chunks], cfg)
+    anti_name = Path(cfg["antibodies_path"]).name.lower() if "antibodies_path" in cfg else "antibodies.md"
+    if fp.suffix.lower() == ".jsonl":
+        new_chunks = chunk_jsonl(content)
+    elif fp.name.lower() == anti_name:
+        new_chunks = chunk_antibodies(rel, content, doc_date)
+    else:
+        new_chunks = chunk_markdown(rel, content, doc_date)
+
+    if use_embeddings and new_chunks:
+        embs = get_embeddings([f"{c['heading']}\n{c['text']}" for c in new_chunks], cfg)
+    else:
+        embs = [None] * len(new_chunks)
 
     conn.execute("DELETE FROM chunks WHERE path = ?", (rel,))
     conn.execute("DELETE FROM files WHERE path = ?", (rel,))
@@ -357,11 +547,18 @@ def index_file(conn: sqlite3.Connection, fp: Path, rel: str, default_comp: str, 
 
     for c, emb in zip(new_chunks, embs):
         comp_final = c.get("compartment_override", default_comp)
+        if default_comp != "personal" and comp_final == "personal":
+            comp_final = default_comp
         blob = _pack_vec(emb) if emb else None
+        acc_cnt, last_acc, util = prev_meta.get((c["heading"], c["line_start"]), (0, "", 1.0))
         conn.execute(
             """
-            INSERT INTO chunks (path, compartment, heading, line_start, line_end, doc_date, validity, text, text_norm, embedding)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO chunks (
+                path, compartment, heading, line_start, line_end, doc_date,
+                validity, scope, access_count, last_accessed, utility, supersedes,
+                text, text_norm, embedding
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rel,
@@ -371,6 +568,11 @@ def index_file(conn: sqlite3.Connection, fp: Path, rel: str, default_comp: str, 
                 c["line_end"],
                 c["doc_date"],
                 c["validity"],
+                c.get("scope", "global_rule"),
+                acc_cnt,
+                last_acc,
+                util,
+                c.get("supersedes", ""),
                 c["text"],
                 c["text_norm"],
                 blob,
@@ -380,13 +582,24 @@ def index_file(conn: sqlite3.Connection, fp: Path, rel: str, default_comp: str, 
     return True, len(new_chunks)
 
 
-def index_all(cfg: dict | None = None, db_path: Path | None = None, force: bool = False) -> dict:
-    cfg = cfg or load_config()
-    target_db = db_path or cfg["db_path"]
-    conn = connect_db(target_db)
-    candidates = list_source_files(cfg)
-    active_paths = {rel for _, rel, _ in candidates}
+def _sync_partition_db(
+    db_path: Path,
+    candidates: list[tuple[Path, str, str]],
+    is_personal: bool,
+    cfg: dict,
+    force: bool,
+    use_embeddings: bool,
+) -> dict:
+    conn = connect_db(db_path)
+    if is_personal:
+        conn.execute("DELETE FROM chunks WHERE compartment != 'personal'")
+        conn.execute("DELETE FROM files WHERE compartment != 'personal'")
+    else:
+        conn.execute("DELETE FROM chunks WHERE compartment = 'personal'")
+        conn.execute("DELETE FROM files WHERE compartment = 'personal'")
+    conn.commit()
 
+    active_paths = {rel for _, rel, _ in candidates}
     existing = {r["path"] for r in conn.execute("SELECT path FROM files").fetchall()}
     removed = existing - active_paths
     for r_del in removed:
@@ -399,19 +612,46 @@ def index_all(cfg: dict | None = None, db_path: Path | None = None, force: bool 
     skipped = 0
     chunks_created = 0
     for fp, rel, comp in candidates:
-        changed, n = index_file(conn, fp, rel, comp, cfg, force=force)
+        changed, n = index_file(conn, fp, rel, comp, cfg, force=force, use_embeddings=use_embeddings)
         if changed:
             updated += 1
             chunks_created += n
         else:
             skipped += 1
-
-    res = get_stats(cfg=cfg, db_path=target_db, conn=conn)
-    res["updated"] = updated
-    res["unchanged"] = skipped
-    res["chunks_new"] = chunks_created
-    res["removed"] = len(removed)
     conn.close()
+    return {
+        "updated": updated,
+        "unchanged": skipped,
+        "chunks_new": chunks_created,
+        "removed": len(removed),
+    }
+
+
+def index_all(
+    cfg: dict | None = None,
+    db_path: Path | None = None,
+    personal_db_path: Path | None = None,
+    force: bool = False,
+    use_embeddings: bool | None = None,
+) -> dict:
+    cfg = cfg or load_config()
+    target_db = db_path or cfg["db_path"]
+    target_priv_db = personal_db_path or cfg["personal_db_path"]
+    use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
+
+    candidates = list_source_files(cfg)
+    public_files = [(fp, rel, comp) for fp, rel, comp in candidates if comp != "personal"]
+    personal_files = [(fp, rel, comp) for fp, rel, comp in candidates if comp == "personal"]
+
+    st_pub = _sync_partition_db(target_db, public_files, False, cfg, force, use_emb)
+    st_priv = _sync_partition_db(target_priv_db, personal_files, True, cfg, force, use_emb)
+
+    res = get_stats(cfg=cfg, db_path=target_db, personal_db_path=target_priv_db)
+    res["use_embeddings"] = use_emb
+    res["updated"] = st_pub["updated"] + st_priv["updated"]
+    res["unchanged"] = st_pub["unchanged"] + st_priv["unchanged"]
+    res["chunks_new"] = st_pub["chunks_new"] + st_priv["chunks_new"]
+    res["removed"] = st_pub["removed"] + st_priv["removed"]
     return res
 
 
@@ -428,38 +668,32 @@ def _tokenize_query(query: str) -> list[str]:
     return out[:14]
 
 
-def search(
-    query: str,
-    compartments: list[str] | None = None,
-    include_personal: bool = False,
-    top_k: int = 5,
-    use_embeddings: bool = True,
-    cfg: dict | None = None,
-    db_path: Path | None = None,
+def _parse_iso_date(val: str) -> date | None:
+    if not val:
+        return None
+    try:
+        return datetime.strptime(val[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _fts_expr(tokens: list[str]) -> str:
+    """Builds an FTS5 OR query adding prefix wildcard (*) on tokens >= 4 chars for morphology matching."""
+    return " OR ".join(f'"{t}"*' if len(t) >= 4 else f'"{t}"' for t in tokens)
+
+
+def _search_conn(
+    conn: sqlite3.Connection,
+    allowed_db: list[str],
+    tokens: list[str],
+    q_vec: list[float] | None,
 ) -> list[dict]:
-    cfg = cfg or load_config()
-    target_db = db_path or cfg["db_path"]
-    if not target_db.exists():
-        index_all(cfg=cfg, db_path=target_db)
-
-    if compartments:
-        allowed = [c for c in compartments if c in COMPARTMENTS_ALL]
-    else:
-        allowed = list(COMPARTMENTS_ALL if include_personal else COMPARTMENTS_PUBLIC)
-
-    # Hard compartment isolation: never allow `personal` unless explicitly requested
-    if not include_personal:
-        allowed = [c for c in allowed if c != "personal"]
-    if not allowed:
+    if not allowed_db:
         return []
-
-    conn = connect_db(target_db)
-    placeholders = ",".join("?" for _ in allowed)
-    tokens = _tokenize_query(query)
-
+    placeholders = ",".join("?" for _ in allowed_db)
     bm25_scores: dict[int, float] = {}
     if tokens:
-        fts_expr = " OR ".join(f'"{t}"' for t in tokens)
+        fts_expr = _fts_expr(tokens)
         try:
             sql_fts = f"""
                 SELECT c.id, bm25(chunks_fts) AS bscore
@@ -469,7 +703,7 @@ def search(
                 ORDER BY bscore ASC
                 LIMIT 60
             """
-            for r in conn.execute(sql_fts, [fts_expr, *allowed]).fetchall():
+            for r in conn.execute(sql_fts, [fts_expr, *allowed_db]).fetchall():
                 bm25_scores[r["id"]] = max(0.0, -float(r["bscore"]))
         except sqlite3.OperationalError as e:
             sys.stderr.write(f"[mnemosine] FTS warning: {e}\n")
@@ -478,19 +712,38 @@ def search(
     if max_bm25 <= 1e-9:
         max_bm25 = 1.0
 
-    q_vec = None
-    if use_embeddings:
-        q_embs = get_embeddings([query], cfg)
-        if q_embs and q_embs[0]:
-            q_vec = _l2_normalize(q_embs[0])
-
-    rows = conn.execute(
-        f"SELECT id, path, compartment, heading, line_start, line_end, doc_date, validity, text, embedding FROM chunks WHERE compartment IN ({placeholders})",
-        allowed,
-    ).fetchall()
+    sel_cols = (
+        "id, path, compartment, heading, line_start, line_end, doc_date, "
+        "validity, scope, access_count, last_accessed, utility, supersedes, text, embedding"
+    )
+    if q_vec is not None:
+        rows = conn.execute(
+            f"SELECT {sel_cols} FROM chunks WHERE compartment IN ({placeholders})",
+            allowed_db,
+        ).fetchall()
+    elif bm25_scores:
+        id_list = list(bm25_scores.keys())
+        id_ph = ",".join("?" for _ in id_list)
+        rows = conn.execute(
+            f"SELECT {sel_cols} FROM chunks WHERE id IN ({id_ph}) AND compartment IN ({placeholders})",
+            [*id_list, *allowed_db],
+        ).fetchall()
+    elif tokens:
+        like_clauses = " OR ".join("(LOWER(heading) LIKE ? OR LOWER(path) LIKE ?)" for _ in tokens)
+        like_args = []
+        for t in tokens:
+            pat = f"%{t}%"
+            like_args.extend([pat, pat])
+        rows = conn.execute(
+            f"SELECT {sel_cols} FROM chunks WHERE compartment IN ({placeholders}) AND ({like_clauses}) LIMIT 30",
+            [*allowed_db, *like_args],
+        ).fetchall()
+    else:
+        rows = []
 
     results = []
     tok_set = set(tokens)
+    today = datetime.now().date()
     for r in rows:
         cid = r["id"]
         bm_norm = (bm25_scores.get(cid, 0.0) / max_bm25) if cid in bm25_scores else 0.0
@@ -507,8 +760,30 @@ def search(
         else:
             score = 0.85 * bm_norm + header_boost
 
-        if score <= 0.01 and cid not in bm25_scores:
+        if score <= 0.01 and cid not in bm25_scores and header_hits == 0:
             continue
+
+        validity = r["validity"] or "active"
+        scope = r["scope"] or "global_rule"
+        acc_cnt = int(r["access_count"] or 0)
+        util_val = max(0.3, min(2.0, float(r["utility"] if r["utility"] is not None else 1.0)))
+
+        # Forgetting curve for `one_off`, reinforcement for active reuse, and penalty for historical/superseded
+        if validity in ("historical", "superseded"):
+            score *= 0.45
+        elif scope == "one_off":
+            fdate = _parse_iso_date(r["doc_date"] or "")
+            if fdate is not None:
+                age_days = max(0, (today - fdate).days)
+                half_life = 30.0 * (1.0 + 0.5 * math.log1p(max(0, acc_cnt)))
+                decay = max(0.35, math.exp(-0.693 * age_days / half_life))
+                score *= decay
+
+        if validity == "active" and acc_cnt > 0:
+            score += min(0.08, 0.02 * math.log1p(acc_cnt))
+
+        if util_val != 1.0:
+            score *= util_val
 
         results.append(
             {
@@ -518,17 +793,428 @@ def search(
                 "heading": r["heading"],
                 "lines": f"{r['line_start']}-{r['line_end']}",
                 "doc_date": r["doc_date"],
-                "validity": r["validity"],
+                "validity": validity,
+                "scope": scope,
+                "access_count": acc_cnt,
+                "utility": round(util_val, 3),
+                "supersedes": r["supersedes"] or "",
                 "score": round(score, 4),
                 "semantic": round(sem, 4),
                 "bm25": round(bm_norm, 4),
                 "text": r["text"],
             }
         )
+    return results
 
-    conn.close()
+
+def _record_usage(items: list[dict], db_path: Path, personal_db_path: Path) -> None:
+    if not items:
+        return
+    pub_ids = [r["id"] for r in items if r.get("compartment") != "personal"]
+    priv_ids = [r["id"] for r in items if r.get("compartment") == "personal"]
+    today_str = datetime.now().strftime("%Y-%m-%d")
+
+    for target_db, id_list in ((db_path, pub_ids), (personal_db_path, priv_ids)):
+        if not id_list or not target_db.exists():
+            continue
+        conn = connect_db(target_db)
+        try:
+            ph = ",".join("?" for _ in id_list)
+            conn.execute(
+                f"UPDATE chunks SET access_count = access_count + 1, last_accessed = ? WHERE id IN ({ph})",
+                [today_str, *id_list],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def search(
+    query: str,
+    compartments: list[str] | None = None,
+    include_personal: bool = False,
+    top_k: int = 5,
+    use_embeddings: bool | None = None,
+    max_tokens: int | None = None,
+    max_per_file: int | None = 2,
+    record_usage: bool = True,
+    cfg: dict | None = None,
+    db_path: Path | None = None,
+    personal_db_path: Path | None = None,
+) -> list[dict]:
+    cfg = cfg or load_config()
+    target_db = db_path or cfg["db_path"]
+    target_priv_db = personal_db_path or cfg["personal_db_path"]
+    use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
+
+    if compartments:
+        allowed = [c for c in compartments if c in COMPARTMENTS_ALL]
+    else:
+        allowed = list(COMPARTMENTS_ALL if include_personal else COMPARTMENTS_PUBLIC)
+
+    if not include_personal:
+        allowed = [c for c in allowed if c != "personal"]
+    if not allowed:
+        return []
+
+    pub_allowed = [c for c in allowed if c != "personal"]
+    priv_requested = include_personal and ("personal" in allowed)
+
+    if (pub_allowed and not target_db.exists()) or (priv_requested and not target_priv_db.exists()):
+        index_all(cfg=cfg, db_path=target_db, personal_db_path=target_priv_db, use_embeddings=use_emb)
+
+    tokens = _tokenize_query(query)
+    q_vec = None
+    if use_emb:
+        q_embs = get_embeddings([query], cfg)
+        if q_embs and q_embs[0]:
+            q_vec = _l2_normalize(q_embs[0])
+
+    results: list[dict] = []
+    if pub_allowed and target_db.exists():
+        conn_pub = connect_db(target_db)
+        try:
+            results.extend(_search_conn(conn_pub, pub_allowed, tokens, q_vec))
+        finally:
+            conn_pub.close()
+
+    if priv_requested and target_priv_db.exists():
+        conn_priv = connect_db(target_priv_db)
+        try:
+            results.extend(_search_conn(conn_priv, ["personal"], tokens, q_vec))
+        finally:
+            conn_priv.close()
+
     results.sort(key=lambda x: x["score"], reverse=True)
-    return results[:top_k]
+
+    chosen: list[dict] = []
+    per_file: dict[str, int] = {}
+    char_budget = (max_tokens * 4) if max_tokens is not None else None
+    used_chars = 0
+
+    for r in results:
+        p = r["path"]
+        if max_per_file is not None and per_file.get(p, 0) >= max_per_file:
+            continue
+        t_len = len(r["text"])
+        if char_budget is not None and chosen and (used_chars + t_len > char_budget):
+            continue
+        chosen.append(r)
+        per_file[p] = per_file.get(p, 0) + 1
+        used_chars += t_len
+        if len(chosen) >= top_k:
+            break
+
+    if record_usage and chosen:
+        _record_usage(chosen, target_db, target_priv_db)
+
+    return chosen
+
+
+def search_index(
+    query: str,
+    compartments: list[str] | None = None,
+    include_personal: bool = False,
+    top_k: int = 8,
+    max_per_file: int | None = 2,
+    use_embeddings: bool | None = None,
+    cfg: dict | None = None,
+    db_path: Path | None = None,
+    personal_db_path: Path | None = None,
+) -> list[dict]:
+    """Step 1 (Progressive Disclosure): returns compact index entries (~40-60 tokens/item)."""
+    raw = search(
+        query,
+        compartments=compartments,
+        include_personal=include_personal,
+        top_k=top_k,
+        use_embeddings=use_embeddings,
+        max_tokens=None,
+        max_per_file=max_per_file,
+        record_usage=False,
+        cfg=cfg,
+        db_path=db_path,
+        personal_db_path=personal_db_path,
+    )
+    index_items = []
+    for r in raw:
+        preview = " ".join(r["text"].splitlines()).strip()[:70]
+        index_items.append(
+            {
+                "id": r["id"],
+                "compartment": r["compartment"],
+                "score": r["score"],
+                "path": r["path"],
+                "lines": r["lines"],
+                "heading": r["heading"][:70],
+                "validity": r["validity"],
+                "scope": r["scope"],
+                "doc_date": r["doc_date"],
+                "preview": preview,
+            }
+        )
+    return index_items
+
+
+def _fetch_details_from_db(conn: sqlite3.Connection, ids: list[int], allowed: list[str]) -> list[dict]:
+    if not ids or not allowed:
+        return []
+    id_ph = ",".join("?" for _ in ids)
+    c_ph = ",".join("?" for _ in allowed)
+    rows = conn.execute(
+        f"""
+        SELECT id, path, compartment, heading, line_start, line_end, doc_date,
+               validity, scope, access_count, utility, supersedes, text
+        FROM chunks
+        WHERE id IN ({id_ph}) AND compartment IN ({c_ph})
+        """,
+        [*ids, *allowed],
+    ).fetchall()
+    out = []
+    for r in rows:
+        out.append(
+            {
+                "id": r["id"],
+                "path": r["path"],
+                "compartment": r["compartment"],
+                "heading": r["heading"],
+                "lines": f"{r['line_start']}-{r['line_end']}",
+                "doc_date": r["doc_date"],
+                "validity": r["validity"],
+                "scope": r["scope"] or "global_rule",
+                "access_count": int(r["access_count"] or 0),
+                "utility": round(float(r["utility"] if r["utility"] is not None else 1.0), 3),
+                "supersedes": r["supersedes"] or "",
+                "score": 1.0,
+                "text": r["text"],
+            }
+        )
+    return out
+
+
+def get_details(
+    ids: list[int],
+    include_personal: bool = False,
+    max_tokens: int = 2000,
+    cfg: dict | None = None,
+    db_path: Path | None = None,
+    personal_db_path: Path | None = None,
+) -> list[dict]:
+    """Step 2 (Progressive Disclosure): fetches lossless full text for selected chunk IDs."""
+    cfg = cfg or load_config()
+    target_db = db_path or cfg["db_path"]
+    target_priv_db = personal_db_path or cfg["personal_db_path"]
+
+    clean_ids: list[int] = []
+    seen: set[int] = set()
+    for raw_id in ids:
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+            continue
+        if raw_id not in seen:
+            seen.add(raw_id)
+            clean_ids.append(raw_id)
+        if len(clean_ids) >= 10:
+            break
+    if not clean_ids:
+        return []
+
+    found_map: dict[int, dict] = {}
+    if include_personal:
+        # Strict domain separation prevents numeric row-ID collision between public and personal DBs
+        if target_priv_db.exists():
+            conn_priv = connect_db(target_priv_db)
+            try:
+                for item in _fetch_details_from_db(conn_priv, clean_ids, ["personal"]):
+                    found_map[item["id"]] = item
+            finally:
+                conn_priv.close()
+    elif target_db.exists():
+        conn_pub = connect_db(target_db)
+        try:
+            for item in _fetch_details_from_db(conn_pub, clean_ids, list(COMPARTMENTS_PUBLIC)):
+                found_map[item["id"]] = item
+        finally:
+            conn_pub.close()
+
+    ordered: list[dict] = []
+    char_budget = max(200, max_tokens) * 4
+    used_chars = 0
+    for cid in clean_ids:
+        item = found_map.get(cid)
+        if not item:
+            continue
+        t_len = len(item["text"])
+        if ordered and (used_chars + t_len > char_budget):
+            continue
+        ordered.append(item)
+        used_chars += t_len
+
+    if ordered:
+        _record_usage(ordered, target_db, target_priv_db)
+
+    return ordered
+
+
+def get_task_guidance(
+    task: str,
+    compartments: list[str] | None = None,
+    max_pairs: int = 3,
+    max_antibodies: int = 3,
+    max_tokens: int = 700,
+    cfg: dict | None = None,
+    db_path: Path | None = None,
+) -> dict:
+    """Active Layer 5 feedback: retrieves relevant DPO pairs and atomic antibodies for a task."""
+    cfg = cfg or load_config()
+    target_db = db_path or cfg["db_path"]
+    if not target_db.exists():
+        if db_path is None:
+            index_all(cfg=cfg, db_path=target_db, personal_db_path=cfg["personal_db_path"])
+        else:
+            return {"task": task, "dpo_pairs": [], "antibodies": [], "tokens_est": 0}
+
+    allowed = [c for c in (compartments or COMPARTMENTS_PUBLIC) if c in COMPARTMENTS_PUBLIC]
+    if not allowed:
+        return {"task": task, "dpo_pairs": [], "antibodies": [], "tokens_est": 0}
+
+    dpo_name = Path(cfg["dpo_dataset_path"]).name if "dpo_dataset_path" in cfg else "dpo_dataset.jsonl"
+    anti_name = Path(cfg["antibodies_path"]).name if "antibodies_path" in cfg else "antibodies.md"
+
+    tokens = _tokenize_query(task)
+    conn = connect_db(target_db)
+    try:
+        c_ph = ",".join("?" for _ in allowed)
+        bm25_scores: dict[int, float] = {}
+        if tokens:
+            fts_expr = _fts_expr(tokens)
+            try:
+                sql_fts = f"""
+                    SELECT c.id, bm25(chunks_fts) AS bscore
+                    FROM chunks_fts
+                    JOIN chunks c ON chunks_fts.rowid = c.id
+                    WHERE chunks_fts MATCH ?
+                      AND c.compartment IN ({c_ph})
+                      AND (c.path LIKE ? OR c.path LIKE ?)
+                    ORDER BY bscore ASC
+                    LIMIT 40
+                """
+                for r in conn.execute(sql_fts, [fts_expr, *allowed, f"%{dpo_name}", f"%{anti_name}"]).fetchall():
+                    bm25_scores[r["id"]] = max(0.0, -float(r["bscore"]))
+            except sqlite3.OperationalError as e:
+                sys.stderr.write(f"[mnemosine] L5 FTS warning: {e}\n")
+
+        sel_cols = "id, path, compartment, heading, line_start, line_end, validity, utility, text"
+        if bm25_scores:
+            id_list = list(bm25_scores.keys())
+            id_ph = ",".join("?" for _ in id_list)
+            rows = conn.execute(
+                f"SELECT {sel_cols} FROM chunks WHERE id IN ({id_ph}) AND compartment IN ({c_ph})",
+                [*id_list, *allowed],
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT {sel_cols} FROM chunks
+                WHERE compartment IN ({c_ph})
+                  AND (path LIKE ? OR path LIKE ?)
+                LIMIT 20
+                """,
+                [*allowed, f"%{dpo_name}", f"%{anti_name}"],
+            ).fetchall()
+    finally:
+        conn.close()
+
+    max_bm = max(bm25_scores.values()) if bm25_scores else 1.0
+    if max_bm <= 1e-9:
+        max_bm = 1.0
+
+    tok_set = set(tokens)
+    scored_dpo = []
+    scored_anti = []
+    for r in rows:
+        cid = r["id"]
+        bm_norm = (bm25_scores.get(cid, 0.0) / max_bm) if cid in bm25_scores else 0.1
+        head_norm = normalize_text(r["heading"] + " " + r["text"][:200])
+        hits = sum(1 for t in tok_set if t in head_norm)
+        util = max(0.3, min(2.0, float(r["utility"] if r["utility"] is not None else 1.0)))
+        sc = (0.85 * bm_norm + min(0.15, 0.04 * hits)) * util
+        if r["validity"] in ("historical", "superseded"):
+            sc *= 0.45
+        entry = {
+            "id": cid,
+            "path": r["path"],
+            "compartment": r["compartment"],
+            "lines": f"{r['line_start']}-{r['line_end']}",
+            "heading": r["heading"],
+            "utility": round(util, 3),
+            "score": round(sc, 4),
+            "text": r["text"],
+        }
+        if r["path"].lower().endswith(dpo_name.lower()):
+            scored_dpo.append(entry)
+        else:
+            scored_anti.append(entry)
+
+    scored_dpo.sort(key=lambda x: x["score"], reverse=True)
+    scored_anti.sort(key=lambda x: x["score"], reverse=True)
+
+    char_budget = max(200, max_tokens) * 4
+    used_chars = 0
+    dpo_out: list[dict] = []
+    anti_out: list[dict] = []
+
+    for item in scored_anti[:max_antibodies]:
+        t_len = len(item["text"])
+        if (dpo_out or anti_out) and used_chars + t_len > char_budget:
+            continue
+        anti_out.append(item)
+        used_chars += t_len
+
+    for item in scored_dpo[:max_pairs]:
+        t_len = len(item["text"])
+        if (dpo_out or anti_out) and used_chars + t_len > char_budget:
+            continue
+        dpo_out.append(item)
+        used_chars += t_len
+
+    return {
+        "task": task,
+        "dpo_pairs": dpo_out,
+        "antibodies": anti_out,
+        "tokens_est": used_chars // 4,
+    }
+
+
+def record_l5_utility(
+    chunk_id: int,
+    delta: float,
+    cfg: dict | None = None,
+    db_path: Path | None = None,
+) -> dict:
+    """Adjusts chunk utility weight in public DB within clamped [0.3, 2.0]."""
+    cfg = cfg or load_config()
+    target_db = db_path or cfg["db_path"]
+    if not target_db.exists():
+        raise FileNotFoundError(f"Public DB not found: {target_db}")
+    conn = connect_db(target_db)
+    try:
+        row = conn.execute("SELECT id, utility FROM chunks WHERE id = ?", (chunk_id,)).fetchone()
+        if not row:
+            raise ValueError(f"Chunk not found: {chunk_id}")
+        cur = float(row["utility"] if row["utility"] is not None else 1.0)
+        new_val = round(max(0.3, min(2.0, cur + float(delta))), 4)
+        conn.execute("UPDATE chunks SET utility = ? WHERE id = ?", (new_val, chunk_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"id": chunk_id, "utility": new_val}
+
+
+def _resolve_inbox_dest(compartment: str, cfg: dict) -> Path:
+    inbox_map = cfg.get("inbox_by_compartment") or {}
+    if compartment in inbox_map:
+        return Path(inbox_map[compartment])
+    return (cfg["memory_dir"] / compartment / "inbox.md").resolve()
 
 
 def save_fact(
@@ -537,38 +1223,137 @@ def save_fact(
     fact_type: str,
     content: str,
     validity: str = "active",
+    scope: str = "one_off",
+    supersedes: str = "",
     cfg: dict | None = None,
     db_path: Path | None = None,
+    personal_db_path: Path | None = None,
+    use_embeddings: bool | None = None,
 ) -> dict:
     cfg = cfg or load_config()
+    if compartment not in COMPARTMENTS_ALL:
+        raise ValueError(f"Invalid compartment: {compartment}")
+    if scope not in VALID_SCOPES:
+        raise ValueError(f"Invalid scope: {scope}")
+    if fact_type == "antibody" and compartment == "personal":
+        raise ValueError("Antibodies cannot be stored in the isolated `personal` compartment.")
+
     target_db = db_path or cfg["db_path"]
-    comp = compartment if compartment in COMPARTMENTS_ALL else "technical"
+    target_priv_db = personal_db_path or cfg["personal_db_path"]
+    use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
+
+    proj_clean, s_p = scrub_secrets(project.strip())
+    cont_clean, s_c = scrub_secrets(content.strip())
+    sup_clean, s_s = scrub_secrets(supersedes.strip()[:120].replace("|", "/"))
+    total_secrets = s_p + s_c + s_s
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     if fact_type == "antibody":
         dest: Path = cfg["antibodies_path"]
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.exists():
-            dest.write_text("# Antibodies Registry\n\n| ID | Area | Failure / Symptom | Verifiable Rule |\n|---|---|---|---|\n", encoding="utf-8")
-        line = f"| ANT-{datetime.now().strftime('%m%d%H%M')} | {comp} | {project}: {content.strip()} | Registered automatically |\n"
-        with dest.open("a", encoding="utf-8") as f:
-            f.write(line)
+        rel_mem = dest.relative_to(cfg["memory_dir"]).as_posix() if dest.is_relative_to(cfg["memory_dir"]) else dest.as_posix()
+        comp_real = classify_compartment(rel_mem, cfg) or "technical"
+        if comp_real == "personal":
+            raise ValueError("Antibody destination classified as personal.")
+        header = "# Antibodies Registry\n\n| ID | Area | Failure / Symptom | Verifiable Rule |\n|---|---|---|---|\n"
+        block = f"| ANT-{datetime.now().strftime('%m%d%H%M')} | {compartment} | {proj_clean}: {cont_clean} | Registered automatically (scope: {scope}) |\n"
+        dest_db = target_db
     else:
-        dest = cfg["inbox_path"]
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.exists():
-            dest.write_text("# Staging Inbox\n> Observations awaiting review before promotion.\n\n", encoding="utf-8")
-        block = f"## [{ts}] {project} ({comp} | {fact_type} | {validity})\n- {content.strip()}\n\n"
-        with dest.open("a", encoding="utf-8") as f:
-            f.write(block)
+        dest = _resolve_inbox_dest(compartment, cfg)
+        rel_mem = dest.relative_to(cfg["memory_dir"]).as_posix() if dest.is_relative_to(cfg["memory_dir"]) else dest.as_posix()
+        comp_real = classify_compartment(rel_mem, cfg)
+        if comp_real != compartment:
+            raise ValueError(
+                f"Write isolation failure: compartment={compartment!r}, destination={rel_mem!r} resolved to {comp_real!r}."
+            )
+        header = f"# Staging Inbox ({compartment})\n> Observations awaiting review before promotion.\n\n"
+        sup_part = f" | supersedes: {sup_clean}" if sup_clean else ""
+        block = f"## [{ts}] {proj_clean} ({compartment} | {fact_type} | {validity} | scope: {scope}{sup_part})\n- {cont_clean}\n\n"
+        dest_db = target_priv_db if compartment == "personal" else target_db
 
-    conn = connect_db(target_db)
-    rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix()
-    rel_mem = dest.relative_to(cfg["memory_dir"]).as_posix() if dest.is_relative_to(cfg["memory_dir"]) else rel_ws
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.exists():
+        dest.write_text(header, encoding="utf-8")
+    with dest.open("a", encoding="utf-8") as f:
+        f.write(block)
+
+    rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix() if dest.is_relative_to(cfg["workspace_root"]) else rel_mem
+    conn = connect_db(dest_db)
+    try:
+        _, n = index_file(conn, dest, rel_ws, comp_real or compartment, cfg, force=True, use_embeddings=use_emb)
+    finally:
+        conn.close()
+
+    return {
+        "saved_to": rel_ws,
+        "chunks_reindexed": n,
+        "compartment": comp_real,
+        "scope": scope,
+        "supersedes": sup_clean,
+        "target_db": dest_db.name,
+        "secrets_redacted": total_secrets,
+    }
+
+
+def save_episode(
+    title: str,
+    problem: str,
+    discarded: str,
+    decision: str,
+    evidence: str,
+    status: str = "active",
+    cfg: dict | None = None,
+    db_path: Path | None = None,
+    use_embeddings: bool | None = None,
+) -> dict:
+    """Appends a 5-field technical Episodic Card to episodes_path and reindexes public DB."""
+    if status not in ("active", "historical", "superseded"):
+        raise ValueError(f"Invalid episode status: {status}")
+
+    cfg = cfg or load_config()
+    target_db = db_path or cfg["db_path"]
+    use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
+
+    t_clean, s1 = scrub_secrets(title.strip())
+    p_clean, s2 = scrub_secrets(problem.strip())
+    d_clean, s3 = scrub_secrets(discarded.strip())
+    dec_clean, s4 = scrub_secrets(decision.strip())
+    e_clean, s5 = scrub_secrets(evidence.strip())
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    dest = Path(cfg["episodes_path"]) if "episodes_path" in cfg else (cfg["memory_dir"] / "technical" / "episodes.md")
+    rel_mem = dest.relative_to(cfg["memory_dir"]).as_posix() if dest.is_relative_to(cfg["memory_dir"]) else dest.as_posix()
     comp_real = classify_compartment(rel_mem, cfg) or "technical"
-    _, n = index_file(conn, dest, rel_ws, comp_real, cfg, force=True)
-    conn.close()
-    return {"saved_to": rel_ws, "chunks_reindexed": n, "compartment": comp_real}
+    if comp_real == "personal":
+        raise ValueError("Episode destination cannot be inside personal compartment.")
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.exists():
+        dest.write_text("# Episodic Cards\n\n", encoding="utf-8")
+
+    block = (
+        f"\n### [EPISODE {today}] {t_clean}\n"
+        f"- **Problem:** {p_clean}\n"
+        f"- **Discarded and why:** {d_clean}\n"
+        f"- **Decision:** {dec_clean}\n"
+        f"- **Evidence:** {e_clean}\n"
+        f"- **Status:** {status} | scope: global_rule\n"
+    )
+    with dest.open("a", encoding="utf-8") as f:
+        f.write(block)
+
+    rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix() if dest.is_relative_to(cfg["workspace_root"]) else rel_mem
+    conn = connect_db(target_db)
+    try:
+        _, n = index_file(conn, dest, rel_ws, comp_real, cfg, force=True, use_embeddings=use_emb)
+    finally:
+        conn.close()
+
+    return {
+        "saved_to": rel_ws,
+        "chunks_reindexed": n,
+        "status": status,
+        "secrets_redacted": s1 + s2 + s3 + s4 + s5,
+    }
 
 
 def log_dpo_pair(
@@ -579,9 +1364,18 @@ def log_dpo_pair(
     generation: str = "gen1",
     cfg: dict | None = None,
     db_path: Path | None = None,
+    use_embeddings: bool | None = None,
 ) -> dict:
+    if category not in COMPARTMENTS_PUBLIC:
+        raise ValueError(f"Invalid DPO category: {category}")
     cfg = cfg or load_config()
     target_db = db_path or cfg["db_path"]
+    use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
+
+    p_clean, s1 = scrub_secrets(prompt.strip())
+    r_clean, s2 = scrub_secrets(rejected.strip())
+    c_clean, s3 = scrub_secrets(chosen.strip())
+
     dest: Path = cfg["dpo_dataset_path"]
     dest.parent.mkdir(parents=True, exist_ok=True)
     idx = 1
@@ -592,85 +1386,258 @@ def log_dpo_pair(
         "generation": generation,
         "date": datetime.now().strftime("%Y-%m-%d"),
         "category": category,
-        "prompt": prompt.strip(),
-        "rejected": rejected.strip(),
-        "chosen": chosen.strip(),
+        "prompt": p_clean,
+        "rejected": r_clean,
+        "chosen": c_clean,
     }
     with dest.open("a", encoding="utf-8") as f:
         f.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
     conn = connect_db(target_db)
-    rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix()
-    _, n = index_file(conn, dest, rel_ws, "technical", cfg, force=True)
-    conn.close()
-    return {"id": obj["id"], "saved_to": rel_ws, "chunks_reindexed": n}
+    try:
+        rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix() if dest.is_relative_to(cfg["workspace_root"]) else dest.as_posix()
+        _, n = index_file(conn, dest, rel_ws, "technical", cfg, force=True, use_embeddings=use_emb)
+    finally:
+        conn.close()
+    return {"id": obj["id"], "saved_to": rel_ws, "chunks_reindexed": n, "secrets_redacted": s1 + s2 + s3}
 
 
-def get_stats(cfg: dict | None = None, db_path: Path | None = None, conn: sqlite3.Connection | None = None) -> dict:
+def drift_scan(cfg: dict | None = None) -> dict:
+    """Detects broken workspace paths referenced in active public markdown notes."""
     cfg = cfg or load_config()
-    target_db = db_path or cfg["db_path"]
-    owned = conn is None
-    if owned:
-        conn = connect_db(target_db)
-    by_comp = {}
-    for row in conn.execute(
-        "SELECT compartment, COUNT(*) AS n_chunks, SUM(CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END) AS with_emb FROM chunks GROUP BY compartment"
-    ).fetchall():
-        by_comp[row["compartment"]] = {"chunks": row["n_chunks"], "with_embedding": row["with_emb"]}
-    total_files = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-    total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-    if owned:
+    mem_dir: Path = cfg["memory_dir"]
+    ws_root: Path = cfg["workspace_root"]
+    skip_dirs = ("backups/", "trash/", "personal/", "benchmarks_out/")
+    files_scanned = 0
+    refs_verified = 0
+    broken: list[dict] = []
+
+    if not mem_dir.exists():
+        return {"files_scanned": 0, "refs_verified": 0, "broken": [], "total_broken": 0}
+
+    for fp in sorted(mem_dir.rglob("*.md")):
+        rel_mem = fp.relative_to(mem_dir).as_posix()
+        if any(s in rel_mem.lower() for s in skip_dirs):
+            continue
+        if classify_compartment(rel_mem, cfg) == "personal":
+            continue
+        rel_ws = fp.relative_to(ws_root).as_posix() if fp.is_relative_to(ws_root) else rel_mem
+
+        files_scanned += 1
+        in_fence = False
+        section_historical = False
+        seen_in_file: set[str] = set()
+
+        for lineno, raw_line in enumerate(fp.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+            s = raw_line.strip()
+            if s.startswith("```"):
+                in_fence = not in_fence
+                continue
+            if re.match(r"^#{1,3}\s+", s):
+                norm_h = normalize_text(s)
+                section_historical = any(
+                    tag in norm_h for tag in ("[historical", "[superseded", "status: historical", "status: superseded")
+                )
+            if in_fence or section_historical:
+                continue
+            norm_line = normalize_text(raw_line)
+            if any(tag in norm_line for tag in ("[historical", "[superseded", "missing", "deleted", "moved")):
+                continue
+
+            matches = [m.group(1) for m in _DRIFT_BACKTICK_RE.finditer(raw_line)]
+            if not matches:
+                matches = [m.group(1) for m in _DRIFT_PATH_RE.finditer(raw_line)]
+            for raw_cand in matches:
+                cand = raw_cand.strip("`'\"),;:")
+                if cand.endswith(".") and not re.search(r"\.[a-z0-9]{1,6}$", cand, re.I):
+                    cand = cand.rstrip(".")
+                if not cand or len(cand) < 4:
+                    continue
+                if any(bad in cand for bad in ("*", "<", ">", "{", "}", "...", "http", "[")):
+                    continue
+                if cand.rstrip("/") in ("src", "templates", "examples", "docs", "scripts", "tests", ".agents"):
+                    continue
+                if cand in seen_in_file:
+                    continue
+                seen_in_file.add(cand)
+                refs_verified += 1
+                if not (ws_root / cand).exists():
+                    broken.append({"file": rel_ws, "line": lineno, "referenced_path": cand})
+
+    return {
+        "files_scanned": files_scanned,
+        "refs_verified": refs_verified,
+        "broken": broken,
+        "total_broken": len(broken),
+    }
+
+
+def _stats_single_db(db_path: Path) -> dict:
+    if not db_path.exists():
+        return {"files": 0, "chunks": 0, "compartments": {}, "personal_chunks": 0}
+    conn = connect_db(db_path)
+    try:
+        by_comp = {}
+        for row in conn.execute(
+            "SELECT compartment, COUNT(*) AS n_chunks, SUM(CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END) AS with_emb FROM chunks GROUP BY compartment"
+        ).fetchall():
+            by_comp[row["compartment"]] = {"chunks": row["n_chunks"], "with_embedding": row["with_emb"]}
+        total_files = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        personal_chunks = conn.execute("SELECT COUNT(*) FROM chunks WHERE compartment = 'personal'").fetchone()[0]
+    finally:
         conn.close()
     return {
-        "db_path": str(target_db),
-        "total_files": total_files,
-        "total_chunks": total_chunks,
+        "files": total_files,
+        "chunks": total_chunks,
         "compartments": by_comp,
+        "personal_chunks": personal_chunks,
+    }
+
+
+def get_stats(
+    cfg: dict | None = None,
+    db_path: Path | None = None,
+    personal_db_path: Path | None = None,
+) -> dict:
+    cfg = cfg or load_config()
+    target_db = db_path or cfg["db_path"]
+    target_priv_db = personal_db_path or cfg["personal_db_path"]
+
+    pub = _stats_single_db(target_db)
+    priv = _stats_single_db(target_priv_db)
+    combined = dict(pub["compartments"])
+    for k, v in priv["compartments"].items():
+        combined[k] = v
+
+    return {
+        "db_public": str(target_db),
+        "db_personal": str(target_priv_db),
+        "personal_in_public_db": pub["personal_chunks"],
+        "total_files": pub["files"] + priv["files"],
+        "total_chunks": pub["chunks"] + priv["chunks"],
+        "compartments": combined,
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Project Mnemosine - Hybrid Compartmentalized Memory CLI")
+    parser = argparse.ArgumentParser(description="Project Mnemosine - Hybrid Compartmentalized Memory CLI (V4.3)")
     parser.add_argument("--config", help="Path to mnemosine config JSON")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_idx = sub.add_parser("index", help="Index memory directory into SQLite FTS5 + embeddings")
+    p_idx = sub.add_parser("index", help="Index memory directory into physically isolated public and personal SQLite FTS5 DBs")
     p_idx.add_argument("--force", action="store_true")
+    p_idx.add_argument("--embeddings", action="store_true", help="Compute optional embeddings (requires configured provider)")
 
     p_sea = sub.add_parser("search", help="Search memory across allowed compartments")
     p_sea.add_argument("query", type=str)
     p_sea.add_argument("--compartments", nargs="*", default=None)
-    p_sea.add_argument("--personal", action="store_true", help="Explicitly allow querying isolated personal compartment")
+    p_sea.add_argument("--personal", action="store_true", help="Explicitly allow querying isolated personal DB")
     p_sea.add_argument("--top-k", type=int, default=5)
+    p_sea.add_argument("--max-tokens", type=int, default=None)
+    p_sea.add_argument("--embeddings", action="store_true")
     p_sea.add_argument("--json", action="store_true")
 
-    sub.add_parser("stats", help="Show index statistics")
+    p_ind = sub.add_parser("search-index", help="Step 1: progressive disclosure compact index lookup")
+    p_ind.add_argument("query", type=str)
+    p_ind.add_argument("--compartments", nargs="*", default=None)
+    p_ind.add_argument("--personal", action="store_true")
+    p_ind.add_argument("--top-k", type=int, default=8)
+    p_ind.add_argument("--json", action="store_true")
 
-    p_sav = sub.add_parser("save", help="Save a fact or antibody and reindex")
+    p_det = sub.add_parser("details", help="Step 2: fetch full text by chunk IDs")
+    p_det.add_argument("ids", nargs="+", type=int)
+    p_det.add_argument("--personal", action="store_true")
+    p_det.add_argument("--max-tokens", type=int, default=2000)
+
+    p_gui = sub.add_parser("guidance", help="Active L5 guidance: DPO pairs + atomic antibodies for a task")
+    p_gui.add_argument("task", type=str)
+    p_gui.add_argument("--compartments", nargs="*", default=None)
+    p_gui.add_argument("--max-tokens", type=int, default=700)
+
+    p_ep = sub.add_parser("episode", help="Record a 5-field technical Episodic Card")
+    p_ep.add_argument("--title", required=True)
+    p_ep.add_argument("--problem", required=True)
+    p_ep.add_argument("--discarded", required=True)
+    p_ep.add_argument("--decision", required=True)
+    p_ep.add_argument("--evidence", required=True)
+    p_ep.add_argument("--status", default="active")
+
+    sub.add_parser("drift", help="Scan active public notes for broken workspace path references")
+    sub.add_parser("stats", help="Show index statistics across public and personal DBs")
+
+    p_sav = sub.add_parser("save", help="Save a fact or antibody into its isolated compartment inbox and reindex")
     p_sav.add_argument("--compartment", default="technical")
     p_sav.add_argument("--project", required=True)
     p_sav.add_argument("--type", default="fact")
     p_sav.add_argument("--content", required=True)
     p_sav.add_argument("--validity", default="active")
+    p_sav.add_argument("--scope", default="one_off")
+    p_sav.add_argument("--supersedes", default="")
 
     args = parser.parse_args()
     cfg = load_config(args.config)
 
     if args.cmd == "index":
-        print(json.dumps(index_all(cfg=cfg, force=args.force), ensure_ascii=False, indent=2))
+        print(json.dumps(index_all(cfg=cfg, force=args.force, use_embeddings=args.embeddings or None), ensure_ascii=False, indent=2))
     elif args.cmd == "stats":
         print(json.dumps(get_stats(cfg=cfg), ensure_ascii=False, indent=2))
     elif args.cmd == "search":
-        res = search(args.query, compartments=args.compartments, include_personal=args.personal, top_k=args.top_k, cfg=cfg)
+        res = search(
+            args.query,
+            compartments=args.compartments,
+            include_personal=args.personal,
+            top_k=args.top_k,
+            max_tokens=args.max_tokens,
+            use_embeddings=args.embeddings or None,
+            cfg=cfg,
+        )
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
             for i, r in enumerate(res, 1):
-                print(f"[{i}] ({r['compartment']} | score={r['score']} | {r['path']}:{r['lines']}) {r['heading']}")
+                print(f"[{i}] (id={r['id']} | {r['compartment']} | score={r['score']} | {r['path']}:{r['lines']} | {r['scope']}) {r['heading']}")
                 print(r["text"][:400] + ("..." if len(r["text"]) > 400 else ""))
                 print("-" * 60)
+    elif args.cmd == "search-index":
+        res = search_index(
+            args.query,
+            compartments=args.compartments,
+            include_personal=args.personal,
+            top_k=args.top_k,
+            cfg=cfg,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "details":
+        res = get_details(args.ids, include_personal=args.personal, max_tokens=args.max_tokens, cfg=cfg)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "guidance":
+        res = get_task_guidance(args.task, compartments=args.compartments, max_tokens=args.max_tokens, cfg=cfg)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "episode":
+        res = save_episode(
+            args.title,
+            args.problem,
+            args.discarded,
+            args.decision,
+            args.evidence,
+            status=args.status,
+            cfg=cfg,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "drift":
+        print(json.dumps(drift_scan(cfg=cfg), ensure_ascii=False, indent=2))
     elif args.cmd == "save":
-        res = save_fact(args.compartment, args.project, args.type, args.content, validity=args.validity, cfg=cfg)
+        res = save_fact(
+            args.compartment,
+            args.project,
+            args.type,
+            args.content,
+            validity=args.validity,
+            scope=args.scope,
+            supersedes=args.supersedes,
+            cfg=cfg,
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
 
 

@@ -1,8 +1,10 @@
 """
-Project Mnemosine - Deterministic Output Validator (Layer 3)
-------------------------------------------------------------
-Zero-dependency stdlib validator for plain text/Markdown, .docx, .pptx
-(verifying body font size >= 16 pt in slide XML), and Java Allman style.
+Project Mnemosine - Style Compliance Validator (Layer 3, V4.1)
+--------------------------------------------------------------
+Zero-dependency stdlib validator checking deterministic style compliance for
+plain text/Markdown, .docx (body + headers/footers), .pptx (body font size
+>= 16 pt and inherited run count), and Java Allman style (with multiline
+comment /* ... */ and string literal stripping).
 """
 
 import argparse
@@ -44,15 +46,23 @@ BLACKLIST_PATTERNS = [
 
 def _extract_docx_blocks(path: Path) -> list[tuple[str, str]]:
     blocks = []
-    with zipfile.ZipFile(path, "r") as zf:
-        if "word/document.xml" not in zf.namelist():
-            return blocks
-        root = ET.fromstring(zf.read("word/document.xml"))
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-    for idx, p in enumerate(root.findall(".//w:p", ns), start=1):
-        txt = "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
-        if txt:
-            blocks.append((f"paragraph {idx}", txt))
+    with zipfile.ZipFile(path, "r") as zf:
+        names = set(zf.namelist())
+        targets: list[tuple[str, str]] = []
+        if "word/document.xml" in names:
+            targets.append(("word/document.xml", "paragraph"))
+        for h_name in sorted(n for n in names if re.match(r"word/header\d*\.xml$", n)):
+            targets.append((h_name, f"{Path(h_name).stem} p"))
+        for f_name in sorted(n for n in names if re.match(r"word/footer\d*\.xml$", n)):
+            targets.append((f_name, f"{Path(f_name).stem} p"))
+
+        for xml_name, prefix in targets:
+            root = ET.fromstring(zf.read(xml_name))
+            for idx, p in enumerate(root.findall(".//w:p", ns), start=1):
+                txt = "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
+                if txt:
+                    blocks.append((f"{prefix} {idx}", txt))
     return blocks
 
 
@@ -71,6 +81,7 @@ def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
     findings = []
     text_blocks = []
     sizes_seen = []
+    inherited_runs = 0
     slides_count = 0
 
     with zipfile.ZipFile(path, "r") as zf:
@@ -101,7 +112,9 @@ def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
                     sz_val = def_sz
                     if rpr is not None and rpr.get("sz"):
                         sz_val = int(rpr.get("sz")) / 100.0
-                    if sz_val is not None:
+                    if sz_val is None:
+                        inherited_runs += 1
+                    else:
                         sizes_seen.append(sz_val)
                         if sz_val < min_pt and len(t_val.strip()) > 15:
                             findings.append(
@@ -123,22 +136,101 @@ def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
         "slides": slides_count,
         "min_pt": min(sizes_seen) if sizes_seen else None,
         "max_pt": max(sizes_seen) if sizes_seen else None,
+        "inherited_runs_count": inherited_runs,
         "ok": len(findings) == 0,
         "findings": findings,
     }
 
 
+def _strip_java_comments_and_strings(src: str) -> list[str]:
+    """Strips //, /* ... */ comments and string/char literals while keeping exact line numbers."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    state = "NORMAL"
+
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+
+        if state == "NORMAL":
+            if ch == "/" and nxt == "/":
+                state = "LINE_COMMENT"
+                i += 2
+                continue
+            if ch == "/" and nxt == "*":
+                state = "BLOCK_COMMENT"
+                out.append("  ")
+                i += 2
+                continue
+            if ch == '"':
+                state = "DOUBLE_QUOTE"
+                out.append('""')
+                i += 1
+                continue
+            if ch == "'":
+                state = "SINGLE_QUOTE"
+                out.append("''")
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+        elif state == "LINE_COMMENT":
+            if ch == "\n":
+                out.append("\n")
+                state = "NORMAL"
+            i += 1
+        elif state == "BLOCK_COMMENT":
+            if ch == "*" and nxt == "/":
+                out.append("  ")
+                state = "NORMAL"
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+        elif state == "DOUBLE_QUOTE":
+            if ch == "\\" and i + 1 < n:
+                if nxt == "\n":
+                    out.append("\n")
+                i += 2
+                continue
+            if ch == "\n":
+                out.append("\n")
+                state = "NORMAL"
+            elif ch == '"':
+                state = "NORMAL"
+            i += 1
+        elif state == "SINGLE_QUOTE":
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "\n":
+                out.append("\n")
+                state = "NORMAL"
+            elif ch == "'":
+                state = "NORMAL"
+            i += 1
+
+    return "".join(out).splitlines()
+
+
 def validate_java(path: Path | None = None, code: str | None = None) -> dict:
     src = code if code is not None else path.read_text(encoding="utf-8", errors="replace")
     findings = []
-    for num, line in enumerate(src.splitlines(), start=1):
-        clean = re.sub(r"//.*$", "", line)
-        clean = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"', '""', clean)
+    raw_lines = src.splitlines()
+    clean_lines = _strip_java_comments_and_strings(src)
+
+    for num in range(1, max(len(raw_lines), len(clean_lines)) + 1):
+        line = raw_lines[num - 1] if num - 1 < len(raw_lines) else ""
+        clean = clean_lines[num - 1] if num - 1 < len(clean_lines) else ""
+        if EMOJI_RE.search(line):
+            findings.append({"category": "emoji", "rule": "Emoji found in source code", "location": f"line {num}", "snippet": line.strip()[:120]})
         s = clean.strip()
         if not s:
             continue
-        if EMOJI_RE.search(line):
-            findings.append({"category": "emoji", "rule": "Emoji found in source code", "location": f"line {num}", "snippet": line.strip()[:120]})
         if "{" in s and s != "{" and not re.search(r"=\s*\{[^}]*\}\s*;?$", s):
             findings.append({"category": "java_allman", "rule": "Opening brace '{' must be on its own line (Allman)", "location": f"line {num}", "snippet": line.strip()[:120]})
         if re.search(r"\}\s*else\b", s):
@@ -171,9 +263,9 @@ def validate_file(path_str: str) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Project Mnemosine Deterministic Validator")
+    parser = argparse.ArgumentParser(description="Project Mnemosine Style Compliance Validator (V4.1)")
     parser.add_argument("path", nargs="?", help="File path (.docx, .pptx, .java, .md, .txt)")
-    parser.add_argument("--text", help="Inline text to scan for AI footprints")
+    parser.add_argument("--text", help="Inline text to scan for style compliance")
     parser.add_argument("--java-text", help="Inline Java code to validate Allman style")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()

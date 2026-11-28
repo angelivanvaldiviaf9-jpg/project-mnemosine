@@ -12,6 +12,12 @@ def _resolve_path(base: Path, value: str) -> Path:
     return p if p.is_absolute() else (base / p).resolve()
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    if name in os.environ:
+        return os.environ[name].strip() == "1"
+    return bool(default)
+
+
 def load_config(config_path: str | Path | None = None) -> dict:
     """Loads MNEMOSINE_CONFIG, ./mnemosine.config.json, or ./mnemosine.config.example.json."""
     chosen: Path | None = None
@@ -30,15 +36,40 @@ def load_config(config_path: str | Path | None = None) -> dict:
     if not ws_base.is_absolute():
         ws_base = (chosen.parent / ws_base).resolve()
 
+    memory_dir = _resolve_path(ws_base, raw.get("memory_dir", "examples/memory"))
+    db_path = _resolve_path(ws_base, raw.get("db_path", "examples/mnemosine.db"))
+    default_priv_db = db_path.with_name(f"{db_path.stem}_personal{db_path.suffix}")
+    personal_db_path = (
+        _resolve_path(ws_base, raw["personal_db_path"])
+        if raw.get("personal_db_path")
+        else default_priv_db
+    )
+
+    raw_inboxes = raw.get("inbox_by_compartment") or {}
+    inbox_by_compartment = {}
+    for comp in ("style", "technical", "academic", "personal"):
+        if raw_inboxes.get(comp):
+            inbox_by_compartment[comp] = _resolve_path(ws_base, raw_inboxes[comp])
+        elif comp == "technical" and raw.get("inbox_path"):
+            inbox_by_compartment[comp] = _resolve_path(ws_base, raw["inbox_path"])
+        else:
+            inbox_by_compartment[comp] = (memory_dir / comp / "inbox.md").resolve()
+
     return {
         "config_file": chosen,
         "workspace_root": ws_base,
-        "memory_dir": _resolve_path(ws_base, raw.get("memory_dir", "examples/memory")),
-        "db_path": _resolve_path(ws_base, raw.get("db_path", "examples/mnemosine.db")),
-        "inbox_path": _resolve_path(ws_base, raw.get("inbox_path", "examples/memory/technical/inbox.md")),
+        "memory_dir": memory_dir,
+        "db_path": db_path,
+        "personal_db_path": personal_db_path,
+        "inbox_path": inbox_by_compartment["technical"],
+        "inbox_by_compartment": inbox_by_compartment,
         "antibodies_path": _resolve_path(ws_base, raw.get("antibodies_path", "examples/memory/technical/antibodies.md")),
         "dpo_dataset_path": _resolve_path(ws_base, raw.get("dpo_dataset_path", "examples/memory/technical/dpo_dataset.jsonl")),
+        "episodes_path": _resolve_path(ws_base, raw.get("episodes_path", "examples/memory/technical/episodes.md")),
         "tasks_path": _resolve_path(ws_base, raw.get("tasks_path", "examples/tasks.md")),
+        "use_embeddings": _env_bool("MNEMOSINE_USE_EMBEDDINGS", bool(raw.get("use_embeddings", False))),
+        "allow_personal_read": _env_bool("MNEMOSINE_ALLOW_PERSONAL_READ", bool(raw.get("allow_personal_read", False))),
+        "allow_personal_write": _env_bool("MNEMOSINE_ALLOW_PERSONAL_WRITE", bool(raw.get("allow_personal_write", False))),
         "ollama_url": str(raw.get("ollama_url", "http://127.0.0.1:11434")).rstrip("/"),
         "embed_model": str(raw.get("embed_model", "nomic-embed-text:latest")),
         "consolidator_model": str(raw.get("consolidator_model", "qwen3.8:9b")),

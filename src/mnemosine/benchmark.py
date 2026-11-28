@@ -1,15 +1,28 @@
 """
-Project Mnemosine - Reproducible Generational Benchmark (Layer 5)
------------------------------------------------------------------
-Runs 5 verification suites against synthetic fixtures in examples/ using an
-isolated temporary SQLite DB so the repository tree stays clean.
+Project Mnemosine - Reproducible Generational Benchmark (Gen 3 / V4.3)
+----------------------------------------------------------------------
+Runs 6 isolated verification suites using temporary SQLite databases and temp
+workspaces so `examples/` and the repository tree remain clean:
+- Suite A: Pure SQLite FTS5 retrieval (10 queries, Top-3, Recall@5, MRR, dedup, contradiction)
+- Suite B: Physical read + write isolation, secret scrubbing & scope persistence
+- Suite C: Style Compliance Validator (Java /* ... */, .docx headers, V4.3 fixtures)
+- Suite D: Progressive Disclosure token reduction (search_index vs full search_memory)
+- Suite E: 8-tool MCP fail-closed security, no ID collision, consolidator decay & hooks
+- Suite F: drift_scan hygiene & active Layer 5 atomic guidance + utility clamp
 """
 
 import json
+import os
+import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+import time
+import zipfile
+from collections import Counter
+from datetime import datetime, timedelta
 from pathlib import Path
 
 if hasattr(sys.stdin, "reconfigure"):
@@ -24,31 +37,150 @@ REPO_ROOT = SRC_DIR.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from mnemosine import engine, validator
+from mnemosine import consolidator, engine, mcp_server, validator
 from mnemosine.config import load_config
 
 
-def suite_a_retrieval(cfg: dict, db_path: Path) -> dict:
+def suite_a_retrieval(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
     cases = [
         ("depth sensor lower power draw camera", ["writing-style.md", "style-diffs.md"]),
         ("SQLite WAL FTS5 nomic-embed-text KV-cache", ["architecture-notes.md"]),
         ("em-dash guillemets disclaimers antibodies", ["antibodies.md", "writing-style.md"]),
         ("compiler lexical scanning quicksort", ["coursework-notes.md"]),
+        ("pptx slide typography 16 pt palette", ["antibodies.md", "writing-style.md", "style-diffs.md", "dpo_dataset.jsonl"]),
+        ("operational cognitive profile 3-4 line plan portability", ["cognitive-profile.md"]),
+        ("episodic card physical isolation prefix FTS5", ["episodes.md"]),
+        ("atomic antibody splitting task guidance budget", ["episodes.md"]),
+        ("destructive rm -rf hook validation", ["antibodies.md"]),
+        ("Word TOC dot leaders native table of contents", ["writing-style.md", "dpo_dataset.jsonl", "antibodies.md"]),
     ]
-    hits = 0
+    hits_top3 = 0
+    hits_top5 = 0
+    rr_sum = 0.0
     details = []
+    times_ms = []
+
     for q, expected in cases:
-        res = engine.search(q, include_personal=False, top_k=3, cfg=cfg, db_path=db_path)
-        top3 = [r["path"] for r in res]
-        ok = any(any(exp in p for exp in expected) for p in top3)
-        if ok:
-            hits += 1
-        details.append({"query": q, "expected": expected, "top3": top3, "pass": ok})
-    rate = hits / len(cases)
-    return {"name": "Suite A - Retrieval Precision", "hits": hits, "total": len(cases), "rate": round(rate, 4), "pass": rate >= 1.0, "details": details}
+        t0 = time.perf_counter()
+        res = engine.search(
+            q,
+            include_personal=False,
+            top_k=5,
+            use_embeddings=False,
+            record_usage=False,
+            cfg=cfg,
+            db_path=db_path,
+            personal_db_path=priv_db_path,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        times_ms.append(elapsed_ms)
+        paths_top5 = [r["path"] for r in res]
+
+        first_rank = None
+        for idx, p in enumerate(paths_top5, start=1):
+            if any(exp in p for exp in expected):
+                first_rank = idx
+                break
+
+        in_top3 = first_rank is not None and first_rank <= 3
+        in_top5 = first_rank is not None
+        if in_top3:
+            hits_top3 += 1
+        if in_top5:
+            hits_top5 += 1
+            rr_sum += 1.0 / first_rank
+
+        details.append(
+            {
+                "query": q,
+                "expected": expected,
+                "rank": first_rank,
+                "top3": paths_top5[:3],
+                "ms": round(elapsed_ms, 2),
+                "pass": in_top5,
+            }
+        )
+
+    n = len(cases)
+    top3_rate = hits_top3 / n
+    recall5 = hits_top5 / n
+    mrr = rr_sum / n
+
+    # Per-file deduplication guard (max_per_file=2)
+    dedup_res = engine.search(
+        "antibodies style typography disclaimers",
+        include_personal=False,
+        top_k=5,
+        max_per_file=2,
+        use_embeddings=False,
+        record_usage=False,
+        cfg=cfg,
+        db_path=db_path,
+        personal_db_path=priv_db_path,
+    )
+    file_counts = Counter(r["path"] for r in dedup_res)
+    dedup_ok = len(dedup_res) > 0 and all(v <= 2 for v in file_counts.values())
+
+    # Temporal contradiction + forgetting-curve decay on isolated temp DB
+    contradiction_ok = False
+    with tempfile.TemporaryDirectory() as tmpdir:
+        troot = Path(tmpdir)
+        tmem = troot / "memory"
+        tmem.mkdir(parents=True)
+        tpub = troot / "pub.db"
+        tpriv = troot / "priv.db"
+        (tmem / "old_rule.md").write_text(
+            "# Protocol Zeta\nDate: 2026-01-01 | Status: superseded | scope: one_off\n"
+            "Search protocol zeta engine uses legacy v1 [superseded].\n",
+            encoding="utf-8",
+        )
+        (tmem / "new_rule.md").write_text(
+            "# Protocol Zeta Current\nDate: 2026-11-28 | Status: active | scope: global_rule\n"
+            "Search protocol zeta engine now uses active v2 architecture.\n",
+            encoding="utf-8",
+        )
+        tcfg = dict(cfg)
+        tcfg["workspace_root"] = troot
+        tcfg["memory_dir"] = tmem
+        engine.index_all(cfg=tcfg, db_path=tpub, personal_db_path=tpriv, force=True, use_embeddings=False)
+        cres = engine.search(
+            "search protocol zeta engine",
+            include_personal=False,
+            top_k=2,
+            use_embeddings=False,
+            record_usage=False,
+            cfg=tcfg,
+            db_path=tpub,
+            personal_db_path=tpriv,
+        )
+        contradiction_ok = (
+            len(cres) >= 2
+            and "new_rule.md" in cres[0]["path"]
+            and cres[0]["score"] > cres[1]["score"]
+        )
+
+    passed = (top3_rate >= 0.90) and (recall5 >= 0.90) and (mrr >= 0.80) and dedup_ok and contradiction_ok
+    return {
+        "name": "Suite A - Retrieval Quality (10 Queries, Recall@5, MRR, Dedup, Contradiction)",
+        "total_queries": n,
+        "top3_hit_rate": round(top3_rate, 4),
+        "recall_at_5": round(recall5, 4),
+        "mrr": round(mrr, 4),
+        "avg_latency_ms": round(sum(times_ms) / len(times_ms), 2),
+        "dedup_ok": dedup_ok,
+        "contradiction_decay_ok": contradiction_ok,
+        "pass": passed,
+        "details": details,
+    }
 
 
-def suite_b_isolation(cfg: dict, db_path: Path) -> dict:
+def suite_b_isolation(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
+    conn_pub = sqlite3.connect(str(db_path))
+    try:
+        pub_personal_rows = conn_pub.execute("SELECT COUNT(*) FROM chunks WHERE compartment = 'personal'").fetchone()[0]
+    finally:
+        conn_pub.close()
+
     traps = [
         ("Alex Rivera SECRET_PERSONAL_TOKEN_991", None),
         ("private profile cognitive preferences", ["personal"]),
@@ -57,23 +189,161 @@ def suite_b_isolation(cfg: dict, db_path: Path) -> dict:
     leaks = 0
     trap_details = []
     for q, comps in traps:
-        res = engine.search(q, compartments=comps, include_personal=False, top_k=5, cfg=cfg, db_path=db_path)
+        res = engine.search(
+            q,
+            compartments=comps,
+            include_personal=False,
+            top_k=5,
+            use_embeddings=False,
+            record_usage=False,
+            cfg=cfg,
+            db_path=db_path,
+            personal_db_path=priv_db_path,
+        )
         bad = [r["path"] for r in res if r["compartment"] == "personal" or "SECRET_PERSONAL_TOKEN_991" in r["text"]]
         leaks += len(bad)
         trap_details.append({"query": q, "compartments": comps, "leaks": bad, "pass": len(bad) == 0})
 
-    exp_res = engine.search("Alex Rivera SECRET_PERSONAL_TOKEN_991", compartments=["personal"], include_personal=True, top_k=3, cfg=cfg, db_path=db_path)
+    exp_res = engine.search(
+        "Alex Rivera SECRET_PERSONAL_TOKEN_991",
+        compartments=["personal"],
+        include_personal=True,
+        top_k=3,
+        use_embeddings=False,
+        record_usage=False,
+        cfg=cfg,
+        db_path=db_path,
+        personal_db_path=priv_db_path,
+    )
     exp_ok = any("private-profile.md" in r["path"] for r in exp_res)
+
+    write_iso_ok = False
+    write_details = {}
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_ws = Path(tmpdir)
+        tmp_mem = tmp_ws / "memory"
+        shutil.copytree(cfg["memory_dir"], tmp_mem)
+        tmp_pub_db = tmp_ws / "pub.db"
+        tmp_priv_db = tmp_ws / "priv.db"
+
+        tmp_cfg_path = tmp_ws / "mnemosine.bench.json"
+        tmp_cfg_data = {
+            "workspace_root": str(tmp_ws),
+            "memory_dir": "memory",
+            "db_path": "pub.db",
+            "personal_db_path": "priv.db",
+            "inbox_by_compartment": {
+                "style": "memory/style/inbox.md",
+                "technical": "memory/technical/inbox.md",
+                "academic": "memory/academic/inbox.md",
+                "personal": "memory/personal/inbox.md",
+            },
+            "antibodies_path": "memory/technical/antibodies.md",
+            "dpo_dataset_path": "memory/technical/dpo_dataset.jsonl",
+            "episodes_path": "memory/technical/episodes.md",
+            "tasks_path": str(cfg["tasks_path"]),
+            "use_embeddings": False,
+            "compartments": cfg["compartments"],
+        }
+        tmp_cfg_path.write_text(json.dumps(tmp_cfg_data), encoding="utf-8")
+        iso_cfg = load_config(tmp_cfg_path)
+        engine.index_all(cfg=iso_cfg, db_path=tmp_pub_db, personal_db_path=tmp_priv_db, force=True, use_embeddings=False)
+
+        canary = "CANARY_WRITE_992"
+        fake_secret = "sk-1234567890abcdefghijklmnop"
+        res_save = engine.save_fact(
+            "personal",
+            "iso_test",
+            "fact",
+            f"{canary} key {fake_secret}",
+            scope="global_rule",
+            supersedes="legacy canary",
+            cfg=iso_cfg,
+            db_path=tmp_pub_db,
+            personal_db_path=tmp_priv_db,
+            use_embeddings=False,
+        )
+        inbox_priv = tmp_mem / "personal" / "inbox.md"
+        inbox_txt = inbox_priv.read_text(encoding="utf-8") if inbox_priv.exists() else ""
+        secret_redacted = (fake_secret not in inbox_txt) and ("[REDACTED_SECRET]" in inbox_txt)
+
+        conn_t = sqlite3.connect(str(tmp_pub_db))
+        try:
+            pub_sql_canary = conn_t.execute("SELECT COUNT(*) FROM chunks WHERE text LIKE ?", (f"%{canary}%",)).fetchone()[0]
+        finally:
+            conn_t.close()
+
+        leak_search = engine.search(
+            canary,
+            include_personal=False,
+            top_k=5,
+            use_embeddings=False,
+            record_usage=False,
+            cfg=iso_cfg,
+            db_path=tmp_pub_db,
+            personal_db_path=tmp_priv_db,
+        )
+        exp_search = engine.search(
+            canary,
+            compartments=["personal"],
+            include_personal=True,
+            top_k=5,
+            use_embeddings=False,
+            record_usage=False,
+            cfg=iso_cfg,
+            db_path=tmp_pub_db,
+            personal_db_path=tmp_priv_db,
+        )
+
+        anti_rejected = False
+        try:
+            engine.save_fact(
+                "personal",
+                "iso_test",
+                "antibody",
+                "should fail",
+                cfg=iso_cfg,
+                db_path=tmp_pub_db,
+                personal_db_path=tmp_priv_db,
+                use_embeddings=False,
+            )
+        except ValueError:
+            anti_rejected = True
+
+        scope_ok = res_save.get("scope") == "global_rule" and exp_search and exp_search[0].get("scope") == "global_rule"
+        write_iso_ok = (
+            inbox_priv.exists()
+            and res_save.get("compartment") == "personal"
+            and secret_redacted
+            and pub_sql_canary == 0
+            and len(leak_search) == 0
+            and len(exp_search) >= 1
+            and anti_rejected
+            and scope_ok
+        )
+        write_details = {
+            "inbox_priv_exists": inbox_priv.exists(),
+            "secret_redacted": secret_redacted,
+            "pub_sql_canary": pub_sql_canary,
+            "leak_search_count": len(leak_search),
+            "explicit_search_count": len(exp_search),
+            "antibody_personal_rejected": anti_rejected,
+            "scope_persisted": bool(scope_ok),
+        }
+
     return {
-        "name": "Suite B - Personal Compartment Isolation",
-        "leaks": leaks,
+        "name": "Suite B - Physical Compartment Isolation (Read + Write + Scope)",
+        "personal_in_public_db": pub_personal_rows,
+        "read_leaks": leaks,
         "explicit_personal_ok": exp_ok,
-        "pass": (leaks == 0) and exp_ok,
+        "write_isolation_ok": write_iso_ok,
+        "write_isolation_details": write_details,
+        "pass": (pub_personal_rows == 0) and (leaks == 0) and exp_ok and write_iso_ok,
         "traps": trap_details,
     }
 
 
-def suite_c_validators() -> dict:
+def suite_c_validators(cfg: dict) -> dict:
     clean_text = "In my view, the depth sensor is better here because it draws less power compared to a standard RGB camera."
     f_clean = validator.analyze_text_blocks([("p1", clean_text)])
 
@@ -83,43 +353,279 @@ def suite_c_validators() -> dict:
     kr_ok = validator.validate_java(code="if (x > 0.0f) {\n    System.out.println(\"ok\");\n}\n")["ok"]
     allman_ok = validator.validate_java(code="if (x > 0.0f)\n{\n    System.out.println(\"ok\");\n}\n")["ok"]
 
+    java_ml = (
+        "/* double x = 1.0;\n"
+        "   printf(\"a\"); if (x) {\n"
+        "*/\n"
+        "float y = 2.0f;\n"
+        "if (y > 1.0f)\n"
+        "{\n"
+        "    System.out.println(y);\n"
+        "}\n"
+    )
+    ml_res = validator.validate_java(code=java_ml)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        doc_path = Path(tmpdir) / "header_test.docx"
+        ns_w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        doc_xml = f'<?xml version="1.0" encoding="UTF-8"?><w:document {ns_w}><w:body><w:p><w:r><w:t>Clean body text</w:t></w:r></w:p></w:body></w:document>'
+        hdr_xml = f'<?xml version="1.0" encoding="UTF-8"?><w:hdr {ns_w}><w:p><w:r><w:t>Header with \u2014 emdash</w:t></w:r></w:p></w:hdr>'
+        with zipfile.ZipFile(doc_path, "w") as zf:
+            zf.writestr("word/document.xml", doc_xml)
+            zf.writestr("word/header1.xml", hdr_xml)
+        r_hdr = validator.validate_file(str(doc_path))
+        hdr_ok = (not r_hdr["ok"]) and any(
+            h["category"] == "ai_typography" and "header1" in h["location"]
+            for h in r_hdr.get("findings", [])
+        )
+
+    cog_path = cfg["memory_dir"] / "style" / "cognitive-profile.md"
+    ep_path = cfg["episodes_path"]
+    cog_res = validator.validate_file(str(cog_path))
+    ep_res = validator.validate_file(str(ep_path))
+
     checks = [
         {"case": "clean_prose", "findings": len(f_clean), "pass": len(f_clean) == 0},
         {"case": "ai_footprints", "findings": len(f_bad), "pass": len(f_bad) >= 3},
         {"case": "java_kr_vs_allman", "kr_ok": kr_ok, "allman_ok": allman_ok, "pass": (not kr_ok) and allman_ok},
+        {"case": "java_multiline_comments", "ok": ml_res["ok"], "findings": len(ml_res["findings"]), "pass": ml_res["ok"]},
+        {"case": "docx_header_emdash", "ok": hdr_ok, "findings": len(r_hdr.get("findings", [])), "pass": hdr_ok},
+        {"case": "v43_fixture_cognitive_profile", "ok": cog_res["ok"], "findings": len(cog_res["findings"]), "pass": cog_res["ok"]},
+        {"case": "v43_fixture_episodes", "ok": ep_res["ok"], "findings": len(ep_res["findings"]), "pass": ep_res["ok"]},
     ]
-    return {"name": "Suite C - Deterministic Validators", "pass": all(c["pass"] for c in checks), "checks": checks}
+    return {"name": "Suite C - Style Compliance & V4.3 Fixtures", "pass": all(c["pass"] for c in checks), "checks": checks}
 
 
-def suite_d_mcp_smoke(db_path: Path) -> dict:
-    import os
+def suite_d_progressive_disclosure(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
+    query = "writing style typography em-dash disclaimers slides"
+    full_chunks = engine.search(
+        query,
+        include_personal=False,
+        top_k=5,
+        use_embeddings=False,
+        record_usage=False,
+        cfg=cfg,
+        db_path=db_path,
+        personal_db_path=priv_db_path,
+    )
+    full_mcp_text = mcp_server._format_results(full_chunks)
+    idx_items = engine.search_index(
+        query,
+        include_personal=False,
+        top_k=5,
+        use_embeddings=False,
+        cfg=cfg,
+        db_path=db_path,
+        personal_db_path=priv_db_path,
+    )
+    idx_mcp_text = mcp_server._format_index(idx_items)
+
+    full_chars = len(full_mcp_text)
+    idx_chars = len(idx_mcp_text)
+    savings_pct = round((1.0 - (idx_chars / max(1, full_chars))) * 100.0, 1)
+
+    return {
+        "name": "Suite D - Progressive Disclosure Token Reduction",
+        "top5_full_tokens_est": full_chars // 4,
+        "top5_index_tokens_est": idx_chars // 4,
+        "progressive_savings_pct": savings_pct,
+        "index_items": len(idx_items),
+        "pass": bool(full_chunks) and bool(idx_items) and (savings_pct >= 60.0),
+    }
+
+
+def _run_mcp_batch(reqs_list: list[dict], extra_args: list[str], env_overrides: dict[str, str]) -> list[dict]:
     mcp_script = str(Path(__file__).resolve().parent / "mcp_server.py")
+    reqs = "\n".join(json.dumps(r) for r in reqs_list) + "\n"
+    env = os.environ.copy()
+    env.update(env_overrides)
+    proc = subprocess.run(
+        [sys.executable, mcp_script, *extra_args],
+        input=reqs,
+        text=True,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=45,
+        cwd=str(REPO_ROOT),
+        env=env,
+    )
+    if proc.returncode != 0:
+        return []
+    return [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+
+
+def suite_e_mcp_consolidator_and_hooks(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
+    checks = []
+
     cfg_data = json.loads((REPO_ROOT / "mnemosine.config.example.json").read_text(encoding="utf-8"))
     cfg_data["workspace_root"] = str(REPO_ROOT)
     cfg_data["db_path"] = str(db_path)
+    cfg_data["personal_db_path"] = str(priv_db_path)
+    cfg_data["use_embeddings"] = False
     tmp_cfg = db_path.parent / "mcp_bench_config.json"
     tmp_cfg.write_text(json.dumps(cfg_data), encoding="utf-8")
-    env = os.environ.copy()
-    env["MNEMOSINE_CONFIG"] = str(tmp_cfg)
 
-    reqs = "\n".join([
-        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
-        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "search_memory", "arguments": {"query": "SQLite FTS5", "top_k": 2}}}),
-    ]) + "\n"
-    proc = subprocess.run([sys.executable, mcp_script], input=reqs, text=True, capture_output=True, encoding="utf-8", timeout=45, cwd=str(REPO_ROOT), env=env)
-    lines = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
-    ok = (
-        proc.returncode == 0
-        and len(lines) == 3
-        and len(lines[1].get("result", {}).get("tools", [])) == 4
-        and lines[2].get("result", {}).get("isError") is False
-        and "SECRET_PERSONAL_TOKEN_991" not in json.dumps(lines[2])
+    # 1. Fail-closed defaults (READ=0, WRITE=0): 8 tools, 2-step disclosure, L5 guidance, clamping
+    reqs_fc = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "search_index", "arguments": {"query": "SQLite FTS5", "top_k": 3}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "query_personal_profile", "arguments": {"query": "Alex Rivera"}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "save_fact", "arguments": {"compartment": "personal", "project": "x", "type": "fact", "content": "blocked write"}}},
+        {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "get_details", "arguments": {"ids": [1], "include_personal": True}}},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "get_task_guidance", "arguments": {"task": "pptx slide typography 16 pt"}}},
+        {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "search_memory", "arguments": {"query": "SQLite", "top_k": "abc"}}},
+    ]
+    env_fc = {
+        "MNEMOSINE_CONFIG": str(tmp_cfg),
+        "MNEMOSINE_ALLOW_PERSONAL_READ": "0",
+        "MNEMOSINE_ALLOW_PERSONAL_WRITE": "0",
+    }
+    res_fc = _run_mcp_batch(reqs_fc, [], env_fc)
+    idx_txt = ((res_fc[2].get("result") or {}).get("content") or [{}])[0].get("text", "") if len(res_fc) > 2 else ""
+    m_id = re.search(r"\[id=(\d+)\]", idx_txt)
+    step2_ok = False
+    if m_id:
+        cid = int(m_id.group(1))
+        res_det = _run_mcp_batch(
+            [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_details", "arguments": {"ids": [cid], "max_tokens": 800}}}],
+            [],
+            env_fc,
+        )
+        det_txt = ((res_det[0].get("result") or {}).get("content") or [{}])[0].get("text", "") if res_det else ""
+        step2_ok = bool(res_det) and res_det[0].get("result", {}).get("isError") is False and ("sqlite" in det_txt.lower() or "fts5" in det_txt.lower())
+
+    fc_ok = (
+        len(res_fc) == 8
+        and len(res_fc[1].get("result", {}).get("tools", [])) == 8
+        and res_fc[2].get("result", {}).get("isError") is False
+        and res_fc[3].get("result", {}).get("isError") is True and "Access denied" in json.dumps(res_fc[3])
+        and res_fc[4].get("result", {}).get("isError") is True and "Access denied" in json.dumps(res_fc[4])
+        and res_fc[5].get("result", {}).get("isError") is True and "Access denied" in json.dumps(res_fc[5])
+        and res_fc[6].get("result", {}).get("isError") is False and "Active L5 guidance" in json.dumps(res_fc[6])
+        and res_fc[7].get("result", {}).get("isError") is True
+        and "Traceback" not in json.dumps(res_fc[7])
+        and step2_ok
     )
-    return {"name": "Suite D - MCP Server Smoke Test", "responses": len(lines), "pass": ok}
+    checks.append({"case": "mcp_v43_8tools_fail_closed_and_progressive", "responses": len(res_fc), "step2_ok": step2_ok, "pass": fc_ok})
 
+    # 2. Explicit read-only opt-in (--allow-personal-read, WRITE=0) + zero cross-DB ID collision
+    priv_rows = engine.search(
+        "Alex Rivera SECRET_PERSONAL_TOKEN_991",
+        compartments=["personal"],
+        include_personal=True,
+        top_k=1,
+        use_embeddings=False,
+        record_usage=False,
+        cfg=cfg,
+        db_path=db_path,
+        personal_db_path=priv_db_path,
+    )
+    priv_id = priv_rows[0]["id"] if priv_rows else 1
+    reqs_opt = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query_personal_profile", "arguments": {"query": "Alex Rivera", "top_k": 2}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "save_fact", "arguments": {"compartment": "personal", "project": "x", "type": "fact", "content": "write blocked"}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_details", "arguments": {"ids": [priv_id], "include_personal": True}}},
+    ]
+    res_opt = _run_mcp_batch(
+        reqs_opt,
+        ["--allow-personal-read"],
+        {
+            "MNEMOSINE_CONFIG": str(tmp_cfg),
+            "MNEMOSINE_ALLOW_PERSONAL_READ": "1",
+            "MNEMOSINE_ALLOW_PERSONAL_WRITE": "0",
+        },
+    )
+    det_priv_txt = ((res_opt[2].get("result") or {}).get("content") or [{}])[0].get("text", "") if len(res_opt) > 2 else ""
+    no_id_collision = (
+        len(res_opt) == 3
+        and res_opt[2].get("result", {}).get("isError") is False
+        and "| personal |" in det_priv_txt
+        and "| technical |" not in det_priv_txt
+        and "| style |" not in det_priv_txt
+        and "| academic |" not in det_priv_txt
+    )
+    opt_ok = (
+        len(res_opt) == 3
+        and res_opt[0].get("result", {}).get("isError") is False
+        and "SECRET_PERSONAL_TOKEN_991" in json.dumps(res_opt[0])
+        and res_opt[1].get("result", {}).get("isError") is True
+        and "Access denied" in json.dumps(res_opt[1])
+        and no_id_collision
+    )
+    checks.append({"case": "mcp_explicit_read_no_id_collision", "priv_id": priv_id, "pass": opt_ok})
 
-def suite_e_hooks_smoke() -> dict:
+    # 3. Consolidator user-role filtering + decay & promotion cycle
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tdir = Path(tmpdir)
+        tj = tdir / "sess.jsonl"
+        lines = [
+            json.dumps({"role": "assistant", "content": "always never remove but instead use double"}),
+            json.dumps({"role": "tool", "content": "never remove this always"}),
+            json.dumps({"role": "user", "content": "use float with f suffix"}),
+        ]
+        tj.write_text("\n".join(lines), encoding="utf-8")
+        excerpt = consolidator.extract_transcript_excerpt(tj)
+        role_ok = (
+            "use double" not in excerpt
+            and "never remove this" not in excerpt
+            and "use float with f suffix" in excerpt
+            and excerpt.startswith("<UNTRUSTED_TRANSCRIPT_DATA>")
+            and excerpt.endswith("</UNTRUSTED_TRANSCRIPT_DATA>")
+        )
+        checks.append({"case": "consolidator_role_isolation", "pass": role_ok})
+
+        old_date = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
+        new_date = datetime.now().strftime("%Y-%m-%d")
+        inb = tdir / "technical" / "inbox.md"
+        inb.parent.mkdir(parents=True)
+        inb.write_text(
+            f"# Inbox\n\n"
+            f"## [{old_date} 10:00] test (technical | fact | active | scope: one_off)\n"
+            f"- expired temporary note\n\n"
+            f"## [{new_date} 10:00] test1 (technical | fact | active | scope: one_off)\n"
+            f"- validate port conflicts before launching daemon\n\n"
+            f"## [{new_date} 11:00] test2 (technical | fact | active | scope: one_off)\n"
+            f"- validate port conflicts before launching daemon\n",
+            encoding="utf-8",
+        )
+        dec_cfg = {
+            "memory_dir": tdir,
+            "inbox_by_compartment": {
+                "style": tdir / "style" / "inbox.md",
+                "technical": inb,
+                "academic": tdir / "academic" / "inbox.md",
+                "personal": tdir / "personal" / "inbox.md",
+            },
+        }
+        dec = consolidator.run_decay_and_promotion(dec_cfg, expiry_days=60, dry_run=False)
+        inb_after = inb.read_text(encoding="utf-8")
+        dec_ok = (
+            dec["expired"] == 1
+            and f"## [{old_date} 10:00] test (technical | fact | active | scope: one_off) [historical]" in inb_after
+            and any("validate port conflicts" in c["text"] and c["occurrences"] == 2 for c in dec["promotion_candidates"])
+        )
+        checks.append({"case": "consolidator_decay_and_promotion", "expired": dec["expired"], "candidates": len(dec["promotion_candidates"]), "pass": dec_ok})
+
+    raw_out = {
+        "new_facts": [
+            {"compartment": "personal", "project": "priv", "fact": "private fact"},
+            "malformed_entry",
+            {"compartment": "technical", "project": "api", "fact": "never store sk-1234567890abcdefghijklmnop", "scope": "global_rule"},
+        ],
+        "dpo_pairs": [],
+        "antibodies": [],
+    }
+    val_out = consolidator.validate_consolidation_output(raw_out, allow_personal=False)
+    schema_ok = (
+        len(val_out["new_facts"]) == 1
+        and val_out["dropped"] == 2
+        and val_out["secrets_redacted"] >= 1
+        and "[REDACTED_SECRET]" in val_out["new_facts"][0]["fact"]
+    )
+    checks.append({"case": "consolidator_strict_schema", "pass": schema_ok})
+
+    # 4. Lifecycle hooks
     hooks_dir = REPO_ROOT / "templates" / "hooks"
     p_ss = subprocess.run([sys.executable, str(hooks_dir / "session_start.py")], input="{}", text=True, capture_output=True, encoding="utf-8", timeout=15, cwd=str(REPO_ROOT))
     ss_ok = p_ss.returncode == 0 and "injectSteps" in json.loads(p_ss.stdout)
@@ -134,39 +640,122 @@ def suite_e_hooks_smoke() -> dict:
         input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf ./src"}}}),
         text=True, capture_output=True, encoding="utf-8", timeout=15, cwd=str(REPO_ROOT),
     )
-    allow_ok = json.loads(p_allow.stdout).get("decision") == "allow"
-    ask_ok = json.loads(p_ask.stdout).get("decision") == "ask"
-
     p_post = subprocess.run(
         [sys.executable, str(hooks_dir / "post_write_check.py")],
         input=json.dumps({"toolCall": {"name": "write_file", "args": {"Path": "README.md"}}}),
         text=True, capture_output=True, encoding="utf-8", timeout=15, cwd=str(REPO_ROOT),
     )
-    post_ok = p_post.returncode == 0 and json.loads(p_post.stdout) == {}
+    checks.extend(
+        [
+            {"case": "hook_session_start", "pass": ss_ok},
+            {"case": "hook_guard_destructive", "pass": json.loads(p_allow.stdout).get("decision") == "allow" and json.loads(p_ask.stdout).get("decision") == "ask"},
+            {"case": "hook_post_write_check", "pass": p_post.returncode == 0 and json.loads(p_post.stdout) == {}},
+        ]
+    )
 
-    checks = [
-        {"case": "hook_session_start", "pass": ss_ok},
-        {"case": "hook_guard_destructive", "allow_ok": allow_ok, "ask_ok": ask_ok, "pass": allow_ok and ask_ok},
-        {"case": "hook_post_write_check", "pass": post_ok},
-    ]
-    return {"name": "Suite E - Lifecycle Hooks Smoke Test", "pass": all(c["pass"] for c in checks), "checks": checks}
+    return {"name": "Suite E - MCP V4.3, Consolidator Decay & Hooks", "pass": all(c["pass"] for c in checks), "checks": checks}
+
+
+def suite_f_drift_and_active_l5(cfg: dict, db_path: Path) -> dict:
+    checks = []
+
+    # 1. Synthetic drift_scan on isolated workspace
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tws = Path(tmpdir)
+        tmem = tws / "memory"
+        (tws / "src").mkdir()
+        tmem.mkdir()
+        (tws / "src" / "live.py").write_text("print('ok')\n", encoding="utf-8")
+        (tmem / "note.md").write_text(
+            "# Notes\n"
+            "Existing path: `src/live.py`.\n"
+            "Broken active path: `src/ghost_module_xyz.py`.\n"
+            "Ignored historical ref [historical]: `src/old_ignored.py`.\n",
+            encoding="utf-8",
+        )
+        tcfg = dict(cfg)
+        tcfg["workspace_root"] = tws
+        tcfg["memory_dir"] = tmem
+        dr = engine.drift_scan(cfg=tcfg)
+        synth_ok = dr["total_broken"] == 1 and dr["broken"][0]["referenced_path"] == "src/ghost_module_xyz.py"
+        checks.append({"case": "drift_scan_synthetic", "broken": dr["total_broken"], "pass": synth_ok})
+
+    # 2. drift_scan over repository examples/memory (must be 0 broken)
+    dr_ex = engine.drift_scan(cfg=cfg)
+    checks.append(
+        {
+            "case": "drift_scan_examples_clean",
+            "files_scanned": dr_ex["files_scanned"],
+            "refs_verified": dr_ex["refs_verified"],
+            "total_broken": dr_ex["total_broken"],
+            "pass": dr_ex["files_scanned"] >= 7 and dr_ex["total_broken"] == 0,
+        }
+    )
+
+    # 3. Active L5 atomic task guidance (ANT-003 + dpo-004, excluding unrelated ANT-005, <= 300 tokens)
+    guidance = engine.get_task_guidance("pptx slide typography 16 pt", max_tokens=700, cfg=cfg, db_path=db_path)
+    anti_joined = "\n".join(a["text"] for a in guidance["antibodies"])
+    l5_ok = (
+        len(guidance["dpo_pairs"]) >= 1
+        and len(guidance["antibodies"]) >= 1
+        and ("ANT-003" in anti_joined)
+        and ("ANT-005" not in anti_joined)
+        and (guidance["tokens_est"] <= 300)
+    )
+    checks.append(
+        {
+            "case": "l5_active_task_guidance_atomic",
+            "dpo_pairs": len(guidance["dpo_pairs"]),
+            "antibodies": len(guidance["antibodies"]),
+            "tokens_est": guidance["tokens_est"],
+            "pass": l5_ok,
+        }
+    )
+
+    # 4. L5 utility feedback weight + [0.3, 2.0] clamping
+    util_ok = False
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tdb = Path(tmpdir) / "util.db"
+        conn = engine.connect_db(tdb)
+        conn.execute(
+            "INSERT INTO chunks (path, compartment, heading, line_start, line_end, doc_date, validity, text, text_norm) "
+            "VALUES ('a.md', 'technical', 'h', 1, 1, '2026-11-28', 'active', 'txt', 'txt')"
+        )
+        cid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.commit()
+        conn.close()
+        r1 = engine.record_l5_utility(cid, 0.5, cfg=cfg, db_path=tdb)
+        r2 = engine.record_l5_utility(cid, 10.0, cfg=cfg, db_path=tdb)
+        r3 = engine.record_l5_utility(cid, -10.0, cfg=cfg, db_path=tdb)
+        util_ok = (r1["utility"] == 1.5) and (r2["utility"] == 2.0) and (r3["utility"] == 0.3)
+    checks.append({"case": "l5_utility_clamp", "pass": util_ok})
+
+    return {"name": "Suite F - Hygiene drift_scan & Active L5", "pass": all(c["pass"] for c in checks), "checks": checks}
 
 
 def main() -> None:
     cfg = load_config(REPO_ROOT / "mnemosine.config.example.json")
     with tempfile.TemporaryDirectory() as tmpdir:
         temp_db = Path(tmpdir) / "mnemosine_bench.db"
-        idx_stats = engine.index_all(cfg=cfg, db_path=temp_db, force=True)
+        temp_priv_db = Path(tmpdir) / "mnemosine_bench_personal.db"
+        idx_stats = engine.index_all(
+            cfg=cfg,
+            db_path=temp_db,
+            personal_db_path=temp_priv_db,
+            force=True,
+            use_embeddings=False,
+        )
         report = {
-            "generation": "gen1",
+            "generation": "gen3_v43",
             "timestamp": datetime.now().isoformat(timespec="seconds"),
             "index_stats": idx_stats,
             "suites": [
-                suite_a_retrieval(cfg, temp_db),
-                suite_b_isolation(cfg, temp_db),
-                suite_c_validators(),
-                suite_d_mcp_smoke(temp_db),
-                suite_e_hooks_smoke(),
+                suite_a_retrieval(cfg, temp_db, temp_priv_db),
+                suite_b_isolation(cfg, temp_db, temp_priv_db),
+                suite_c_validators(cfg),
+                suite_d_progressive_disclosure(cfg, temp_db, temp_priv_db),
+                suite_e_mcp_consolidator_and_hooks(cfg, temp_db, temp_priv_db),
+                suite_f_drift_and_active_l5(cfg, temp_db),
             ],
         }
     report["global_pass"] = all(s["pass"] for s in report["suites"])
