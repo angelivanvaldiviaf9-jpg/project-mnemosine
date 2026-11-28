@@ -109,6 +109,12 @@ Ejecutado sobre `examples/` con Python 3.14 + SQLite FTS5 + `nomic-embed-text:la
 
 ---
 
+## Inspiración y Créditos
+
+- **[rsc-harness](https://github.com/ericrisco/rsc-harness)** de Eric Risco de la Torre — inspiró el uso de **reflejos deterministas (hooks de ciclo de vida)**, sincronización desde una sola fuente de verdad y **carga progresiva de skills** en lugar de depender solo de instrucciones pasivas en texto.
+
+---
+
 ## Licencia
 
 [MIT](./LICENSE)

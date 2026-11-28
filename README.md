@@ -114,6 +114,12 @@ Measured on `examples/` with Python 3.14 + SQLite FTS5 + `nomic-embed-text:lates
 
 ---
 
+## Inspiration & Credits
+
+- **[rsc-harness](https://github.com/ericrisco/rsc-harness)** by Eric Risco de la Torre — inspired the use of deterministic runtime **reflexes (lifecycle hooks)**, single-source config synchronization, and **progressive skill loading** rather than relying solely on passive prompt instructions.
+
+---
+
 ## License
 
 [MIT](./LICENSE)
