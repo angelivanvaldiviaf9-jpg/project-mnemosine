@@ -1,0 +1,18 @@
+{
+  "workspace_root": ".",
+  "memory_dir": "examples/memory",
+  "db_path": "examples/mnemosine.db",
+  "inbox_path": "examples/memory/technical/inbox.md",
+  "antibodies_path": "examples/memory/technical/antibodies.md",
+  "dpo_dataset_path": "examples/memory/technical/dpo_dataset.jsonl",
+  "tasks_path": "examples/tasks.md",
+  "ollama_url": "http://127.0.0.1:11434",
+  "embed_model": "nomic-embed-text:latest",
+  "consolidator_model": "qwen3.8:9b",
+  "compartments": {
+    "style": ["style/"],
+    "academic": ["academic/"],
+    "personal": ["personal/"],
+    "technical": ["technical/"]
+  }
+}

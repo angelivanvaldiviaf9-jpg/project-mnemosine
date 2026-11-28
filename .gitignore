@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+.venv/
+venv/
+mnemosine.config.json
+benchmarks_out/
+*.log
+.DS_Store
+Thumbs.db
