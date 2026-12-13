@@ -250,7 +250,72 @@ def analyze_excerpt(delimited_excerpt: str, cfg: dict) -> dict:
     return _parse_json_output(content)
 
 
-def append_to_inbox(source: str, result: dict, cfg: dict, allow_personal: bool = False) -> dict:
+def _reindex_touched_inboxes(
+    touched: list[tuple[str, Path]],
+    cfg: dict,
+    allow_create_db: bool,
+) -> int:
+    if not touched:
+        return 0
+    use_emb = bool(cfg.get("use_embeddings", False))
+    mem_dir = Path(cfg["memory_dir"])
+    ws_root = Path(cfg["workspace_root"]) if "workspace_root" in cfg else mem_dir
+
+    by_db: dict[Path, list[tuple[str, Path]]] = defaultdict(list)
+    for comp, dest in touched:
+        db_key = "personal_db_path" if comp == "personal" else "db_path"
+        target_db_raw = cfg.get(db_key)
+        if target_db_raw is None:
+            continue
+        by_db[Path(target_db_raw)].append((comp, dest))
+
+    if not by_db:
+        return 0
+
+    total_chunks = 0
+    created_all = False
+    for target_db, items in by_db.items():
+        if not target_db.exists():
+            if allow_create_db and not created_all:
+                if "db_path" in cfg and "personal_db_path" in cfg:
+                    stats = engine.index_all(cfg=cfg, use_embeddings=use_emb)
+                    total_chunks += int(stats.get("chunks_new", 0))
+                    created_all = True
+                    continue
+            else:
+                continue
+
+        for comp, dest in items:
+            if not dest.exists():
+                continue
+            rel_mem = dest.relative_to(mem_dir).as_posix() if dest.is_relative_to(mem_dir) else dest.as_posix()
+            comp_real = engine.classify_compartment(rel_mem, cfg) or comp
+            rel_ws = dest.relative_to(ws_root).as_posix() if dest.is_relative_to(ws_root) else rel_mem
+            with fsio.file_lock(dest):
+                conn = engine.connect_db(target_db)
+                try:
+                    _, n = engine.index_file(
+                        conn,
+                        dest,
+                        rel_ws,
+                        comp_real,
+                        cfg,
+                        force=True,
+                        use_embeddings=use_emb,
+                    )
+                finally:
+                    conn.close()
+            total_chunks += n
+    return total_chunks
+
+
+def append_to_inbox(
+    source: str,
+    result: dict,
+    cfg: dict,
+    allow_personal: bool = False,
+    reindex: bool = True,
+) -> dict:
     validated = validate_consolidation_output(result, allow_personal=allow_personal)
     by_comp: dict[str, list[str]] = {}
 
@@ -272,6 +337,7 @@ def append_to_inbox(source: str, result: dict, cfg: dict, allow_personal: bool =
 
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
     written_files = []
+    touched: list[tuple[str, Path]] = []
     total = 0
     for comp, lines in by_comp.items():
         if not lines:
@@ -284,11 +350,15 @@ def append_to_inbox(source: str, result: dict, cfg: dict, allow_personal: bool =
         block = [f"## [{ts}] Consolidation ({source} | confidence: observed_1x)", *lines, ""]
         fsio.locked_append_text(dest, "\n".join(block) + "\n", header=header)
         written_files.append(str(dest))
+        touched.append((comp, dest))
         total += len(lines)
+
+    chunks_reindexed = _reindex_touched_inboxes(touched, cfg, allow_create_db=True) if reindex and touched else 0
 
     return {
         "items_saved": total,
         "files": written_files,
+        "chunks_reindexed": chunks_reindexed,
         "dropped": validated["dropped"],
         "secrets_redacted": validated["secrets_redacted"],
     }
@@ -298,23 +368,25 @@ def run_decay_and_promotion(
     cfg: dict,
     expiry_days: int = 60,
     dry_run: bool = False,
+    reindex: bool = True,
 ) -> dict:
     """Marks expired one_off inbox entries as [historical] and detects repeated patterns to promote."""
     seen_paths: set[Path] = set()
-    inboxes: list[Path] = []
+    inboxes: list[tuple[str, Path]] = []
     for comp in engine.COMPARTMENTS_PUBLIC:
         p = engine._resolve_inbox_dest(comp, cfg)
         if p not in seen_paths:
             seen_paths.add(p)
-            inboxes.append(p)
+            inboxes.append((comp, p))
 
     today = datetime.now().date()
     reviewed = 0
     expired = 0
     occurrences: dict[str, dict] = defaultdict(lambda: {"count": 0, "text": "", "file": ""})
+    changed_inboxes: list[tuple[str, Path]] = []
 
     hdr_re = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]")
-    for inbox_path in inboxes:
+    for comp, inbox_path in inboxes:
         if not dry_run and inbox_path.parent.exists():
             fsio.cleanup_orphan_temps(inbox_path.parent)
         lock_ctx = nullcontext() if dry_run else fsio.file_lock(inbox_path)
@@ -359,6 +431,13 @@ def run_decay_and_promotion(
 
             if changed and not dry_run:
                 fsio.atomic_write_text(inbox_path, "\n".join(new_lines) + "\n")
+                changed_inboxes.append((comp, inbox_path))
+
+    chunks_reindexed = (
+        _reindex_touched_inboxes(changed_inboxes, cfg, allow_create_db=False)
+        if (not dry_run and reindex and changed_inboxes)
+        else 0
+    )
 
     candidates = [
         {"text": v["text"], "occurrences": v["count"], "file": v["file"]}
@@ -370,6 +449,7 @@ def run_decay_and_promotion(
     return {
         "inboxes_reviewed": reviewed,
         "expired": expired,
+        "chunks_reindexed": chunks_reindexed,
         "promotion_candidates": candidates,
         "dry_run": dry_run,
     }
