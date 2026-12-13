@@ -235,7 +235,14 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
             INSERT INTO chunks_fts(chunks_fts, rowid, text_norm, heading)
             VALUES ('delete', old.id, old.text_norm, old.heading);
         END;
-        CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+        """
+    )
+    trig = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='chunks_au'").fetchone()
+    if trig and "UPDATE OF" not in (trig["sql"] or "").upper():
+        conn.execute("DROP TRIGGER IF EXISTS chunks_au")
+    conn.executescript(
+        """
+        CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE OF text_norm, heading ON chunks BEGIN
             INSERT INTO chunks_fts(chunks_fts, rowid, text_norm, heading)
             VALUES ('delete', old.id, old.text_norm, old.heading);
             INSERT INTO chunks_fts(rowid, text_norm, heading)
@@ -244,6 +251,18 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
         """
     )
     conn.commit()
+    return conn
+
+
+def connect_db_readonly(db_path: Path) -> sqlite3.Connection:
+    """Opens an existing SQLite DB in strict read-only mode without running DDL or migrations."""
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=15)
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(str(db_path), timeout=15)
+        conn.execute("PRAGMA query_only=ON;")
+    conn.row_factory = sqlite3.Row
     return conn
 
 
@@ -933,16 +952,19 @@ def _record_usage(items: list[dict], db_path: Path, personal_db_path: Path) -> N
     for target_db, id_list in ((db_path, pub_ids), (personal_db_path, priv_ids)):
         if not id_list or not target_db.exists():
             continue
-        conn = connect_db(target_db)
         try:
-            ph = ",".join("?" for _ in id_list)
-            conn.execute(
-                f"UPDATE chunks SET access_count = access_count + 1, last_accessed = ? WHERE id IN ({ph})",
-                [today_str, *id_list],
-            )
-            conn.commit()
-        finally:
-            conn.close()
+            conn = connect_db(target_db)
+            try:
+                ph = ",".join("?" for _ in id_list)
+                conn.execute(
+                    f"UPDATE chunks SET access_count = access_count + 1, last_accessed = ? WHERE id IN ({ph})",
+                    [today_str, *id_list],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except sqlite3.OperationalError as e:
+            sys.stderr.write(f"[mnemosine] Usage tracking skipped (read-only/locked): {e}\n")
 
 
 def search(
@@ -988,14 +1010,14 @@ def search(
 
     results: list[dict] = []
     if pub_allowed and target_db.exists():
-        conn_pub = connect_db(target_db)
+        conn_pub = connect_db_readonly(target_db)
         try:
             results.extend(_search_conn(conn_pub, pub_allowed, tokens, q_vec))
         finally:
             conn_pub.close()
 
     if priv_requested and target_priv_db.exists():
-        conn_priv = connect_db(target_priv_db)
+        conn_priv = connect_db_readonly(target_priv_db)
         try:
             results.extend(_search_conn(conn_priv, ["personal"], tokens, q_vec))
         finally:
@@ -1138,14 +1160,14 @@ def get_details(
     if include_personal:
         # Strict domain separation prevents numeric row-ID collision between public and personal DBs
         if target_priv_db.exists():
-            conn_priv = connect_db(target_priv_db)
+            conn_priv = connect_db_readonly(target_priv_db)
             try:
                 for item in _fetch_details_from_db(conn_priv, clean_ids, ["personal"]):
                     found_map[item["id"]] = item
             finally:
                 conn_priv.close()
     elif target_db.exists():
-        conn_pub = connect_db(target_db)
+        conn_pub = connect_db_readonly(target_db)
         try:
             for item in _fetch_details_from_db(conn_pub, clean_ids, list(COMPARTMENTS_PUBLIC)):
                 found_map[item["id"]] = item
@@ -1197,7 +1219,7 @@ def get_task_guidance(
     anti_name = Path(cfg["antibodies_path"]).name if "antibodies_path" in cfg else "antibodies.md"
 
     tokens = _tokenize_query(task)
-    conn = connect_db(target_db)
+    conn = connect_db_readonly(target_db)
     try:
         c_ph = ",".join("?" for _ in allowed)
         bm25_scores: dict[int, float] = {}
@@ -1314,13 +1336,15 @@ def record_l5_utility(
         raise FileNotFoundError(f"Public DB not found: {target_db}")
     conn = connect_db(target_db)
     try:
-        row = conn.execute("SELECT id, utility FROM chunks WHERE id = ?", (chunk_id,)).fetchone()
-        if not row:
+        cur = conn.execute(
+            "UPDATE chunks SET utility = ROUND(MAX(0.3, MIN(2.0, COALESCE(utility, 1.0) + ?)), 4) WHERE id = ?",
+            (float(delta), chunk_id),
+        )
+        if cur.rowcount == 0:
             raise ValueError(f"Chunk not found: {chunk_id}")
-        cur = float(row["utility"] if row["utility"] is not None else 1.0)
-        new_val = round(max(0.3, min(2.0, cur + float(delta))), 4)
-        conn.execute("UPDATE chunks SET utility = ? WHERE id = ?", (new_val, chunk_id))
         conn.commit()
+        row = conn.execute("SELECT utility FROM chunks WHERE id = ?", (chunk_id,)).fetchone()
+        new_val = float(row["utility"])
     finally:
         conn.close()
     return {"id": chunk_id, "utility": new_val}
@@ -1595,7 +1619,7 @@ def drift_scan(cfg: dict | None = None) -> dict:
 def _stats_single_db(db_path: Path) -> dict:
     if not db_path.exists():
         return {"files": 0, "chunks": 0, "compartments": {}, "personal_chunks": 0}
-    conn = connect_db(db_path)
+    conn = connect_db_readonly(db_path)
     try:
         by_comp = {}
         for row in conn.execute(
