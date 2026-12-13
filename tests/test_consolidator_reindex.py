@@ -225,7 +225,7 @@ class TestConsolidatorReindex(unittest.TestCase):
             )
             priv_hits = engine.search(
                 "CONSOL_PERSONAL_DELTA",
-                cfg=cfg,
+                cfg={**cfg, "allow_personal_read": True},
                 compartments=["personal"],
                 include_personal=True,
                 use_embeddings=False,

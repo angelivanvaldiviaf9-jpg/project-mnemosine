@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
@@ -178,17 +179,55 @@ def normalize_text(text: str) -> str:
     return stripped.lower()
 
 
+_EXCLUDED_DIR_PARTS = {"backups", "trash", "papelera", "benchmarks_out", "__pycache__"}
+_PERSONAL_STEM_PREFIXES = ("personal-", "personal_", "private-", "private_", "inbox-personal")
+
+
 def classify_compartment(rel_to_memory: str, cfg: dict) -> str | None:
-    p = rel_to_memory.replace("\\", "/").lower()
-    if p.endswith((".db", ".db-wal", ".db-shm", ".docx", ".pdf", ".pyc", ".png", ".jpg", ".html", ".log", ".lock", ".tmp")):
+    p = rel_to_memory.replace("\\", "/").strip("/")
+    p_low = p.lower()
+    if not p_low:
         return None
-    if any(part in p for part in ("backups/", "trash/", "benchmarks_out/", "consolidator_state.json")):
+    if p_low.endswith((".db", ".db-wal", ".db-shm", ".docx", ".pdf", ".pyc", ".png", ".jpg", ".html", ".log", ".lock", ".tmp")):
+        return None
+    parts = [seg for seg in p_low.split("/") if seg]
+    if not parts or ".." in parts:
+        return None
+    if any(seg in _EXCLUDED_DIR_PARTS for seg in parts[:-1]) or parts[-1] == "consolidator_state.json":
         return None
 
+    stem = Path(parts[-1]).stem
+    if "personal" in parts[:-1] or stem == "personal" or stem.startswith(_PERSONAL_STEM_PREFIXES):
+        return "personal"
+
     comp_map = cfg.get("compartments") or {}
+    dir_map: dict[str, set[str]] = {}
+    file_map: dict[str, set[str]] = {}
     for comp_name in ("personal", "style", "academic", "technical"):
-        patterns = comp_map.get(comp_name, [])
-        if any(str(pat).lower() in p for pat in patterns):
+        dirs: set[str] = set()
+        files: set[str] = set()
+        for raw_pat in comp_map.get(comp_name, []):
+            pat = str(raw_pat).replace("\\", "/").strip().lower()
+            if not pat:
+                continue
+            if pat.endswith("/"):
+                seg = pat.strip("/")
+                if seg:
+                    dirs.add(seg)
+            else:
+                files.add(pat)
+        dir_map[comp_name] = dirs
+        file_map[comp_name] = files
+
+    if len(parts) >= 2:
+        top_seg = parts[0]
+        for comp_name in ("personal", "style", "academic", "technical"):
+            if top_seg in dir_map.get(comp_name, ()):
+                return comp_name
+        return None
+
+    for comp_name in ("personal", "style", "academic", "technical"):
+        if parts[-1] in file_map.get(comp_name, ()):
             return comp_name
     return "technical"
 
@@ -630,16 +669,64 @@ def list_source_files(cfg: dict) -> list[tuple[Path, str, str]]:
     candidates: list[tuple[Path, str, str]] = []
     if not mem_dir.exists():
         return candidates
+    mem_resolved = mem_dir.resolve()
+    ws_resolved = ws_root.resolve()
     for fp in sorted(mem_dir.rglob("*")):
         if not fp.is_file() or fp.suffix.lower() not in (".md", ".jsonl", ".txt"):
             continue
-        rel_mem = fp.relative_to(mem_dir).as_posix()
-        comp = classify_compartment(rel_mem, cfg)
-        if comp is None:
+        try:
+            fp_resolved = fp.resolve()
+        except OSError:
             continue
-        rel_ws = fp.relative_to(ws_root).as_posix() if fp.is_relative_to(ws_root) else rel_mem
-        candidates.append((fp, rel_ws, comp))
+        if not fp_resolved.is_relative_to(mem_resolved):
+            continue
+        rel_mem_raw = fp.relative_to(mem_dir).as_posix()
+        rel_mem_res = fp_resolved.relative_to(mem_resolved).as_posix()
+        comp = classify_compartment(rel_mem_res, cfg)
+        comp_raw = classify_compartment(rel_mem_raw, cfg)
+        if comp is None or comp_raw != comp:
+            continue
+        rel_ws = fp_resolved.relative_to(ws_resolved).as_posix() if fp_resolved.is_relative_to(ws_resolved) else rel_mem_res
+        candidates.append((fp_resolved, rel_ws, comp))
     return candidates
+
+
+def _validate_write_dest(
+    dest: Path,
+    expected_comp: str,
+    cfg: dict,
+    *,
+    public_only: bool = False,
+) -> tuple[str, str, str]:
+    """Ensures `dest` resolves inside `memory_dir`, does not escape via symlinks, and matches compartment."""
+    mem_root = Path(cfg["memory_dir"]).resolve()
+    ws_root = Path(cfg["workspace_root"]).resolve()
+    raw_dest = Path(dest)
+    if raw_dest.is_symlink():
+        dest_res = raw_dest.resolve()
+        raw_rel = os.path.relpath(str(raw_dest), str(mem_root)).replace("\\", "/")
+        if raw_rel.startswith("..") or not dest_res.is_relative_to(mem_root):
+            raise ValueError(f"Symlink write destination escapes memory_dir: {raw_dest}")
+    else:
+        dest_res = raw_dest.resolve(strict=False)
+
+    if not dest_res.is_relative_to(mem_root):
+        raise ValueError(f"Write destination escapes memory_dir: {dest_res}")
+    rel_mem = dest_res.relative_to(mem_root).as_posix()
+    comp_real = classify_compartment(rel_mem, cfg)
+    if public_only:
+        if comp_real not in COMPARTMENTS_PUBLIC:
+            raise ValueError(f"Public write destination classified invalid/personal: {rel_mem!r} -> {comp_real!r}")
+    elif comp_real != expected_comp:
+        raise ValueError(
+            f"Write isolation failure: compartment={expected_comp!r}, destination={rel_mem!r} resolved to {comp_real!r}."
+        )
+    if raw_dest.is_symlink():
+        raw_comp = classify_compartment(os.path.relpath(str(raw_dest), str(mem_root)).replace("\\", "/"), cfg)
+        if raw_comp != comp_real:
+            raise ValueError(f"Cross-compartment symlink destination rejected: {raw_dest}")
+    rel_ws = dest_res.relative_to(ws_root).as_posix() if dest_res.is_relative_to(ws_root) else rel_mem
+    return comp_real, rel_mem, rel_ws
 
 
 def _is_strictly_older(cand: sqlite3.Row, src: sqlite3.Row) -> bool:
@@ -757,7 +844,9 @@ def index_file(
 
     for c, emb in zip(new_chunks, embs):
         comp_final = c.get("compartment_override", default_comp)
-        if default_comp != "personal" and comp_final == "personal":
+        if default_comp == "personal":
+            comp_final = "personal"
+        elif comp_final == "personal":
             comp_final = default_comp
         blob = _pack_vec(emb) if emb else None
         acc_cnt, last_acc, util = prev_meta.get((c["heading"], c["line_start"]), (0, "", 1.0))
@@ -1110,6 +1199,8 @@ def search(
     personal_db_path: Path | None = None,
 ) -> list[dict]:
     cfg = cfg or load_config()
+    if include_personal and not bool(cfg.get("allow_personal_read", False)):
+        raise PermissionError("Personal compartment read is disabled in configuration.")
     target_db = db_path or cfg["db_path"]
     target_priv_db = personal_db_path or cfg["personal_db_path"]
     use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
@@ -1201,6 +1292,9 @@ def search_index(
     personal_db_path: Path | None = None,
 ) -> list[dict]:
     """Step 1 (Progressive Disclosure): returns compact index entries (~40-60 tokens/item)."""
+    cfg = cfg or load_config()
+    if include_personal and not bool(cfg.get("allow_personal_read", False)):
+        raise PermissionError("Personal compartment read is disabled in configuration.")
     raw = search(
         query,
         compartments=compartments,
@@ -1280,6 +1374,8 @@ def get_details(
 ) -> list[dict]:
     """Step 2 (Progressive Disclosure): fetches lossless full text for selected chunk IDs."""
     cfg = cfg or load_config()
+    if include_personal and not bool(cfg.get("allow_personal_read", False)):
+        raise PermissionError("Personal compartment read is disabled in configuration.")
     target_db = db_path or cfg["db_path"]
     target_priv_db = personal_db_path or cfg["personal_db_path"]
 
@@ -1355,8 +1451,11 @@ def get_task_guidance(
     if not allowed:
         return {"task": task, "dpo_pairs": [], "antibodies": [], "tokens_est": 0}
 
-    dpo_name = Path(cfg["dpo_dataset_path"]).name if "dpo_dataset_path" in cfg else "dpo_dataset.jsonl"
-    anti_name = Path(cfg["antibodies_path"]).name if "antibodies_path" in cfg else "antibodies.md"
+    ws_root = Path(cfg["workspace_root"]).resolve()
+    dpo_path = Path(cfg["dpo_dataset_path"]).resolve() if "dpo_dataset_path" in cfg else (Path(cfg["memory_dir"]) / "technical" / "dpo_dataset.jsonl").resolve()
+    anti_path = Path(cfg["antibodies_path"]).resolve() if "antibodies_path" in cfg else (Path(cfg["memory_dir"]) / "technical" / "antibodies.md").resolve()
+    dpo_rel = dpo_path.relative_to(ws_root).as_posix() if dpo_path.is_relative_to(ws_root) else dpo_path.name
+    anti_rel = anti_path.relative_to(ws_root).as_posix() if anti_path.is_relative_to(ws_root) else anti_path.name
 
     tokens = _tokenize_query(task)
     conn = connect_db_readonly(target_db)
@@ -1372,11 +1471,13 @@ def get_task_guidance(
                     JOIN chunks c ON chunks_fts.rowid = c.id
                     WHERE chunks_fts MATCH ?
                       AND c.compartment IN ({c_ph})
-                      AND (c.path LIKE ? OR c.path LIKE ?)
+                      AND c.validity = 'active'
+                      AND LOWER(c.path) NOT LIKE '%inbox%'
+                      AND (c.path = ? OR c.path = ?)
                     ORDER BY bscore ASC
                     LIMIT 40
                 """
-                for r in conn.execute(sql_fts, [fts_expr, *allowed, f"%{dpo_name}", f"%{anti_name}"]).fetchall():
+                for r in conn.execute(sql_fts, [fts_expr, *allowed, dpo_rel, anti_rel]).fetchall():
                     bm25_scores[r["id"]] = max(0.0, -float(r["bscore"]))
             except sqlite3.OperationalError as e:
                 sys.stderr.write(f"[mnemosine] L5 FTS warning: {e}\n")
@@ -1386,19 +1487,23 @@ def get_task_guidance(
             id_list = list(bm25_scores.keys())
             id_ph = ",".join("?" for _ in id_list)
             rows = conn.execute(
-                f"SELECT {sel_cols} FROM chunks WHERE id IN ({id_ph}) AND compartment IN ({c_ph})",
+                f"SELECT {sel_cols} FROM chunks WHERE id IN ({id_ph}) AND compartment IN ({c_ph}) AND validity = 'active' AND LOWER(path) NOT LIKE '%inbox%'",
                 [*id_list, *allowed],
             ).fetchall()
-        else:
+        elif not tokens:
             rows = conn.execute(
                 f"""
                 SELECT {sel_cols} FROM chunks
                 WHERE compartment IN ({c_ph})
-                  AND (path LIKE ? OR path LIKE ?)
+                  AND validity = 'active'
+                  AND LOWER(path) NOT LIKE '%inbox%'
+                  AND (path = ? OR path = ?)
                 LIMIT 20
                 """,
-                [*allowed, f"%{dpo_name}", f"%{anti_name}"],
+                [*allowed, dpo_rel, anti_rel],
             ).fetchall()
+        else:
+            rows = []
     finally:
         conn.close()
 
@@ -1414,10 +1519,10 @@ def get_task_guidance(
         bm_norm = (bm25_scores.get(cid, 0.0) / max_bm) if cid in bm25_scores else 0.1
         head_norm = normalize_text(r["heading"] + " " + r["text"][:200])
         hits = sum(1 for t in tok_set if t in head_norm)
+        if tok_set and cid not in bm25_scores and hits == 0:
+            continue
         util = max(0.3, min(2.0, float(r["utility"] if r["utility"] is not None else 1.0)))
         sc = (0.85 * bm_norm + min(0.15, 0.04 * hits)) * util
-        if r["validity"] in ("historical", "superseded"):
-            sc *= 0.45
         entry = {
             "id": cid,
             "path": r["path"],
@@ -1428,7 +1533,7 @@ def get_task_guidance(
             "score": round(sc, 4),
             "text": r["text"],
         }
-        if r["path"].lower().endswith(dpo_name.lower()):
+        if r["path"] == dpo_rel or r["path"].lower().endswith(f"/{dpo_path.name.lower()}"):
             scored_dpo.append(entry)
         else:
             scored_anti.append(entry)
@@ -1519,6 +1624,8 @@ def save_fact(
         raise ValueError(f"Invalid validity: {validity}")
     if fact_type == "antibody" and compartment == "personal":
         raise ValueError("Antibodies cannot be stored in the isolated `personal` compartment.")
+    if compartment == "personal" and not bool(cfg.get("allow_personal_write", False)):
+        raise PermissionError("Personal compartment write is disabled in configuration.")
 
     target_db = db_path or cfg["db_path"]
     target_priv_db = personal_db_path or cfg["personal_db_path"]
@@ -1534,30 +1641,21 @@ def save_fact(
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     if fact_type == "antibody":
-        dest: Path = cfg["antibodies_path"]
-        rel_mem = dest.relative_to(cfg["memory_dir"]).as_posix() if dest.is_relative_to(cfg["memory_dir"]) else dest.as_posix()
-        comp_real = classify_compartment(rel_mem, cfg) or "technical"
-        if comp_real == "personal":
-            raise ValueError("Antibody destination classified as personal.")
+        dest: Path = Path(cfg["antibodies_path"])
+        comp_real, rel_mem, rel_ws = _validate_write_dest(dest, "technical", cfg, public_only=True)
         header = "# Antibodies Registry\n\n| ID | Area | Failure / Symptom | Verifiable Rule |\n|---|---|---|---|\n"
         ant_id = f"ANT-{datetime.now().strftime('%m%d%H%M')}-{uuid.uuid4().hex[:4]}"
         block = f"| {ant_id} | {compartment} | {proj_clean}: {cont_clean} | Registered automatically (scope: {scope}) |\n"
         dest_db = target_db
     else:
         dest = _resolve_inbox_dest(compartment, cfg)
-        rel_mem = dest.relative_to(cfg["memory_dir"]).as_posix() if dest.is_relative_to(cfg["memory_dir"]) else dest.as_posix()
-        comp_real = classify_compartment(rel_mem, cfg)
-        if comp_real != compartment:
-            raise ValueError(
-                f"Write isolation failure: compartment={compartment!r}, destination={rel_mem!r} resolved to {comp_real!r}."
-            )
+        comp_real, rel_mem, rel_ws = _validate_write_dest(dest, compartment, cfg, public_only=False)
         header = f"# Staging Inbox ({compartment})\n> Observations awaiting review before promotion.\n\n"
         sup_part = f" | supersedes: {sup_clean}" if sup_clean else ""
         val_tag = f" [{validity}]" if validity in ("historical", "superseded", "pending") else ""
         block = f"## [{ts}] {proj_clean} ({compartment} | {fact_type} | {validity} | scope: {scope}{sup_part}){val_tag}\n- {cont_clean}\n\n"
         dest_db = target_priv_db if compartment == "personal" else target_db
 
-    rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix() if dest.is_relative_to(cfg["workspace_root"]) else rel_mem
     with fsio.file_lock(dest):
         conn = connect_db(dest_db)
         try:
@@ -1604,10 +1702,7 @@ def save_episode(
     today = datetime.now().strftime("%Y-%m-%d")
 
     dest = Path(cfg["episodes_path"]) if "episodes_path" in cfg else (cfg["memory_dir"] / "technical" / "episodes.md")
-    rel_mem = dest.relative_to(cfg["memory_dir"]).as_posix() if dest.is_relative_to(cfg["memory_dir"]) else dest.as_posix()
-    comp_real = classify_compartment(rel_mem, cfg) or "technical"
-    if comp_real == "personal":
-        raise ValueError("Episode destination cannot be inside personal compartment.")
+    comp_real, _rel_mem, rel_ws = _validate_write_dest(dest, "technical", cfg, public_only=True)
 
     block = (
         f"\n### [EPISODE {today}] {t_clean}\n"
@@ -1617,7 +1712,6 @@ def save_episode(
         f"- **Evidence:** {e_clean}\n"
         f"- **Status:** {status} | scope: global_rule\n"
     )
-    rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix() if dest.is_relative_to(cfg["workspace_root"]) else rel_mem
     with fsio.file_lock(dest):
         conn = connect_db(target_db)
         try:
@@ -1654,8 +1748,8 @@ def log_dpo_pair(
     r_clean, s2 = scrub_secrets(rejected.strip())
     c_clean, s3 = scrub_secrets(chosen.strip())
 
-    dest: Path = cfg["dpo_dataset_path"]
-    rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix() if dest.is_relative_to(cfg["workspace_root"]) else dest.as_posix()
+    dest: Path = Path(cfg["dpo_dataset_path"])
+    comp_real, _rel_mem, rel_ws = _validate_write_dest(dest, "technical", cfg, public_only=True)
     with fsio.file_lock(dest):
         conn = connect_db(target_db)
         try:
@@ -1687,7 +1781,7 @@ def log_dpo_pair(
                 "chosen": c_clean,
             }
             fsio._append_unlocked(dest, json.dumps(obj, ensure_ascii=False) + "\n")
-            _, n = index_file(conn, dest, rel_ws, "technical", cfg, force=True, use_embeddings=use_emb)
+            _, n = index_file(conn, dest, rel_ws, comp_real, cfg, force=True, use_embeddings=use_emb)
         finally:
             conn.close()
     return {"id": obj["id"], "saved_to": rel_ws, "chunks_reindexed": n, "secrets_redacted": s1 + s2 + s3}
@@ -1706,13 +1800,22 @@ def drift_scan(cfg: dict | None = None) -> dict:
     if not mem_dir.exists():
         return {"files_scanned": 0, "refs_verified": 0, "broken": [], "total_broken": 0}
 
+    mem_resolved = mem_dir.resolve()
+    ws_resolved = ws_root.resolve()
     for fp in sorted(mem_dir.rglob("*.md")):
-        rel_mem = fp.relative_to(mem_dir).as_posix()
+        try:
+            fp_resolved = fp.resolve()
+        except OSError:
+            continue
+        if not fp_resolved.is_relative_to(mem_resolved):
+            continue
+        rel_mem = fp_resolved.relative_to(mem_resolved).as_posix()
         if any(s in rel_mem.lower() for s in skip_dirs):
             continue
-        if classify_compartment(rel_mem, cfg) == "personal":
+        comp = classify_compartment(rel_mem, cfg)
+        if comp is None or comp == "personal":
             continue
-        rel_ws = fp.relative_to(ws_root).as_posix() if fp.is_relative_to(ws_root) else rel_mem
+        rel_ws = fp_resolved.relative_to(ws_resolved).as_posix() if fp_resolved.is_relative_to(ws_resolved) else rel_mem
 
         files_scanned += 1
         in_fence = False
@@ -1828,18 +1931,21 @@ def main() -> None:
     p_sea.add_argument("--top-k", type=int, default=5)
     p_sea.add_argument("--max-tokens", type=int, default=None)
     p_sea.add_argument("--embeddings", action="store_true")
+    p_sea.add_argument("--allow-personal-read", action="store_true", help="Explicitly allow reading personal DB in CLI")
     p_sea.add_argument("--json", action="store_true")
 
     p_ind = sub.add_parser("search-index", help="Step 1: progressive disclosure compact index lookup")
     p_ind.add_argument("query", type=str)
     p_ind.add_argument("--compartments", nargs="*", default=None)
     p_ind.add_argument("--personal", action="store_true")
+    p_ind.add_argument("--allow-personal-read", action="store_true")
     p_ind.add_argument("--top-k", type=int, default=8)
     p_ind.add_argument("--json", action="store_true")
 
     p_det = sub.add_parser("details", help="Step 2: fetch full text by chunk IDs")
     p_det.add_argument("ids", nargs="+", type=int)
     p_det.add_argument("--personal", action="store_true")
+    p_det.add_argument("--allow-personal-read", action="store_true")
     p_det.add_argument("--max-tokens", type=int, default=2000)
 
     p_gui = sub.add_parser("guidance", help="Active L5 guidance: DPO pairs + atomic antibodies for a task")
@@ -1866,9 +1972,14 @@ def main() -> None:
     p_sav.add_argument("--validity", default="active")
     p_sav.add_argument("--scope", default="one_off")
     p_sav.add_argument("--supersedes", default="")
+    p_sav.add_argument("--allow-personal-write", action="store_true", help="Explicitly allow writing to personal inbox in CLI")
 
     args = parser.parse_args()
     cfg = load_config(args.config)
+    if getattr(args, "allow_personal_read", False):
+        cfg["allow_personal_read"] = True
+    if getattr(args, "allow_personal_write", False):
+        cfg["allow_personal_write"] = True
 
     if args.cmd == "index":
         print(

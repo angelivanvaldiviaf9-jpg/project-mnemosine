@@ -46,27 +46,27 @@ def main() -> None:
     except Exception:
         pass
 
-    high_tasks = []
+    high_lines: list[int] = []
     if tasks_file.exists():
-        for line in tasks_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        for lineno, line in enumerate(tasks_file.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
             if re.match(r"^- \[ \].*\[(?:HIGH|ALTA)\]", line, re.I):
-                high_tasks.append(line[6:].strip())
-                if len(high_tasks) >= 5:
-                    break
+                high_lines.append(lineno)
 
     inbox_count = 0
     for inbox_file in public_inboxes:
         if inbox_file.exists():
-            inbox_count += sum(
-                1 for l in inbox_file.read_text(encoding="utf-8", errors="replace").splitlines()
-                if l.startswith("## [")
-            )
+            for l in inbox_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if l.startswith("## ["):
+                    low = l.lower()
+                    if "[historical" not in low and "[superseded" not in low:
+                        inbox_count += 1
 
     parts = [
         "[Project Mnemosine L1] Compartments: search_memory (style, technical, academic) | query_personal_profile (physically isolated).",
     ]
-    if high_tasks:
-        parts.append("Open [HIGH] tasks (" + str(len(high_tasks)) + "): " + " ; ".join(high_tasks))
+    if high_lines:
+        sample = ", ".join(str(n) for n in high_lines[:5])
+        parts.append(f"Open [HIGH] tasks: {len(high_lines)} (see {tasks_file.name} lines {sample})")
     if inbox_count:
         parts.append(f"Pending public staging observations: {inbox_count}")
 

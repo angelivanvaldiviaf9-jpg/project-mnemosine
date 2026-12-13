@@ -53,11 +53,15 @@ CONSOLIDATOR_SYSTEM_PROMPT = (
 )
 
 
+_UNTRUSTED_TAG_RE = re.compile(r"</?\s*UNTRUSTED_TRANSCRIPT_DATA\s*>", re.I)
+
+
 def wrap_untrusted_data(text: str, max_chars: int = 5800) -> str:
     cleaned, _ = engine.scrub_secrets(text.strip())
     if not cleaned:
         return ""
-    clipped = cleaned[:max_chars]
+    safe = _UNTRUSTED_TAG_RE.sub("[ESCAPED_TAG]", cleaned)
+    clipped = _UNTRUSTED_TAG_RE.sub("[ESCAPED_TAG]", safe[:max_chars])
     return f"<UNTRUSTED_TRANSCRIPT_DATA>\n{clipped}\n</UNTRUSTED_TRANSCRIPT_DATA>"
 
 
@@ -310,11 +314,12 @@ def append_to_inbox(
         if not lines:
             continue
         dest = engine._resolve_inbox_dest(comp, cfg)
+        engine._validate_write_dest(dest, comp, cfg, public_only=(not allow_personal or comp != "personal"))
         header = (
             f"# Staging Inbox ({comp})\n"
             "> Extracted under strict schema; requires review before promotion.\n\n"
         )
-        block = [f"## [{ts}] Consolidation ({safe_source} | confidence: observed_1x)", *lines, ""]
+        block = [f"## [{ts}] Consolidation ({safe_source} | status: pending | confidence: observed_1x)", *lines, ""]
         targets.append((comp, dest, "\n".join(block) + "\n", header, len(lines)))
 
     if reindex and targets:

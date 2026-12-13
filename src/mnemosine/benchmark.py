@@ -211,7 +211,7 @@ def suite_b_isolation(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
         top_k=3,
         use_embeddings=False,
         record_usage=False,
-        cfg=cfg,
+        cfg={**cfg, "allow_personal_read": True},
         db_path=db_path,
         personal_db_path=priv_db_path,
     )
@@ -243,6 +243,8 @@ def suite_b_isolation(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
             "episodes_path": "memory/technical/episodes.md",
             "tasks_path": str(cfg["tasks_path"]),
             "use_embeddings": False,
+            "allow_personal_read": True,
+            "allow_personal_write": True,
             "compartments": cfg["compartments"],
         }
         tmp_cfg_path.write_text(json.dumps(tmp_cfg_data), encoding="utf-8")
@@ -517,7 +519,7 @@ def suite_e_mcp_consolidator_and_hooks(cfg: dict, db_path: Path, priv_db_path: P
         top_k=1,
         use_embeddings=False,
         record_usage=False,
-        cfg=cfg,
+        cfg={**cfg, "allow_personal_read": True},
         db_path=db_path,
         personal_db_path=priv_db_path,
     )

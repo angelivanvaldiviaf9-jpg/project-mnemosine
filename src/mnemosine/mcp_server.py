@@ -10,6 +10,7 @@ strict input clamping, and sanitized error responses.
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -37,6 +38,12 @@ ALLOWED_FACT_TYPES = ("fact", "preference", "decision", "antibody", "quote")
 ALLOWED_VALIDITY = ("active", "historical")
 ALLOWED_SCOPES = ("one_off", "recurring", "global_rule", "contextual_exception")
 ALLOWED_EPISODE_STATES = ("active", "historical", "superseded")
+_RECALL_TAG_RE = re.compile(r"</?\s*untrusted_memory_recall\s*>", re.I)
+
+
+def _wrap_untrusted_recall(text: str) -> str:
+    safe = _RECALL_TAG_RE.sub("[escaped_recall_tag]", text)
+    return f"<untrusted_memory_recall>\n{safe}\n</untrusted_memory_recall>"
 
 
 class ValidationError(ValueError):
@@ -215,6 +222,8 @@ def _parse_int_clamped(val: object, default: int, low: int, high: int, name: str
             val = int(val.strip())
         else:
             raise ValidationError(f"Invalid integer parameter: {name}")
+    if name == "id" and val < low:
+        raise ValidationError("Chunk ID must be a positive integer")
     return max(low, min(high, val))
 
 
@@ -232,9 +241,12 @@ def _parse_str(val: object, max_len: int, name: str, required: bool = True) -> s
 def _parse_comps(comps_raw: object) -> list[str] | None:
     if comps_raw is None:
         return None
-    if not isinstance(comps_raw, list) or not all(isinstance(c, str) for c in comps_raw):
-        raise ValidationError("compartments must be a list of strings")
-    return [c for c in comps_raw if c in ALLOWED_PUBLIC_COMPS]
+    if not isinstance(comps_raw, list) or not comps_raw or not all(isinstance(c, str) for c in comps_raw):
+        raise ValidationError("compartments must be a non-empty list of allowed public compartment names")
+    invalid = [c for c in comps_raw if c not in ALLOWED_PUBLIC_COMPS]
+    if invalid:
+        raise ValidationError(f"Disallowed compartment(s): {invalid}")
+    return list(comps_raw)
 
 
 def _format_results(items: list[dict], max_tokens: int | None = None) -> str:
@@ -244,9 +256,10 @@ def _format_results(items: list[dict], max_tokens: int | None = None) -> str:
     blocks = []
     used = 0
     for i, r in enumerate(items, 1):
+        staging = " | STAGING" if ("inbox" in r["path"].lower() or r["validity"] == "pending") else ""
         block = (
             f"[{i}] (id={r['id']} | {r['compartment']} | score={r['score']} | "
-            f"{r['path']}:{r['lines']} | {r['validity']} | {r.get('scope', 'global_rule')})\n"
+            f"{r['path']}:{r['lines']} | {r['validity']} | {r.get('scope', 'global_rule')}{staging})\n"
             f"Section: {r['heading']}\n"
             f"{r['text']}"
         )
@@ -331,6 +344,11 @@ def handle_request(
 
         orig_stdout = sys.stdout
         sys.stdout = sys.stderr
+        gated_cfg = {
+            **active_cfg,
+            "allow_personal_read": bool(read_priv),
+            "allow_personal_write": bool(write_priv),
+        }
         try:
             if name == "search_memory":
                 query = _parse_str(args.get("query"), 500, "query")
@@ -347,9 +365,9 @@ def handle_request(
                     include_personal=False,
                     top_k=top_k,
                     max_tokens=max_tok,
-                    cfg=active_cfg,
+                    cfg=gated_cfg,
                 )
-                text = _format_results(res, max_tokens=max_tok)
+                text = _wrap_untrusted_recall(_format_results(res, max_tokens=max_tok))
             elif name == "search_index":
                 query = _parse_str(args.get("query"), 500, "query")
                 top_k = _parse_int_clamped(args.get("top_k"), 8, 1, 12, "top_k")
@@ -359,9 +377,9 @@ def handle_request(
                     compartments=comps,
                     include_personal=False,
                     top_k=top_k,
-                    cfg=active_cfg,
+                    cfg=gated_cfg,
                 )
-                text = _format_index(res)
+                text = _wrap_untrusted_recall(_format_index(res))
             elif name == "get_details":
                 raw_ids = args.get("ids")
                 if not isinstance(raw_ids, list) or not raw_ids:
@@ -378,9 +396,9 @@ def handle_request(
                     parsed_ids,
                     include_personal=inc_priv,
                     max_tokens=max_tok,
-                    cfg=active_cfg,
+                    cfg=gated_cfg,
                 )
-                text = _format_results(res, max_tokens=max_tok)
+                text = _wrap_untrusted_recall(_format_results(res, max_tokens=max_tok))
             elif name == "get_task_guidance":
                 task = _parse_str(args.get("task"), 500, "task")
                 comps = _parse_comps(args.get("compartments"))
@@ -393,7 +411,7 @@ def handle_request(
                     max_pairs=max_pairs,
                     max_antibodies=max_anti,
                     max_tokens=max_tok,
-                    cfg=active_cfg,
+                    cfg=gated_cfg,
                 )
                 text = _format_task_guidance(guidance)
             elif name == "query_personal_profile":
@@ -409,9 +427,9 @@ def handle_request(
                     compartments=["personal"],
                     include_personal=True,
                     top_k=top_k,
-                    cfg=active_cfg,
+                    cfg=gated_cfg,
                 )
-                text = _format_results(res)
+                text = _wrap_untrusted_recall(_format_results(res))
             elif name == "save_fact":
                 comp = _parse_str(args.get("compartment", "technical"), 32, "compartment")
                 if comp not in ALLOWED_ALL_COMPS:
@@ -441,7 +459,7 @@ def handle_request(
                     validity=validity,
                     scope=scope,
                     supersedes=supersedes,
-                    cfg=active_cfg,
+                    cfg=gated_cfg,
                 )
                 text = json.dumps(res, ensure_ascii=False)
             elif name == "log_dpo_pair":
@@ -456,7 +474,7 @@ def handle_request(
                     rejected=rejected,
                     chosen=chosen,
                     category=category,
-                    cfg=active_cfg,
+                    cfg=gated_cfg,
                 )
                 text = json.dumps(res, ensure_ascii=False)
             elif name == "save_episode":
@@ -475,7 +493,7 @@ def handle_request(
                     decision=decision,
                     evidence=evidence,
                     status=status,
-                    cfg=active_cfg,
+                    cfg=gated_cfg,
                 )
                 text = json.dumps(res, ensure_ascii=False)
             else:
