@@ -131,6 +131,29 @@ class TestPurgeGuard(unittest.TestCase):
                 conn.close()
             self.assertEqual(cnt_after_prune, 2)
 
+    def test_asymmetric_personal_guard_aborts_before_mutating_public_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            cfg, files = _setup_five_file_workspace(ws)
+            priv_dir = ws / "memory" / "personal"
+            (priv_dir / "p2.md").write_text("# P2\n- Secret 2.\n", encoding="utf-8")
+            (priv_dir / "p3.md").write_text("# P3\n- Secret 3.\n", encoding="utf-8")
+            engine.index_all(cfg=cfg, force=True, use_embeddings=False)
+
+            # Public deletion is valid (1/5 = 20%), but personal deletes 2/3 (> 25%)
+            files[4].unlink()
+            (priv_dir / "p2.md").unlink()
+            (priv_dir / "p3.md").unlink()
+            with self.assertRaises(RuntimeError):
+                engine.index_all(cfg=cfg, use_embeddings=False)
+
+            conn_pub = sqlite3.connect(str(cfg["db_path"]))
+            try:
+                pub_files = conn_pub.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+            finally:
+                conn_pub.close()
+            self.assertEqual(pub_files, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

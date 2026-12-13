@@ -38,9 +38,14 @@ SECRET_SAMPLES = [
     ("postgres_dsn", "postgres://admin:supersecret99@db.internal:5432/prod", "supersecret99"),
     ("redis_dsn", "redis://:redispass123@cache.local:6379/0", "redispass123"),
     ("kv_password", "password=hunter2test", "hunter2test"),
+    ("kv_snake_case", "password=hunter_two_secret", "hunter_two_secret"),
+    ("kv_json_snake", '{"api_key": "my_secret_value"}', "my_secret_value"),
+    ("kv_client_snake", "client_secret=cs_live_test_1234", "cs_live_test_1234"),
+    ("kv_quoted_spaces", 'password="my secret pass"', "my secret pass"),
     ("aws_secret_var", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
     ("nl_password", "my password is CorrectHorseBattery99", "CorrectHorseBattery99"),
     ("zero_width", "sk-\u200b1234567890abcdefghijklmnop", "1234567890abcdefghijklmnop"),
+    ("zero_width_bom", "sk-\ufeff1234567890abcdefghijklmnop", "1234567890abcdefghijklmnop"),
 ]
 
 
@@ -88,8 +93,11 @@ class TestScrubAndIndex(unittest.TestCase):
             jsonl_file = tech / "dpo_dataset.jsonl"
             # JSON unicode-escaped sk- token bypasses raw text regex prior to json.loads
             escaped_sk = r"\u0073\u006b-1234567890abcdefghijklmnop"
+            escaped_gen = r"\u0067\u0068\u0070_1234567890abcdefghijklmnop"
             jsonl_file.write_text(
-                '{"id": "dpo-001", "category": "technical", "prompt": "Use '
+                '{"id": "dpo-001", "category": "technical", "generation": "'
+                + escaped_gen
+                + '", "prompt": "Use '
                 + escaped_sk
                 + '", "rejected": "bad", "chosen": "use env var"}\n',
                 encoding="utf-8",
@@ -161,6 +169,39 @@ class TestScrubAndIndex(unittest.TestCase):
                 hits = engine.search(s, cfg=cfg, use_embeddings=False, record_usage=False)
                 for h in hits:
                     self.assertNotIn(s, h["text"])
+
+    def test_get_embeddings_404_fallback_scrubs_secrets(self) -> None:
+        import io
+        import urllib.error
+
+        captured_fallback: list[dict] = []
+
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=45):
+            if req.full_url.endswith("/api/embed"):
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+            body = json.loads(req.data.decode("utf-8"))
+            captured_fallback.append(body)
+            return _FakeResp(json.dumps({"embedding": [0.5, 0.5]}).encode("utf-8"))
+
+        cfg = {"ollama_url": "http://127.0.0.1:11434", "embed_model": "nomic-embed-text:latest"}
+        with mock.patch("mnemosine.engine.urllib.request.urlopen", side_effect=_fake_urlopen):
+            res = engine.get_embeddings(["secret_key=my_fallback_secret_99"], cfg)
+        self.assertEqual(len(res), 1)
+        self.assertNotIn("my_fallback_secret_99", json.dumps(captured_fallback))
+        self.assertIn("[REDACTED_SECRET]", json.dumps(captured_fallback))
 
 
 if __name__ == "__main__":

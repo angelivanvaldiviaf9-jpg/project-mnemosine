@@ -52,8 +52,8 @@ _SUPERSEDES_RE = re.compile(r"supersedes\s*:\s*([^\n|)\]]+)", re.I)
 _DRIFT_BACKTICK_RE = re.compile(r"`((?:src|templates|examples|docs|scripts|tests|\.agents)/[^`\n]+)`")
 _DRIFT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/\\])((?:src|templates|examples|docs|scripts|tests|\.agents)/[A-Za-z0-9_.\-/]+)")
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060]")
-_SCRUB_VERSION = b"scrub-v2\0"
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff\u00ad\u034f]")
+_SCRUB_VERSION = b"scrub-v3\0"
 
 _SECRET_PATTERNS = (
     (
@@ -104,8 +104,18 @@ _SECRET_PATTERNS = (
         re.compile(
             r"\b((?:[A-Za-z0-9_]*?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
             r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
-            r"aws_secret_access_key|secret)\s*[:=]\s*['\"]?)"
-            r"(?![\[<])(?!(?:true|false|null|none)\b)(?![A-Z]+(?:_[A-Z0-9]+){2,}\b)([^\s'\",;)\n]{6,})",
+            r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*['\"])"
+            r"(?![\[<])(?!(?:true|false|null|none)['\"])(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})['\"])([^'\"\n]{6,})(['\"])",
+            re.I,
+        ),
+        r"\1[REDACTED_SECRET]\3",
+    ),
+    (
+        re.compile(
+            r"\b((?:[A-Za-z0-9_]*?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
+            r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
+            r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*)"
+            r"(?![\[<'\"])(?!(?:true|false|null|none)\b)(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})\b)([^\s'\",;)\n]{6,})",
             re.I,
         ),
         r"\1[REDACTED_SECRET]",
@@ -509,8 +519,8 @@ def chunk_jsonl(content: str) -> list[dict]:
         prompt, _ = scrub_secrets(str(obj.get("prompt", "")))
         rejected, _ = scrub_secrets(str(obj.get("rejected", "")))
         chosen, _ = scrub_secrets(str(obj.get("chosen", "")))
-        gen = obj.get("generation", "gen1")
-        date_str = obj.get("date", "")
+        gen, _ = scrub_secrets(str(obj.get("generation", "gen1")))
+        date_str, _ = scrub_secrets(str(obj.get("date", "")))
         text = f"[{gen} | {cat}] Prompt: {prompt}\nREJECTED: {rejected}\nAPPROVED: {chosen}"
         chunks.append(
             {
@@ -635,6 +645,30 @@ def index_file(
     return True, len(new_chunks)
 
 
+def _check_purge_guard(
+    conn: sqlite3.Connection,
+    candidates: list[tuple[Path, str, str]],
+    is_personal: bool,
+    prune: bool,
+) -> set[str]:
+    active_paths = {rel for _, rel, _ in candidates}
+    where_clause = "compartment = 'personal'" if is_personal else "compartment != 'personal'"
+    existing = {
+        r["path"]
+        for r in conn.execute(f"SELECT path FROM files WHERE {where_clause}").fetchall()
+    }
+    removed = existing - active_paths
+    if existing and not candidates and not prune:
+        raise RuntimeError(
+            "Refusing to purge 100% of indexed files (0 source files found); pass --prune / prune=True to confirm."
+        )
+    if len(existing) >= 2 and len(removed) > max(1, int(0.25 * len(existing))) and not prune:
+        raise RuntimeError(
+            f"Refusing mass index purge ({len(removed)}/{len(existing)} files removed > 25%); pass --prune / prune=True to confirm."
+        )
+    return removed
+
+
 def _sync_partition_db(
     db_path: Path,
     candidates: list[tuple[Path, str, str]],
@@ -646,21 +680,7 @@ def _sync_partition_db(
 ) -> dict:
     conn = connect_db(db_path)
     try:
-        active_paths = {rel for _, rel, _ in candidates}
-        where_clause = "compartment = 'personal'" if is_personal else "compartment != 'personal'"
-        existing = {
-            r["path"]
-            for r in conn.execute(f"SELECT path FROM files WHERE {where_clause}").fetchall()
-        }
-        removed = existing - active_paths
-        if existing and not candidates and not prune:
-            raise RuntimeError(
-                "Refusing to purge 100% of indexed files (0 source files found); pass --prune / prune=True to confirm."
-            )
-        if len(existing) >= 4 and len(removed) > 0.25 * len(existing) and not prune:
-            raise RuntimeError(
-                f"Refusing mass index purge ({len(removed)}/{len(existing)} files removed > 25%); pass --prune / prune=True to confirm."
-            )
+        removed = _check_purge_guard(conn, candidates, is_personal, prune)
 
         if is_personal:
             conn.execute("DELETE FROM chunks WHERE compartment != 'personal'")
@@ -680,7 +700,8 @@ def _sync_partition_db(
         skipped = 0
         chunks_created = 0
         for fp, rel, comp in candidates:
-            changed, n = index_file(conn, fp, rel, comp, cfg, force=force, use_embeddings=use_embeddings)
+            with fsio.file_lock(fp):
+                changed, n = index_file(conn, fp, rel, comp, cfg, force=force, use_embeddings=use_embeddings)
             if changed:
                 updated += 1
                 chunks_created += n
@@ -717,6 +738,18 @@ def index_all(
     candidates = list_source_files(cfg)
     public_files = [(fp, rel, comp) for fp, rel, comp in candidates if comp != "personal"]
     personal_files = [(fp, rel, comp) for fp, rel, comp in candidates if comp == "personal"]
+
+    # Preflight both partitions before mutating either DB
+    for part_db, part_files, is_priv in (
+        (target_db, public_files, False),
+        (target_priv_db, personal_files, True),
+    ):
+        if part_db.exists():
+            pre_conn = connect_db(part_db)
+            try:
+                _check_purge_guard(pre_conn, part_files, is_priv, prune)
+            finally:
+                pre_conn.close()
 
     st_pub = _sync_partition_db(target_db, public_files, False, cfg, force, use_emb, prune=prune)
     st_priv = _sync_partition_db(target_priv_db, personal_files, True, cfg, force, use_emb, prune=prune)
@@ -1449,7 +1482,22 @@ def log_dpo_pair(
         try:
             idx = 1
             if dest.exists():
-                idx = sum(1 for l in dest.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()) + 1
+                lines_nonempty = [
+                    l.strip()
+                    for l in dest.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if l.strip()
+                ]
+                max_id = 0
+                for raw_l in lines_nonempty:
+                    try:
+                        prev_obj = json.loads(raw_l)
+                        if isinstance(prev_obj, dict):
+                            m_id = re.match(r"^dpo-(\d+)$", str(prev_obj.get("id", "")))
+                            if m_id:
+                                max_id = max(max_id, int(m_id.group(1)))
+                    except json.JSONDecodeError:
+                        continue
+                idx = max(max_id + 1, len(lines_nonempty) + 1)
             obj = {
                 "id": f"dpo-{idx:03d}",
                 "generation": generation,
