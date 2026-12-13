@@ -107,10 +107,22 @@ def _parse_json_output(raw_text: str) -> dict:
     return data
 
 
-def _clean_field(val: object, max_len: int = 400) -> tuple[str, int]:
+def _clean_field(
+    val: object,
+    max_len: int = 400,
+    *,
+    escape_pipes: bool = False,
+    escape_brackets: bool = False,
+) -> tuple[str, int]:
     if not isinstance(val, str):
         return "", 0
-    cleaned, n_sec = engine.scrub_secrets(val.strip())
+    sane = engine.sanitize_free_text(
+        val,
+        single_line=True,
+        escape_pipes=escape_pipes,
+        escape_brackets=escape_brackets,
+    )
+    cleaned, n_sec = engine.scrub_secrets(sane)
     return cleaned[:max_len], n_sec
 
 
@@ -141,11 +153,11 @@ def validate_consolidation_output(data: dict, allow_personal: bool = False) -> d
         if not isinstance(item, dict):
             dropped += 1
             continue
-        comp_raw, s0 = _clean_field(item.get("compartment"), 32)
+        comp_raw, s0 = _clean_field(item.get("compartment"), 32, escape_pipes=True, escape_brackets=True)
         comp = comp_raw.lower()
-        proj, s1 = _clean_field(item.get("project", "general"), 120)
+        proj, s1 = _clean_field(item.get("project", "general"), 120, escape_pipes=True, escape_brackets=True)
         fact, s2 = _clean_field(item.get("fact"), 400)
-        scope_raw, s3 = _clean_field(item.get("scope", "one_off"), 32)
+        scope_raw, s3 = _clean_field(item.get("scope", "one_off"), 32, escape_pipes=True, escape_brackets=True)
         scope = scope_raw.lower() if scope_raw.lower() in ALLOWED_SCOPES else "one_off"
         secrets_total += s0 + s1 + s2 + s3
         if comp not in allowed_comps or not proj or not fact:
@@ -158,11 +170,11 @@ def validate_consolidation_output(data: dict, allow_personal: bool = False) -> d
         if not isinstance(item, dict):
             dropped += 1
             continue
-        cat_raw, s0 = _clean_field(item.get("category", "style"), 32)
+        cat_raw, s0 = _clean_field(item.get("category", "style"), 32, escape_pipes=True, escape_brackets=True)
         cat = cat_raw.lower()
-        prompt, s1 = _clean_field(item.get("prompt"), 400)
-        rej, s2 = _clean_field(item.get("rejected"), 400)
-        cho, s3 = _clean_field(item.get("chosen"), 400)
+        prompt, s1 = _clean_field(item.get("prompt"), 400, escape_pipes=True)
+        rej, s2 = _clean_field(item.get("rejected"), 400, escape_pipes=True)
+        cho, s3 = _clean_field(item.get("chosen"), 400, escape_pipes=True)
         secrets_total += s0 + s1 + s2 + s3
         if cat not in ALLOWED_PUBLIC_COMPS or not prompt or not rej or not cho:
             dropped += 1
@@ -174,10 +186,10 @@ def validate_consolidation_output(data: dict, allow_personal: bool = False) -> d
         if not isinstance(item, dict):
             dropped += 1
             continue
-        area_raw, s0 = _clean_field(item.get("area", "technical"), 32)
+        area_raw, s0 = _clean_field(item.get("area", "technical"), 32, escape_pipes=True, escape_brackets=True)
         area = area_raw.lower()
-        err, s1 = _clean_field(item.get("error"), 400)
-        rule, s2 = _clean_field(item.get("rule"), 400)
+        err, s1 = _clean_field(item.get("error"), 400, escape_pipes=True)
+        rule, s2 = _clean_field(item.get("rule"), 400, escape_pipes=True)
         secrets_total += s0 + s1 + s2
         if area not in ALLOWED_PUBLIC_COMPS or not err or not rule:
             dropped += 1
@@ -289,6 +301,9 @@ def append_to_inbox(
         )
 
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+    safe_source = engine.sanitize_free_text(
+        source, single_line=True, escape_pipes=True, escape_brackets=True
+    )[:80] or "cloud-model"
     use_emb = bool(cfg.get("use_embeddings", False))
     targets: list[tuple[str, Path, str, str, int]] = []
     for comp, lines in by_comp.items():
@@ -299,7 +314,7 @@ def append_to_inbox(
             f"# Staging Inbox ({comp})\n"
             "> Extracted under strict schema; requires review before promotion.\n\n"
         )
-        block = [f"## [{ts}] Consolidation ({source} | confidence: observed_1x)", *lines, ""]
+        block = [f"## [{ts}] Consolidation ({safe_source} | confidence: observed_1x)", *lines, ""]
         targets.append((comp, dest, "\n".join(block) + "\n", header, len(lines)))
 
     if reindex and targets:
@@ -378,7 +393,7 @@ def run_decay_and_promotion(
     occurrences: dict[str, dict] = defaultdict(lambda: {"count": 0, "text": "", "file": ""})
     use_emb = bool(cfg.get("use_embeddings", False))
 
-    hdr_re = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]")
+    hdr_re = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?\]")
     for comp, inbox_path in inboxes:
         if not dry_run and inbox_path.parent.exists():
             fsio.cleanup_orphan_temps(inbox_path.parent)
@@ -388,39 +403,125 @@ def run_decay_and_promotion(
                 continue
             reviewed += 1
             lines = inbox_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            new_lines: list[str] = []
-            changed = False
-            cur_active = False
+            preamble: list[str] = []
+            sections: list[tuple[str, list[str]]] = []
+            cur_hdr: str | None = None
+            cur_body: list[str] = []
+            for raw_line in lines:
+                if raw_line.startswith("## ["):
+                    if cur_hdr is not None:
+                        sections.append((cur_hdr, cur_body))
+                    cur_hdr = raw_line
+                    cur_body = []
+                elif cur_hdr is None:
+                    preamble.append(raw_line)
+                else:
+                    cur_body.append(raw_line)
+            if cur_hdr is not None:
+                sections.append((cur_hdr, cur_body))
 
-            for line in lines:
-                m = hdr_re.match(line)
-                if m:
-                    low = line.lower()
-                    is_hist = "[historical" in low or "[superseded" in low
-                    is_one_off = ("scope: one_off" in low) or ("observed_1x" in low) or ("scope:" not in low)
-                    entry_date = datetime.strptime(m.group(1), "%Y-%m-%d").date()
-                    age_days = (today - entry_date).days
-                    if (not is_hist) and is_one_off and age_days > expiry_days:
-                        expired += 1
-                        cur_active = False
-                        if not dry_run:
-                            line = line + " [historical]"
-                            changed = True
-                    else:
-                        cur_active = not is_hist
-                    new_lines.append(line)
+            new_lines: list[str] = list(preamble)
+            changed = False
+
+            def _bullet_scope(bullet_line: str, default_scope: str) -> str:
+                m_b = re.match(r"^-\s+\[([^\]]+)\]", bullet_line.strip())
+                if not m_b:
+                    return default_scope
+                tag_low = m_b.group(1).lower().strip()
+                if tag_low.startswith(("dpo |", "dpo|", "antibody |", "antibody|")):
+                    return "global_rule"
+                m_bsc = engine._SCOPE_RE.search(tag_low)
+                return m_bsc.group(1).lower() if m_bsc else default_scope
+
+            def _record_occ(bullet_line: str) -> None:
+                raw_bullet = bullet_line.strip()[2:].strip()
+                cleaned_key = re.sub(r"^\[[^\]]+\]\s*", "", raw_bullet)
+                norm_key = engine.normalize_text(cleaned_key)
+                if norm_key:
+                    occurrences[norm_key]["count"] += 1
+                    if not occurrences[norm_key]["text"]:
+                        occurrences[norm_key]["text"] = raw_bullet
+                        occurrences[norm_key]["file"] = inbox_path.name
+
+            for hdr, body in sections:
+                low_hdr = hdr.lower()
+                is_hist = "[historical" in low_hdr or "[superseded" in low_hdr
+                m_hdr = hdr_re.match(hdr)
+                entry_date = None
+                ts_full = today.strftime("%Y-%m-%d 00:00")
+                if m_hdr:
+                    ts_full = f"{m_hdr.group(1)} {m_hdr.group(2) or '00:00'}"
+                    try:
+                        entry_date = datetime.strptime(m_hdr.group(1), "%Y-%m-%d").date()
+                    except ValueError:
+                        entry_date = None
+
+                if entry_date is None or is_hist:
+                    new_lines.append(hdr)
+                    new_lines.extend(body)
+                    if not is_hist:
+                        for b in body:
+                            if b.strip().startswith("- "):
+                                _record_occ(b)
                     continue
 
-                if cur_active and line.strip().startswith("- "):
-                    raw_bullet = line.strip()[2:].strip()
-                    cleaned_key = re.sub(r"^\[[^\]]+\]\s*", "", raw_bullet)
-                    norm_key = engine.normalize_text(cleaned_key)
-                    if norm_key:
-                        occurrences[norm_key]["count"] += 1
-                        if not occurrences[norm_key]["text"]:
-                            occurrences[norm_key]["text"] = raw_bullet
-                            occurrences[norm_key]["file"] = inbox_path.name
-                new_lines.append(line)
+                m_hsc = engine._SCOPE_RE.search(low_hdr)
+                hdr_scope = m_hsc.group(1).lower() if m_hsc else "one_off"
+                age_days = (today - entry_date).days
+                if age_days <= expiry_days:
+                    new_lines.append(hdr)
+                    new_lines.extend(body)
+                    for b in body:
+                        if b.strip().startswith("- "):
+                            _record_occ(b)
+                    continue
+
+                expirable: list[str] = []
+                retained: list[str] = []
+                other_lines: list[str] = []
+                for b in body:
+                    sb = b.strip()
+                    if sb.startswith("- "):
+                        b_low = sb.lower()
+                        b_hist = "[historical" in b_low or "[superseded" in b_low
+                        if (not b_hist) and _bullet_scope(sb, hdr_scope) == "one_off":
+                            expirable.append(b)
+                        else:
+                            retained.append(b)
+                    elif sb:
+                        other_lines.append(b)
+
+                if expirable and not retained and not other_lines:
+                    expired += len(expirable)
+                    new_lines.append(hdr if dry_run else f"{hdr} [historical]")
+                    if not dry_run:
+                        changed = True
+                    new_lines.extend(body)
+                elif not expirable and not retained and not other_lines and hdr_scope == "one_off":
+                    expired += 1
+                    new_lines.append(hdr if dry_run else f"{hdr} [historical]")
+                    if not dry_run:
+                        changed = True
+                    new_lines.extend(body)
+                elif expirable:
+                    expired += len(expirable)
+                    new_lines.append(hdr)
+                    new_lines.extend(retained)
+                    new_lines.extend(other_lines)
+                    if new_lines and new_lines[-1].strip():
+                        new_lines.append("")
+                    for r_b in retained:
+                        _record_occ(r_b)
+                    if not dry_run:
+                        changed = True
+                        new_lines.append(f"## [{ts_full}] Expired ({comp} | scope: one_off) [historical]")
+                        new_lines.extend(expirable)
+                        new_lines.append("")
+                else:
+                    new_lines.append(hdr)
+                    new_lines.extend(body)
+                    for r_b in retained:
+                        _record_occ(r_b)
 
             if changed and not dry_run:
                 raw_db = cfg.get("db_path")
