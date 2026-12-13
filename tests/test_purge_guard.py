@@ -154,6 +154,17 @@ class TestPurgeGuard(unittest.TestCase):
                 conn_pub.close()
             self.assertEqual(pub_files, 5)
 
+    def test_cli_index_help_and_prune_flag(self) -> None:
+        import subprocess
+        proc = subprocess.run(
+            [sys.executable, str(SRC_DIR / "mnemosine" / "engine.py"), "index", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("--prune", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

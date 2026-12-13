@@ -1640,7 +1640,7 @@ def main() -> None:
     p_idx = sub.add_parser("index", help="Index memory directory into physically isolated public and personal SQLite FTS5 DBs")
     p_idx.add_argument("--force", action="store_true")
     p_idx.add_argument("--embeddings", action="store_true", help="Compute optional embeddings (requires configured provider)")
-    p_idx.add_argument("--prune", action="store_true", help="Allow purging >25% or 100% of indexed files when sources disappear")
+    p_idx.add_argument("--prune", action="store_true", help="Allow purging more than 25 percent or all indexed files when sources disappear")
 
     p_sea = sub.add_parser("search", help="Search memory across allowed compartments")
     p_sea.add_argument("query", type=str)
