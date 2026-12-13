@@ -60,6 +60,11 @@ class TestHooksAndReadOnly(unittest.TestCase):
             json.dumps({"toolCall": {"args": {"CommandLine": "git -C repo reset --hard"}}}),
             json.dumps({"toolCall": {"args": {"CommandLine": "git -C repo clean -fdx"}}}),
             json.dumps({"toolCall": {"args": {"CommandLine": "git -C repo checkout -- ."}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "git clean -d -f"}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "git reset -q --hard"}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "git checkout -q -- ."}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "rd/s/q build_dir"}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "del/f/q secret.txt"}}}),
         ]
         for raw in hostile_inputs:
             with self.subTest(raw=raw[:80]):
@@ -70,6 +75,7 @@ class TestHooksAndReadOnly(unittest.TestCase):
             "",
             "{}",
             json.dumps({"toolCall": {"args": {"CommandLine": "git status"}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "python scripts/rd/s/test.py"}}}),
             json.dumps({"toolCall": {"args": {"CommandLine": "rm -rf __pycache__"}}}),
             json.dumps({"toolCall": {"args": {"CommandLine": "Remove-Item -Recurse -Force build.tmp"}}}),
         ]

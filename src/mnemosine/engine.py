@@ -57,10 +57,20 @@ _DRIFT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/\\])((?:src|templates|examples|do
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff\u00ad\u034f]")
 _UNICODE_BREAKS_RE = re.compile(r"[\r\n\x0b\x0c\x1c-\x1e\u0085\u2028\u2029]+")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_META_KEYS_RE = re.compile(
-    r"\b(scope|status|validity|supersedes|confidence|alcance|estado|vigencia|confianza)\s*:",
-    re.I,
+_META_KEY_NAMES = frozenset(
+    {
+        "scope",
+        "status",
+        "validity",
+        "supersedes",
+        "confidence",
+        "alcance",
+        "estado",
+        "vigencia",
+        "confianza",
+    }
 )
+_COLON_TOKEN_RE = re.compile(r"([^\s:：\ufe13\ufe55]+)(\s*)[:：\ufe13\ufe55]")
 _RESERVED_PROJECT_RE = re.compile(r"^\s*(consolidation|consolidacion|expired|caducado)\b", re.I)
 _DEFAULT_COMPARTMENTS = {
     "style": ["style/"],
@@ -161,6 +171,16 @@ def scrub_secrets(text: str) -> tuple[str, int]:
     return cleaned, total
 
 
+def _neutralize_meta_colons(text: str) -> str:
+    def _repl(m: re.Match) -> str:
+        folded = re.sub(r"[^a-z]", "", normalize_text(m.group(1)))
+        if any(folded.endswith(k) for k in _META_KEY_NAMES):
+            return f"{m.group(1)}{m.group(2)}="
+        return m.group(0)
+
+    return _COLON_TOKEN_RE.sub(_repl, text)
+
+
 def sanitize_free_text(
     text: str,
     *,
@@ -185,7 +205,7 @@ def sanitize_free_text(
     if escape_brackets:
         s = s.replace("[", "(").replace("]", ")")
     if neutralize_meta:
-        s = _META_KEYS_RE.sub(r"\1=", s)
+        s = _neutralize_meta_colons(s)
     return s
 
 
@@ -508,6 +528,21 @@ def _split_lines_with_ranges(
     return parts
 
 
+def _extract_heading_meta_only(stripped_heading: str) -> str:
+    """Extracts only generated date/parenthesized/tag metadata from a heading, omitting free-text labels."""
+    m_ep = re.match(r"^###\s+(\[(?:EPISODE|EPISODIO)\s+\d{4}-\d{2}-\d{2}\])", stripped_heading, re.I)
+    if m_ep:
+        tags = " ".join(re.findall(r"\[(?:historical|historico|superseded|pending|pendiente)\]", stripped_heading, re.I))
+        return f"{m_ep.group(1)} {tags}".strip()
+    m_gen = re.match(
+        r"^#{1,3}\s+(\[\d{4}-\d{2}-\d{2}[^\]]*\])\s+.*?(\([^()]*\)(?:\s*\[[^\]]+\])*)\s*$",
+        stripped_heading,
+    )
+    if m_gen:
+        return f"{m_gen.group(1)} {m_gen.group(2)}"
+    return stripped_heading
+
+
 def _extract_structured_metadata(part: str, heading: str) -> tuple[str, str]:
     """Collects metadata strictly from generated/header lines rather than free-text prose."""
     meta_lines: list[str] = []
@@ -518,7 +553,7 @@ def _extract_structured_metadata(part: str, heading: str) -> tuple[str, str]:
         if not stripped:
             continue
         if re.match(r"^#{1,3}\s+", stripped):
-            meta_lines.append(stripped)
+            meta_lines.append(_extract_heading_meta_only(stripped))
             continue
         if idx <= 2 and re.match(r"^(?:date|fecha)\s*:", stripped, re.I) and "|" in stripped:
             meta_lines.append(stripped)

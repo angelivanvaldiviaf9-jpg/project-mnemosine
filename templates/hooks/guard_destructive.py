@@ -14,9 +14,13 @@ if hasattr(sys.stdout, "reconfigure"):
 DESTRUCTIVE_RE = re.compile(
     r"(?:\b(?:Remove-Item|ri|Clear-Content|clc)\b|"
     r"\brm\b[^\n;|&]*(?:\s-[a-z]*[rf][a-z]*\b|\s--(?:recursive|force)\b|\s-(?:recurse|force)\b)|"
-    r"\b(?:rmdir|rd|del|erase)\b[^\n;|&]*(?:\s/(?:f|s|q)\b|\s-(?:recurse|force|r|f|rf|fr)\b)|"
+    r"(?<![/\\.\w])(?:rmdir|rd|del|erase)(?=[/\s])[^\n;|&]*(?:/(?:f|s|q)\b|\s-(?:recurse|force|r|f|rf|fr)\b)|"
     r"\bformat\s+[a-z]:|"
-    r"\bgit\b[^\n;|&]*\s+(?:reset\s+--hard\b|clean\s+(?:-[a-z]*f[a-z]*\b|--force\b)|checkout\s+(?:--(?:\s|$)|-[a-z]*f\b|--force\b))|"
+    r"\bgit\b[^\n;|&]*\s+(?:"
+    r"reset\b[^\n;|&]*\s--hard\b|"
+    r"clean\b[^\n;|&]*\s(?:-[a-z]*f[a-z]*\b|--force\b)|"
+    r"checkout\b[^\n;|&]*\s(?:--(?:\s|$)|-[a-z]*f\b|--force\b)"
+    r")|"
     r"\bfind\b[^\n;|&]*\s-delete\b|"
     r"\bshutil\.rmtree\b|\bos\.(?:remove|unlink|rmdir)\b|\.unlink\s*\(|"
     r"\bdd\b[^\n;|&]*\bof=|\bshred\b|\btruncate\s+-s\s*0\b)",
