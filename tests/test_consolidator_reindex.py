@@ -196,6 +196,90 @@ class TestConsolidatorReindex(unittest.TestCase):
             self.assertIsNotNone(after)
             self.assertEqual(after[0], "historical")
 
+    def test_append_to_inbox_allow_personal_and_db_failure_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            _, cfg = _setup_workspace(ws)
+            priv_inbox = ws / "memory" / "personal" / "inbox.md"
+            res = consolidator.append_to_inbox(
+                "personal-cold",
+                {
+                    "new_facts": [
+                        {
+                            "compartment": "personal",
+                            "project": "priv",
+                            "fact": "CONSOL_PERSONAL_DELTA isolated secret fact",
+                            "scope": "one_off",
+                        }
+                    ],
+                    "dpo_pairs": [],
+                    "antibodies": [],
+                },
+                cfg,
+                allow_personal=True,
+            )
+            self.assertGreaterEqual(res["chunks_reindexed"], 1)
+            self.assertEqual(
+                engine.search("CONSOL_PERSONAL_DELTA", cfg=cfg, include_personal=False, use_embeddings=False),
+                [],
+            )
+            priv_hits = engine.search(
+                "CONSOL_PERSONAL_DELTA",
+                cfg=cfg,
+                compartments=["personal"],
+                include_personal=True,
+                use_embeddings=False,
+                record_usage=False,
+            )
+            self.assertEqual(len(priv_hits), 1)
+            self.assertTrue(priv_inbox.exists())
+
+            # Point db_path to a directory to simulate DB failure -> must NOT write technical/inbox.md
+            bad_cfg = dict(cfg)
+            bad_db_dir = ws / "bad_pub_db_dir"
+            bad_db_dir.mkdir()
+            bad_cfg["db_path"] = bad_db_dir
+            tech_inbox = ws / "memory" / "technical" / "inbox.md"
+            self.assertFalse(tech_inbox.exists())
+            with self.assertRaises(sqlite3.OperationalError):
+                consolidator.append_to_inbox(
+                    "db-fail",
+                    {
+                        "new_facts": [
+                            {
+                                "compartment": "technical",
+                                "project": "fail",
+                                "fact": "SHOULD_NOT_WRITE_MD",
+                                "scope": "one_off",
+                            }
+                        ],
+                        "dpo_pairs": [],
+                        "antibodies": [],
+                    },
+                    bad_cfg,
+                )
+            self.assertFalse(tech_inbox.exists())
+
+    def test_decay_db_failure_does_not_mark_historical(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            _, cfg = _setup_workspace(ws)
+            inbox = ws / "memory" / "technical" / "inbox.md"
+            old_date = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
+            inbox.write_text(
+                "# Staging Inbox (technical)\n\n"
+                f"## [{old_date} 10:00] legacy (technical | fact | active | scope: one_off)\n"
+                "- DECAY_FAIL_ROLLBACK\n",
+                encoding="utf-8",
+            )
+            bad_cfg = dict(cfg)
+            bad_db_dir = ws / "bad_decay_db"
+            bad_db_dir.mkdir()
+            bad_cfg["db_path"] = bad_db_dir
+            with self.assertRaises(sqlite3.OperationalError):
+                consolidator.run_decay_and_promotion(bad_cfg, expiry_days=60, dry_run=False)
+            self.assertNotIn("[historical]", inbox.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

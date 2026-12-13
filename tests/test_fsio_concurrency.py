@@ -227,6 +227,21 @@ class TestFsioConcurrencyAndCrash(unittest.TestCase):
                 )
             self.assertFalse(inbox.exists())
 
+    def test_dpo_id_monotonic_after_line_deletion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            _, cfg = _make_workspace_cfg(ws)
+            r1 = engine.log_dpo_pair("p1", "r1", "c1", cfg=cfg, use_embeddings=False)
+            r2 = engine.log_dpo_pair("p2", "r2", "c2", cfg=cfg, use_embeddings=False)
+            self.assertEqual(r1["id"], "dpo-001")
+            self.assertEqual(r2["id"], "dpo-002")
+            dpo_path = cfg["dpo_dataset_path"]
+            lines = dpo_path.read_text(encoding="utf-8").splitlines()
+            # Delete the first line leaving dpo-002 in place
+            dpo_path.write_text(lines[1] + "\n", encoding="utf-8")
+            r3 = engine.log_dpo_pair("p3", "r3", "c3", cfg=cfg, use_embeddings=False)
+            self.assertEqual(r3["id"], "dpo-003")
+
 
 if __name__ == "__main__":
     unittest.main()

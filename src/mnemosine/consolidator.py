@@ -250,63 +250,14 @@ def analyze_excerpt(delimited_excerpt: str, cfg: dict) -> dict:
     return _parse_json_output(content)
 
 
-def _reindex_touched_inboxes(
-    touched: list[tuple[str, Path]],
-    cfg: dict,
-    allow_create_db: bool,
-) -> int:
-    if not touched:
-        return 0
-    use_emb = bool(cfg.get("use_embeddings", False))
-    mem_dir = Path(cfg["memory_dir"])
-    ws_root = Path(cfg["workspace_root"]) if "workspace_root" in cfg else mem_dir
-
-    by_db: dict[Path, list[tuple[str, Path]]] = defaultdict(list)
-    for comp, dest in touched:
-        db_key = "personal_db_path" if comp == "personal" else "db_path"
-        target_db_raw = cfg.get(db_key)
-        if target_db_raw is None:
-            continue
-        by_db[Path(target_db_raw)].append((comp, dest))
-
-    if not by_db:
-        return 0
-
-    total_chunks = 0
-    created_all = False
-    for target_db, items in by_db.items():
-        if not target_db.exists():
-            if allow_create_db and not created_all:
-                if "db_path" in cfg and "personal_db_path" in cfg:
-                    stats = engine.index_all(cfg=cfg, use_embeddings=use_emb)
-                    total_chunks += int(stats.get("chunks_new", 0))
-                    created_all = True
-                    continue
-            else:
-                continue
-
-        for comp, dest in items:
-            if not dest.exists():
-                continue
-            rel_mem = dest.relative_to(mem_dir).as_posix() if dest.is_relative_to(mem_dir) else dest.as_posix()
-            comp_real = engine.classify_compartment(rel_mem, cfg) or comp
-            rel_ws = dest.relative_to(ws_root).as_posix() if dest.is_relative_to(ws_root) else rel_mem
-            with fsio.file_lock(dest):
-                conn = engine.connect_db(target_db)
-                try:
-                    _, n = engine.index_file(
-                        conn,
-                        dest,
-                        rel_ws,
-                        comp_real,
-                        cfg,
-                        force=True,
-                        use_embeddings=use_emb,
-                    )
-                finally:
-                    conn.close()
-            total_chunks += n
-    return total_chunks
+def _resolved_rel_paths(dest: Path, comp: str, cfg: dict) -> tuple[str, str]:
+    mem_dir = Path(cfg["memory_dir"]).resolve()
+    ws_root = Path(cfg.get("workspace_root", cfg["memory_dir"])).resolve()
+    dest_res = dest.resolve()
+    rel_mem = dest_res.relative_to(mem_dir).as_posix() if dest_res.is_relative_to(mem_dir) else dest_res.as_posix()
+    comp_real = engine.classify_compartment(rel_mem, cfg) or comp
+    rel_ws = dest_res.relative_to(ws_root).as_posix() if dest_res.is_relative_to(ws_root) else rel_mem
+    return comp_real, rel_ws
 
 
 def append_to_inbox(
@@ -336,9 +287,8 @@ def append_to_inbox(
         )
 
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
-    written_files = []
-    touched: list[tuple[str, Path]] = []
-    total = 0
+    use_emb = bool(cfg.get("use_embeddings", False))
+    targets: list[tuple[str, Path, str, str, int]] = []
     for comp, lines in by_comp.items():
         if not lines:
             continue
@@ -348,12 +298,52 @@ def append_to_inbox(
             "> Extracted under strict schema; requires review before promotion.\n\n"
         )
         block = [f"## [{ts}] Consolidation ({source} | confidence: observed_1x)", *lines, ""]
-        fsio.locked_append_text(dest, "\n".join(block) + "\n", header=header)
-        written_files.append(str(dest))
-        touched.append((comp, dest))
-        total += len(lines)
+        targets.append((comp, dest, "\n".join(block) + "\n", header, len(lines)))
 
-    chunks_reindexed = _reindex_touched_inboxes(touched, cfg, allow_create_db=True) if reindex and touched else 0
+    if reindex and targets:
+        needed_dbs: list[Path] = []
+        for comp, _, _, _, _ in targets:
+            db_key = "personal_db_path" if comp == "personal" else "db_path"
+            raw_db = cfg.get(db_key)
+            if raw_db is not None:
+                p_db = Path(raw_db)
+                if p_db not in needed_dbs:
+                    needed_dbs.append(p_db)
+
+        if any(not p_db.exists() for p_db in needed_dbs) and "db_path" in cfg and "personal_db_path" in cfg:
+            engine.index_all(cfg=cfg, use_embeddings=use_emb)
+        for p_db in needed_dbs:
+            pre_conn = engine.connect_db(p_db)
+            pre_conn.close()
+
+    written_files = []
+    total = 0
+    chunks_reindexed = 0
+    for comp, dest, block_text, header, count in targets:
+        db_key = "personal_db_path" if comp == "personal" else "db_path"
+        raw_db = cfg.get(db_key)
+        if reindex and raw_db is not None:
+            comp_real, rel_ws = _resolved_rel_paths(dest, comp, cfg)
+            with fsio.file_lock(dest):
+                conn = engine.connect_db(Path(raw_db))
+                try:
+                    fsio._append_unlocked(dest, block_text, header=header)
+                    _, n = engine.index_file(
+                        conn,
+                        dest,
+                        rel_ws,
+                        comp_real,
+                        cfg,
+                        force=True,
+                        use_embeddings=use_emb,
+                    )
+                finally:
+                    conn.close()
+            chunks_reindexed += n
+        else:
+            fsio.locked_append_text(dest, block_text, header=header)
+        written_files.append(str(dest))
+        total += count
 
     return {
         "items_saved": total,
@@ -382,8 +372,9 @@ def run_decay_and_promotion(
     today = datetime.now().date()
     reviewed = 0
     expired = 0
+    chunks_reindexed = 0
     occurrences: dict[str, dict] = defaultdict(lambda: {"count": 0, "text": "", "file": ""})
-    changed_inboxes: list[tuple[str, Path]] = []
+    use_emb = bool(cfg.get("use_embeddings", False))
 
     hdr_re = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]")
     for comp, inbox_path in inboxes:
@@ -430,14 +421,26 @@ def run_decay_and_promotion(
                 new_lines.append(line)
 
             if changed and not dry_run:
-                fsio.atomic_write_text(inbox_path, "\n".join(new_lines) + "\n")
-                changed_inboxes.append((comp, inbox_path))
-
-    chunks_reindexed = (
-        _reindex_touched_inboxes(changed_inboxes, cfg, allow_create_db=False)
-        if (not dry_run and reindex and changed_inboxes)
-        else 0
-    )
+                raw_db = cfg.get("db_path")
+                if reindex and raw_db is not None and Path(raw_db).exists():
+                    comp_real, rel_ws = _resolved_rel_paths(inbox_path, comp, cfg)
+                    conn = engine.connect_db(Path(raw_db))
+                    try:
+                        fsio.atomic_write_text(inbox_path, "\n".join(new_lines) + "\n")
+                        _, n = engine.index_file(
+                            conn,
+                            inbox_path,
+                            rel_ws,
+                            comp_real,
+                            cfg,
+                            force=True,
+                            use_embeddings=use_emb,
+                        )
+                    finally:
+                        conn.close()
+                    chunks_reindexed += n
+                else:
+                    fsio.atomic_write_text(inbox_path, "\n".join(new_lines) + "\n")
 
     candidates = [
         {"text": v["text"], "occurrences": v["count"], "file": v["file"]}
