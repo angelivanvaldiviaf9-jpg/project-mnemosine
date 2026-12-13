@@ -52,25 +52,71 @@ _SUPERSEDES_RE = re.compile(r"supersedes\s*:\s*([^\n|)\]]+)", re.I)
 _DRIFT_BACKTICK_RE = re.compile(r"`((?:src|templates|examples|docs|scripts|tests|\.agents)/[^`\n]+)`")
 _DRIFT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/\\])((?:src|templates|examples|docs|scripts|tests|\.agents)/[A-Za-z0-9_.\-/]+)")
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060]")
+_SCRUB_VERSION = b"scrub-v2\0"
+
 _SECRET_PATTERNS = (
     (
         re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S),
         "[REDACTED_PRIVATE_KEY]",
     ),
     (
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\n]*(?:\n(?![ \t]*\n)[^\n]*)*"),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (
+        re.compile(r"\bssh-(?:rsa|ed25519|dss)\s+[A-Za-z0-9+/=]{32,}(?:\s+[^\s\n]+)?"),
+        "[REDACTED_SSH_KEY]",
+    ),
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+        "[REDACTED_JWT]",
+    ),
+    (
         re.compile(
-            r"\b(?:sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
-            r"AIza[0-9A-Za-z_\-]{30,}|xox[baprs]-[0-9A-Za-z\-]{10,}|AKIA[0-9A-Z]{16})\b"
+            r"\b(?:sk-(?:proj-|ant-[A-Za-z0-9_\-]+-)?[A-Za-z0-9_\-]{16,}|"
+            r"(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|"
+            r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+            r"glpat-[A-Za-z0-9_\-=]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|"
+            r"pypi-[A-Za-z0-9_\-]{20,}|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}|"
+            r"AIza[0-9A-Za-z_\-]{30,}|xox[baprs]-[0-9A-Za-z\-]{10,}|"
+            r"(?:AKIA|ASIA)[0-9A-Z]{16})\b"
         ),
         "[REDACTED_SECRET]",
     ),
     (
-        re.compile(r"\b(Bearer\s+)[A-Za-z0-9._\-]{16,}\b", re.I),
+        re.compile(r"\b(Bearer\s+)(?![\[<])[A-Za-z0-9._\-+/=]{12,}", re.I),
         r"\1[REDACTED_TOKEN]",
     ),
     (
-        re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@", re.I),
+        re.compile(r"\b(Authorization\s*:\s*Basic\s+)(?![\[<])[A-Za-z0-9+/]{8,}={0,2}\b", re.I),
+        r"\1[REDACTED_BASIC_AUTH]",
+    ),
+    (
+        re.compile(r"\b(Basic\s+)(?=[A-Za-z0-9+/=]*[0-9+/=])(?![\[<])[A-Za-z0-9+/]{12,}={0,2}\b", re.I),
+        r"\1[REDACTED_BASIC_AUTH]",
+    ),
+    (
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)(?![\[<])(?:[^/\s:@]*):([^/\s@]+)@"),
         r"\1[REDACTED_CREDS]@",
+    ),
+    (
+        re.compile(
+            r"\b((?:[A-Za-z0-9_]*?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
+            r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
+            r"aws_secret_access_key|secret)\s*[:=]\s*['\"]?)"
+            r"(?![\[<])(?!(?:true|false|null|none)\b)(?![A-Z]+(?:_[A-Z0-9]+){2,}\b)([^\s'\",;)\n]{6,})",
+            re.I,
+        ),
+        r"\1[REDACTED_SECRET]",
+    ),
+    (
+        re.compile(
+            r"\b((?:my\s+|mi\s+)?(?:password|passwd|contrase[nñ]a)\s+(?:is|was|es|era)\s+['\"]?)"
+            r"(?![\[<])([^\s'\",.;)\n]{4,})",
+            re.I,
+        ),
+        r"\1[REDACTED_SECRET]",
     ),
 )
 
@@ -79,11 +125,14 @@ def scrub_secrets(text: str) -> tuple[str, int]:
     """Redacts private key blocks, API tokens, and URL credentials before persistence."""
     if not text:
         return "", 0
-    cleaned = text
+    candidate = _ZERO_WIDTH_RE.sub("", text) if _ZERO_WIDTH_RE.search(text) else text
+    cleaned = candidate
     total = 0
     for pattern, replacement in _SECRET_PATTERNS:
         cleaned, n = pattern.subn(replacement, cleaned)
         total += n
+    if total == 0:
+        return text, 0
     return cleaned, total
 
 
@@ -215,12 +264,13 @@ def _cosine_dot(a: list[float], b_blob: bytes) -> float:
 def get_embeddings(texts: list[str], cfg: dict) -> list[list[float] | None]:
     if not texts:
         return []
+    safe_texts = [scrub_secrets(t)[0] for t in texts]
     ollama_url = cfg["ollama_url"]
     model = cfg["embed_model"]
     results: list[list[float] | None] = []
     batch_size = 16
-    for i in range(0, len(texts), batch_size):
-        batch = [t[:3500] for t in texts[i : i + batch_size]]
+    for i in range(0, len(safe_texts), batch_size):
+        batch = [t[:3500] for t in safe_texts[i : i + batch_size]]
         payload = json.dumps({"model": model, "input": batch}).encode("utf-8")
         req = urllib.request.Request(
             f"{ollama_url}/api/embed",
@@ -456,9 +506,9 @@ def chunk_jsonl(content: str) -> list[dict]:
             continue
         cat = str(obj.get("category", "style")).lower()
         comp = cat if cat in COMPARTMENTS_PUBLIC else "style"
-        prompt = obj.get("prompt", "")
-        rejected = obj.get("rejected", "")
-        chosen = obj.get("chosen", "")
+        prompt, _ = scrub_secrets(str(obj.get("prompt", "")))
+        rejected, _ = scrub_secrets(str(obj.get("rejected", "")))
+        chosen, _ = scrub_secrets(str(obj.get("chosen", "")))
         gen = obj.get("generation", "gen1")
         date_str = obj.get("date", "")
         text = f"[{gen} | {cat}] Prompt: {prompt}\nREJECTED: {rejected}\nAPPROVED: {chosen}"
@@ -506,13 +556,15 @@ def index_file(
     force: bool = False,
     use_embeddings: bool = False,
 ) -> tuple[bool, int]:
-    content = fp.read_text(encoding="utf-8", errors="replace")
-    sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    raw_content = fp.read_text(encoding="utf-8", errors="replace")
+    sha = hashlib.sha256(_SCRUB_VERSION + raw_content.encode("utf-8")).hexdigest()
     mtime = fp.stat().st_mtime
 
     row = conn.execute("SELECT sha256 FROM files WHERE path = ?", (rel,)).fetchone()
     if row and row["sha256"] == sha and not force:
         return False, 0
+
+    content, _ = scrub_secrets(raw_content)
 
     prev_meta: dict[tuple[str, int], tuple[int, str, float]] = {}
     for pr in conn.execute(
