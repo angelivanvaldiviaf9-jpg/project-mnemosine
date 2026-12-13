@@ -590,36 +590,52 @@ def _sync_partition_db(
     cfg: dict,
     force: bool,
     use_embeddings: bool,
+    prune: bool = False,
 ) -> dict:
     conn = connect_db(db_path)
-    if is_personal:
-        conn.execute("DELETE FROM chunks WHERE compartment != 'personal'")
-        conn.execute("DELETE FROM files WHERE compartment != 'personal'")
-    else:
-        conn.execute("DELETE FROM chunks WHERE compartment = 'personal'")
-        conn.execute("DELETE FROM files WHERE compartment = 'personal'")
-    conn.commit()
+    try:
+        active_paths = {rel for _, rel, _ in candidates}
+        where_clause = "compartment = 'personal'" if is_personal else "compartment != 'personal'"
+        existing = {
+            r["path"]
+            for r in conn.execute(f"SELECT path FROM files WHERE {where_clause}").fetchall()
+        }
+        removed = existing - active_paths
+        if existing and not candidates and not prune:
+            raise RuntimeError(
+                "Refusing to purge 100% of indexed files (0 source files found); pass --prune / prune=True to confirm."
+            )
+        if len(existing) >= 4 and len(removed) > 0.25 * len(existing) and not prune:
+            raise RuntimeError(
+                f"Refusing mass index purge ({len(removed)}/{len(existing)} files removed > 25%); pass --prune / prune=True to confirm."
+            )
 
-    active_paths = {rel for _, rel, _ in candidates}
-    existing = {r["path"] for r in conn.execute("SELECT path FROM files").fetchall()}
-    removed = existing - active_paths
-    for r_del in removed:
-        conn.execute("DELETE FROM chunks WHERE path = ?", (r_del,))
-        conn.execute("DELETE FROM files WHERE path = ?", (r_del,))
-    if removed:
+        if is_personal:
+            conn.execute("DELETE FROM chunks WHERE compartment != 'personal'")
+            conn.execute("DELETE FROM files WHERE compartment != 'personal'")
+        else:
+            conn.execute("DELETE FROM chunks WHERE compartment = 'personal'")
+            conn.execute("DELETE FROM files WHERE compartment = 'personal'")
         conn.commit()
 
-    updated = 0
-    skipped = 0
-    chunks_created = 0
-    for fp, rel, comp in candidates:
-        changed, n = index_file(conn, fp, rel, comp, cfg, force=force, use_embeddings=use_embeddings)
-        if changed:
-            updated += 1
-            chunks_created += n
-        else:
-            skipped += 1
-    conn.close()
+        for r_del in removed:
+            conn.execute("DELETE FROM chunks WHERE path = ?", (r_del,))
+            conn.execute("DELETE FROM files WHERE path = ?", (r_del,))
+        if removed:
+            conn.commit()
+
+        updated = 0
+        skipped = 0
+        chunks_created = 0
+        for fp, rel, comp in candidates:
+            changed, n = index_file(conn, fp, rel, comp, cfg, force=force, use_embeddings=use_embeddings)
+            if changed:
+                updated += 1
+                chunks_created += n
+            else:
+                skipped += 1
+    finally:
+        conn.close()
     return {
         "updated": updated,
         "unchanged": skipped,
@@ -634,18 +650,24 @@ def index_all(
     personal_db_path: Path | None = None,
     force: bool = False,
     use_embeddings: bool | None = None,
+    prune: bool = False,
 ) -> dict:
     cfg = cfg or load_config()
     target_db = db_path or cfg["db_path"]
     target_priv_db = personal_db_path or cfg["personal_db_path"]
     use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
 
+    if not cfg["memory_dir"].exists() and not prune:
+        raise RuntimeError(
+            f"Memory directory is missing or inaccessible: {cfg['memory_dir']}. Pass --prune / prune=True to purge index."
+        )
+
     candidates = list_source_files(cfg)
     public_files = [(fp, rel, comp) for fp, rel, comp in candidates if comp != "personal"]
     personal_files = [(fp, rel, comp) for fp, rel, comp in candidates if comp == "personal"]
 
-    st_pub = _sync_partition_db(target_db, public_files, False, cfg, force, use_emb)
-    st_priv = _sync_partition_db(target_priv_db, personal_files, True, cfg, force, use_emb)
+    st_pub = _sync_partition_db(target_db, public_files, False, cfg, force, use_emb, prune=prune)
+    st_priv = _sync_partition_db(target_priv_db, personal_files, True, cfg, force, use_emb, prune=prune)
 
     res = get_stats(cfg=cfg, db_path=target_db, personal_db_path=target_priv_db)
     res["use_embeddings"] = use_emb
@@ -1518,6 +1540,7 @@ def main() -> None:
     p_idx = sub.add_parser("index", help="Index memory directory into physically isolated public and personal SQLite FTS5 DBs")
     p_idx.add_argument("--force", action="store_true")
     p_idx.add_argument("--embeddings", action="store_true", help="Compute optional embeddings (requires configured provider)")
+    p_idx.add_argument("--prune", action="store_true", help="Allow purging >25% or 100% of indexed files when sources disappear")
 
     p_sea = sub.add_parser("search", help="Search memory across allowed compartments")
     p_sea.add_argument("query", type=str)
@@ -1569,7 +1592,13 @@ def main() -> None:
     cfg = load_config(args.config)
 
     if args.cmd == "index":
-        print(json.dumps(index_all(cfg=cfg, force=args.force, use_embeddings=args.embeddings or None), ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                index_all(cfg=cfg, force=args.force, use_embeddings=args.embeddings or None, prune=args.prune),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     elif args.cmd == "stats":
         print(json.dumps(get_stats(cfg=cfg), ensure_ascii=False, indent=2))
     elif args.cmd == "search":
