@@ -33,6 +33,7 @@ SRC_DIR = Path(__file__).resolve().parents[1]
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from mnemosine import fsio
 from mnemosine.config import load_config
 
 COMPARTMENTS_PUBLIC = ("style", "technical", "academic")
@@ -94,7 +95,7 @@ def normalize_text(text: str) -> str:
 
 def classify_compartment(rel_to_memory: str, cfg: dict) -> str | None:
     p = rel_to_memory.replace("\\", "/").lower()
-    if p.endswith((".db", ".db-wal", ".db-shm", ".docx", ".pdf", ".pyc", ".png", ".jpg", ".html", ".log")):
+    if p.endswith((".db", ".db-wal", ".db-shm", ".docx", ".pdf", ".pyc", ".png", ".jpg", ".html", ".log", ".lock", ".tmp")):
         return None
     if any(part in p for part in ("backups/", "trash/", "benchmarks_out/", "consolidator_state.json")):
         return None
@@ -1270,18 +1271,14 @@ def save_fact(
         block = f"## [{ts}] {proj_clean} ({compartment} | {fact_type} | {validity} | scope: {scope}{sup_part})\n- {cont_clean}\n\n"
         dest_db = target_priv_db if compartment == "personal" else target_db
 
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if not dest.exists():
-        dest.write_text(header, encoding="utf-8")
-    with dest.open("a", encoding="utf-8") as f:
-        f.write(block)
-
     rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix() if dest.is_relative_to(cfg["workspace_root"]) else rel_mem
-    conn = connect_db(dest_db)
-    try:
-        _, n = index_file(conn, dest, rel_ws, comp_real or compartment, cfg, force=True, use_embeddings=use_emb)
-    finally:
-        conn.close()
+    with fsio.file_lock(dest):
+        conn = connect_db(dest_db)
+        try:
+            fsio._append_unlocked(dest, block, header=header)
+            _, n = index_file(conn, dest, rel_ws, comp_real or compartment, cfg, force=True, use_embeddings=use_emb)
+        finally:
+            conn.close()
 
     return {
         "saved_to": rel_ws,
@@ -1326,10 +1323,6 @@ def save_episode(
     if comp_real == "personal":
         raise ValueError("Episode destination cannot be inside personal compartment.")
 
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if not dest.exists():
-        dest.write_text("# Episodic Cards\n\n", encoding="utf-8")
-
     block = (
         f"\n### [EPISODE {today}] {t_clean}\n"
         f"- **Problem:** {p_clean}\n"
@@ -1338,15 +1331,14 @@ def save_episode(
         f"- **Evidence:** {e_clean}\n"
         f"- **Status:** {status} | scope: global_rule\n"
     )
-    with dest.open("a", encoding="utf-8") as f:
-        f.write(block)
-
     rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix() if dest.is_relative_to(cfg["workspace_root"]) else rel_mem
-    conn = connect_db(target_db)
-    try:
-        _, n = index_file(conn, dest, rel_ws, comp_real, cfg, force=True, use_embeddings=use_emb)
-    finally:
-        conn.close()
+    with fsio.file_lock(dest):
+        conn = connect_db(target_db)
+        try:
+            fsio._append_unlocked(dest, block, header="# Episodic Cards\n\n")
+            _, n = index_file(conn, dest, rel_ws, comp_real, cfg, force=True, use_embeddings=use_emb)
+        finally:
+            conn.close()
 
     return {
         "saved_to": rel_ws,
@@ -1377,28 +1369,26 @@ def log_dpo_pair(
     c_clean, s3 = scrub_secrets(chosen.strip())
 
     dest: Path = cfg["dpo_dataset_path"]
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    idx = 1
-    if dest.exists():
-        idx = sum(1 for l in dest.read_text(encoding="utf-8").splitlines() if l.strip()) + 1
-    obj = {
-        "id": f"dpo-{idx:03d}",
-        "generation": generation,
-        "date": datetime.now().strftime("%Y-%m-%d"),
-        "category": category,
-        "prompt": p_clean,
-        "rejected": r_clean,
-        "chosen": c_clean,
-    }
-    with dest.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
-
-    conn = connect_db(target_db)
-    try:
-        rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix() if dest.is_relative_to(cfg["workspace_root"]) else dest.as_posix()
-        _, n = index_file(conn, dest, rel_ws, "technical", cfg, force=True, use_embeddings=use_emb)
-    finally:
-        conn.close()
+    rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix() if dest.is_relative_to(cfg["workspace_root"]) else dest.as_posix()
+    with fsio.file_lock(dest):
+        conn = connect_db(target_db)
+        try:
+            idx = 1
+            if dest.exists():
+                idx = sum(1 for l in dest.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()) + 1
+            obj = {
+                "id": f"dpo-{idx:03d}",
+                "generation": generation,
+                "date": datetime.now().strftime("%Y-%m-%d"),
+                "category": category,
+                "prompt": p_clean,
+                "rejected": r_clean,
+                "chosen": c_clean,
+            }
+            fsio._append_unlocked(dest, json.dumps(obj, ensure_ascii=False) + "\n")
+            _, n = index_file(conn, dest, rel_ws, "technical", cfg, force=True, use_embeddings=use_emb)
+        finally:
+            conn.close()
     return {"id": obj["id"], "saved_to": rel_ws, "chunks_reindexed": n, "secrets_redacted": s1 + s2 + s3}
 
 

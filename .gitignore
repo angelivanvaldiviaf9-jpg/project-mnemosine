@@ -10,3 +10,7 @@ benchmarks_out/
 *.log
 .DS_Store
 Thumbs.db
+*.lock
+*.tmp
+.pytest_cache/
+*.egg-info/

@@ -1,0 +1,127 @@
+"""Cross-platform file locking and crash-atomic text persistence helpers."""
+
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import random
+import tempfile
+import time
+from typing import Iterator
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+@contextmanager
+def file_lock(target_path: Path, timeout: float = 15.0) -> Iterator[None]:
+    """Acquires an exclusive cross-process sidecar lock for `target_path`.
+
+    Never nest `file_lock` calls on the same `target_path` inside the same
+    process, because `msvcrt.locking` on a separate descriptor self-deadlocks.
+    """
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(f"{target.name}.lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    locked = False
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for file lock: {lock_path}") from exc
+                time.sleep(0.005 + random.uniform(0.0, 0.02))
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def atomic_write_text(target_path: Path, content: str) -> None:
+    """Atomically writes UTF-8 text via temp file + fsync + os.replace."""
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_str = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(8):
+            try:
+                os.replace(tmp_str, target)
+                return
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.015 * (attempt + 1))
+    except Exception:
+        try:
+            if os.path.exists(tmp_str):
+                os.unlink(tmp_str)
+        except OSError:
+            pass
+        raise
+
+
+def _append_unlocked(target_path: Path, block: str, header: str = "") -> None:
+    """Appends `block` assuming the caller already holds `file_lock(target_path)`."""
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists() or target.stat().st_size == 0:
+        atomic_write_text(target, (header or "") + block)
+        return
+    with target.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(block)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def locked_append_text(target_path: Path, block: str, header: str = "", timeout: float = 15.0) -> None:
+    """Acquires `file_lock` and safely appends `block` (writing `header` if new/empty)."""
+    with file_lock(target_path, timeout=timeout):
+        _append_unlocked(target_path, block, header=header)
+
+
+def cleanup_orphan_temps(directory: Path, max_age_seconds: float = 300.0) -> int:
+    """Removes stale hidden `.tmp` files left behind by crashed atomic writes."""
+    target_dir = Path(directory)
+    if not target_dir.exists() or not target_dir.is_dir():
+        return 0
+    now = time.time()
+    removed = 0
+    for entry in target_dir.iterdir():
+        if not entry.is_file():
+            continue
+        if not (entry.name.startswith(".") and entry.name.endswith(".tmp")):
+            continue
+        try:
+            age = now - entry.stat().st_mtime
+            if age >= max_age_seconds:
+                entry.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed

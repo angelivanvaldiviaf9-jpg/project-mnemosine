@@ -14,6 +14,7 @@ import re
 import sys
 import urllib.request
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -28,7 +29,7 @@ SRC_DIR = Path(__file__).resolve().parents[1]
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from mnemosine import engine
+from mnemosine import engine, fsio
 from mnemosine.config import load_config
 
 CORRECTION_HINTS = (
@@ -276,15 +277,12 @@ def append_to_inbox(source: str, result: dict, cfg: dict, allow_personal: bool =
         if not lines:
             continue
         dest = engine._resolve_inbox_dest(comp, cfg)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.exists():
-            dest.write_text(
-                f"# Staging Inbox ({comp})\n> Extracted under strict schema; requires review before promotion.\n\n",
-                encoding="utf-8",
-            )
+        header = (
+            f"# Staging Inbox ({comp})\n"
+            "> Extracted under strict schema; requires review before promotion.\n\n"
+        )
         block = [f"## [{ts}] Consolidation ({source} | confidence: observed_1x)", *lines, ""]
-        with dest.open("a", encoding="utf-8") as fh:
-            fh.write("\n".join(block) + "\n")
+        fsio.locked_append_text(dest, "\n".join(block) + "\n", header=header)
         written_files.append(str(dest))
         total += len(lines)
 
@@ -317,46 +315,50 @@ def run_decay_and_promotion(
 
     hdr_re = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2})?\]")
     for inbox_path in inboxes:
-        if not inbox_path.exists():
-            continue
-        reviewed += 1
-        lines = inbox_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        new_lines: list[str] = []
-        changed = False
-        cur_active = False
-
-        for line in lines:
-            m = hdr_re.match(line)
-            if m:
-                low = line.lower()
-                is_hist = "[historical" in low or "[superseded" in low
-                is_one_off = ("scope: one_off" in low) or ("observed_1x" in low) or ("scope:" not in low)
-                entry_date = datetime.strptime(m.group(1), "%Y-%m-%d").date()
-                age_days = (today - entry_date).days
-                if (not is_hist) and is_one_off and age_days > expiry_days:
-                    expired += 1
-                    cur_active = False
-                    if not dry_run:
-                        line = line + " [historical]"
-                        changed = True
-                else:
-                    cur_active = not is_hist
-                new_lines.append(line)
+        if not dry_run and inbox_path.parent.exists():
+            fsio.cleanup_orphan_temps(inbox_path.parent)
+        lock_ctx = nullcontext() if dry_run else fsio.file_lock(inbox_path)
+        with lock_ctx:
+            if not inbox_path.exists():
                 continue
+            reviewed += 1
+            lines = inbox_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            new_lines: list[str] = []
+            changed = False
+            cur_active = False
 
-            if cur_active and line.strip().startswith("- "):
-                raw_bullet = line.strip()[2:].strip()
-                cleaned_key = re.sub(r"^\[[^\]]+\]\s*", "", raw_bullet)
-                norm_key = engine.normalize_text(cleaned_key)
-                if norm_key:
-                    occurrences[norm_key]["count"] += 1
-                    if not occurrences[norm_key]["text"]:
-                        occurrences[norm_key]["text"] = raw_bullet
-                        occurrences[norm_key]["file"] = inbox_path.name
-            new_lines.append(line)
+            for line in lines:
+                m = hdr_re.match(line)
+                if m:
+                    low = line.lower()
+                    is_hist = "[historical" in low or "[superseded" in low
+                    is_one_off = ("scope: one_off" in low) or ("observed_1x" in low) or ("scope:" not in low)
+                    entry_date = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+                    age_days = (today - entry_date).days
+                    if (not is_hist) and is_one_off and age_days > expiry_days:
+                        expired += 1
+                        cur_active = False
+                        if not dry_run:
+                            line = line + " [historical]"
+                            changed = True
+                    else:
+                        cur_active = not is_hist
+                    new_lines.append(line)
+                    continue
 
-        if changed and not dry_run:
-            inbox_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+                if cur_active and line.strip().startswith("- "):
+                    raw_bullet = line.strip()[2:].strip()
+                    cleaned_key = re.sub(r"^\[[^\]]+\]\s*", "", raw_bullet)
+                    norm_key = engine.normalize_text(cleaned_key)
+                    if norm_key:
+                        occurrences[norm_key]["count"] += 1
+                        if not occurrences[norm_key]["text"]:
+                            occurrences[norm_key]["text"] = raw_bullet
+                            occurrences[norm_key]["file"] = inbox_path.name
+                new_lines.append(line)
+
+            if changed and not dry_run:
+                fsio.atomic_write_text(inbox_path, "\n".join(new_lines) + "\n")
 
     candidates = [
         {"text": v["text"], "occurrences": v["count"], "file": v["file"]}
