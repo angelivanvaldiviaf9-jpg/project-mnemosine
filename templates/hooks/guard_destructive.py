@@ -12,17 +12,19 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 DESTRUCTIVE_RE = re.compile(
-    r"(?:\bRemove-Item\b|\bClear-Content\b|"
-    r"\brm\b[^\n;|&]*(?:\s-[a-z]*[rf][a-z]*\b|\s--(?:recursive|force)\b)|"
-    r"\b(?:rmdir|rd)\s+/(?:s|q)\b|\b(?:del|erase)\s+/(?:f|s|q)\b|\bformat\s+[a-z]:|"
-    r"\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+(?:-[a-z]*f[a-z]*\b|--force\b)|\bgit\s+checkout\s+--\b|"
+    r"(?:\b(?:Remove-Item|ri|Clear-Content|clc)\b|"
+    r"\brm\b[^\n;|&]*(?:\s-[a-z]*[rf][a-z]*\b|\s--(?:recursive|force)\b|\s-(?:recurse|force)\b)|"
+    r"\b(?:rmdir|rd|del|erase)\b[^\n;|&]*(?:\s/(?:f|s|q)\b|\s-(?:recurse|force|r|f|rf|fr)\b)|"
+    r"\bformat\s+[a-z]:|"
+    r"\bgit\b[^\n;|&]*\s+(?:reset\s+--hard\b|clean\s+(?:-[a-z]*f[a-z]*\b|--force\b)|checkout\s+(?:--(?:\s|$)|-[a-z]*f\b|--force\b))|"
     r"\bfind\b[^\n;|&]*\s-delete\b|"
     r"\bshutil\.rmtree\b|\bos\.(?:remove|unlink|rmdir)\b|\.unlink\s*\(|"
     r"\bdd\b[^\n;|&]*\bof=|\bshred\b|\btruncate\s+-s\s*0\b)",
     re.I,
 )
-_SHELL_META_CHARS = (";", "|", "&", "\n", "\r", "#", "`", "$(", ">", "<", "..", "*", "?")
-_ALLOWED_CLEANUP_VERBS = {"rm", "rmdir", "remove-item"}
+_SHELL_META_CHARS = (";", "|", "&", "\n", "\r", "#", "`", "$", "(", ")", "{", "}", "@", ",", ">", "<", "..", "*", "?")
+_ALLOWED_CLEANUP_VERBS = {"rm", "ri", "rmdir", "remove-item"}
+_SAFE_EPHEMERAL_NAME_RE = re.compile(r"^(?:__pycache__|[a-z0-9_.\-]+\.tmp)$", re.I)
 _ALLOWED_CLEANUP_FLAGS = {
     "-r", "-f", "-rf", "-fr", "--recursive", "--force", "-recurse", "-force", "/s", "/q",
 }
@@ -98,11 +100,8 @@ def _is_safe_ephemeral_cleanup(cmd: str) -> bool:
         return False
     for target in targets:
         base = Path(target.rstrip("/\\")).name.lower()
-        if base == "__pycache__":
-            continue
-        if base.endswith(".tmp") and len(base) > 4:
-            continue
-        return False
+        if not _SAFE_EPHEMERAL_NAME_RE.match(base):
+            return False
     return True
 
 

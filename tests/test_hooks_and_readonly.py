@@ -50,6 +50,16 @@ class TestHooksAndReadOnly(unittest.TestCase):
             json.dumps({"toolCall": {"args": {"CommandLine": "dd if=/dev/zero of=/dev/sda"}}}),
             json.dumps({"toolCall": {"args": {"CommandLine": "shred secret.txt"}}}),
             json.dumps({"tool_input": {"command": "rm -rf ./src"}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "Remove-Item -Recurse -Force ./src,foo.tmp"}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": 'Remove-Item -Recurse -Force "$dir.tmp"'}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "ri -Recurse -Force ./src"}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "clc secrets.txt"}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "rmdir -Recurse ./src"}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "del ./src /s /q"}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "del /a /f secret.txt"}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "git -C repo reset --hard"}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "git -C repo clean -fdx"}}}),
+            json.dumps({"toolCall": {"args": {"CommandLine": "git -C repo checkout -- ."}}}),
         ]
         for raw in hostile_inputs:
             with self.subTest(raw=raw[:80]):
