@@ -53,7 +53,7 @@ _DRIFT_BACKTICK_RE = re.compile(r"`((?:src|templates|examples|docs|scripts|tests
 _DRIFT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/\\])((?:src|templates|examples|docs|scripts|tests|\.agents)/[A-Za-z0-9_.\-/]+)")
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff\u00ad\u034f]")
-_SCRUB_VERSION = b"scrub-v3\0"
+_SCRUB_VERSION = b"scrub-v4\0"
 
 _SECRET_PATTERNS = (
     (
@@ -104,26 +104,26 @@ _SECRET_PATTERNS = (
         re.compile(
             r"\b((?:[A-Za-z0-9_]*?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
             r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
-            r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*['\"])"
-            r"(?![\[<])(?!(?:true|false|null|none)['\"])(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})['\"])([^'\"\n]{6,})(['\"])",
+            r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*(['\"`]))"
+            r"(?![\[<])(?!(?:true|false|null|none)\2)(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})\2)((?:(?!\2)[^\n]){6,})(\2)",
             re.I,
         ),
-        r"\1[REDACTED_SECRET]\3",
+        r"\1[REDACTED_SECRET]\4",
     ),
     (
         re.compile(
             r"\b((?:[A-Za-z0-9_]*?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
             r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
             r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*)"
-            r"(?![\[<'\"])(?!(?:true|false|null|none)\b)(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})\b)([^\s'\",;)\n]{6,})",
+            r"(?![\[<'\"`])(?!(?:true|false|null|none)\b)(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})\b)([^\s'\"`,;&|}\]>\n]{6,})",
             re.I,
         ),
         r"\1[REDACTED_SECRET]",
     ),
     (
         re.compile(
-            r"\b((?:my\s+|mi\s+)?(?:password|passwd|contrase[nñ]a)\s+(?:is|was|es|era)\s+['\"]?)"
-            r"(?![\[<])([^\s'\",.;)\n]{4,})",
+            r"\b((?:my\s+|mi\s+)?(?:password|passwd|contrase[nñ]a)\s+(?:is|was|es|era)\s+['\"`]?)"
+            r"(?![\[<])([^\s'\"`,.;&|}\]>\n]{4,})",
             re.I,
         ),
         r"\1[REDACTED_SECRET]",
@@ -297,7 +297,12 @@ def get_embeddings(texts: list[str], cfg: dict) -> list[list[float] | None]:
                 else:
                     results.extend([None] * len(batch))
         except urllib.error.HTTPError as e:
-            if e.code == 404:
+            try:
+                code = e.code
+                err_msg = str(e)
+            finally:
+                e.close()
+            if code == 404:
                 for item in batch:
                     try:
                         p2 = json.dumps({"model": model, "prompt": item}).encode("utf-8")
@@ -310,10 +315,13 @@ def get_embeddings(texts: list[str], cfg: dict) -> list[list[float] | None]:
                         with urllib.request.urlopen(r2, timeout=30) as resp2:
                             d2 = json.loads(resp2.read().decode("utf-8"))
                             results.append(d2.get("embedding"))
+                    except urllib.error.HTTPError as e2:
+                        e2.close()
+                        results.append(None)
                     except Exception:
                         results.append(None)
             else:
-                sys.stderr.write(f"[mnemosine] Embedding HTTP warning: {e}\n")
+                sys.stderr.write(f"[mnemosine] Embedding HTTP warning: {err_msg}\n")
                 results.extend([None] * len(batch))
         except Exception as e:
             sys.stderr.write(f"[mnemosine] Embeddings offline/unavailable ({e}); falling back to FTS5.\n")

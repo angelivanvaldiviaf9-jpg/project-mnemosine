@@ -1,6 +1,7 @@
 """Cross-platform file locking and crash-atomic text persistence helpers."""
 
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import random
@@ -14,6 +15,17 @@ else:
     import fcntl
 
 
+_LOCK_DIR_NAME = f"mnemosine_locks_{os.getuid()}" if hasattr(os, "getuid") else "mnemosine_locks"
+
+
+def _lock_file_for(target_path: Path) -> Path:
+    resolved = os.path.normcase(os.path.abspath(str(Path(target_path).resolve(strict=False))))
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:32]
+    lock_dir = Path(tempfile.gettempdir()) / _LOCK_DIR_NAME
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    return lock_dir / f"{digest}.lock"
+
+
 @contextmanager
 def file_lock(target_path: Path, timeout: float = 15.0) -> Iterator[None]:
     """Acquires an exclusive cross-process sidecar lock for `target_path`.
@@ -22,8 +34,7 @@ def file_lock(target_path: Path, timeout: float = 15.0) -> Iterator[None]:
     process, because `msvcrt.locking` on a separate descriptor self-deadlocks.
     """
     target = Path(target_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target.with_name(f"{target.name}.lock")
+    lock_path = _lock_file_for(target)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     deadline = time.monotonic() + max(0.1, float(timeout))
     locked = False
@@ -39,7 +50,7 @@ def file_lock(target_path: Path, timeout: float = 15.0) -> Iterator[None]:
                 break
             except OSError as exc:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out waiting for file lock: {lock_path}") from exc
+                    raise TimeoutError(f"Timed out waiting for file lock on {target} ({lock_path})") from exc
                 time.sleep(0.005 + random.uniform(0.0, 0.02))
         yield
     finally:

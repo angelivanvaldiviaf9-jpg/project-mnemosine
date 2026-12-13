@@ -1,19 +1,22 @@
 """Regression tests for secret redaction patterns, index_file scrubbing, and embedding egress."""
 
+import gc
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
 import unittest
 from unittest import mock
+import warnings
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from mnemosine import engine
+from mnemosine import consolidator, engine
 from mnemosine.config import load_config
 
 
@@ -169,6 +172,26 @@ class TestScrubAndIndex(unittest.TestCase):
                 hits = engine.search(s, cfg=cfg, use_embeddings=False, record_usage=False)
                 for h in hits:
                     self.assertNotIn(s, h["text"])
+            self.assertEqual(list(ws.rglob("*.lock")), [])
+
+    def test_markdown_backticks_and_query_params_preserved(self) -> None:
+        cases = [
+            ("Use `password=hunter2test` in docs", "Use `password=[REDACTED_SECRET]` in docs"),
+            ("Set password=`hunter2_backtick` here", "Set password=`[REDACTED_SECRET]` here"),
+            ('password="it\'s a secret"', 'password="[REDACTED_SECRET]"'),
+            (
+                "https://api.test/v1?api_key=secret12345&page=2",
+                "https://api.test/v1?api_key=[REDACTED_SECRET]&page=2",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                cleaned, count = engine.scrub_secrets(raw)
+                self.assertEqual(count, 1)
+                self.assertEqual(cleaned, expected)
+                cleaned2, count2 = engine.scrub_secrets(cleaned)
+                self.assertEqual(count2, 0)
+                self.assertEqual(cleaned2, expected)
 
     def test_get_embeddings_404_fallback_scrubs_secrets(self) -> None:
         import io
@@ -197,11 +220,57 @@ class TestScrubAndIndex(unittest.TestCase):
             return _FakeResp(json.dumps({"embedding": [0.5, 0.5]}).encode("utf-8"))
 
         cfg = {"ollama_url": "http://127.0.0.1:11434", "embed_model": "nomic-embed-text:latest"}
-        with mock.patch("mnemosine.engine.urllib.request.urlopen", side_effect=_fake_urlopen):
-            res = engine.get_embeddings(["secret_key=my_fallback_secret_99"], cfg)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            with mock.patch("mnemosine.engine.urllib.request.urlopen", side_effect=_fake_urlopen):
+                res = engine.get_embeddings(["secret_key=my_fallback_secret_99"], cfg)
+            gc.collect()
+        self.assertEqual([w for w in caught if issubclass(w.category, ResourceWarning)], [])
         self.assertEqual(len(res), 1)
         self.assertNotIn("my_fallback_secret_99", json.dumps(captured_fallback))
         self.assertIn("[REDACTED_SECRET]", json.dumps(captured_fallback))
+
+    def test_consolidator_http_egress_scrubs_raw_excerpt(self) -> None:
+        captured_cloud: list[dict] = []
+        captured_local: list[dict] = []
+
+        class _FakeResp:
+            def __init__(self, body: dict) -> None:
+                self._body = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_cloud(req, timeout=120):
+            captured_cloud.append(json.loads(req.data.decode("utf-8")))
+            return _FakeResp({"choices": [{"message": {"content": "{}"}}]})
+
+        def _fake_local(req, timeout=120):
+            captured_local.append(json.loads(req.data.decode("utf-8")))
+            return _FakeResp({"message": {"content": "{}"}})
+
+        raw = "token ghp_1234567890abcdefghijklmnop"
+        env_patch = {
+            "MNEMOSINE_CONSOLIDATOR_API_URL": "https://api.example.invalid/v1/chat/completions",
+            "MNEMOSINE_CONSOLIDATOR_MODEL": "mock-model",
+        }
+        with mock.patch.dict(os.environ, env_patch, clear=False):
+            with mock.patch("mnemosine.consolidator.urllib.request.urlopen", side_effect=_fake_cloud):
+                consolidator.analyze_with_cloud(raw)
+
+        with mock.patch("mnemosine.consolidator.urllib.request.urlopen", side_effect=_fake_local):
+            consolidator.analyze_excerpt(raw, {"ollama_url": "http://127.0.0.1:11434", "consolidator_model": "q"})
+
+        for payloads in (captured_cloud, captured_local):
+            dumped = json.dumps(payloads)
+            self.assertNotIn("ghp_1234567890abcdefghijklmnop", dumped)
+            self.assertIn("[REDACTED_SECRET]", dumped)
 
 
 if __name__ == "__main__":

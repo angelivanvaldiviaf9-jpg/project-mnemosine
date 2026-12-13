@@ -108,6 +108,7 @@ class TestFsioConcurrencyAndCrash(unittest.TestCase):
                 conn.close()
             self.assertEqual(cnt_facts, 6)
             self.assertEqual(cnt_dpo, 6)
+            self.assertEqual(list(ws.rglob("*.lock")), [])
 
     def test_concurrent_append_vs_decay_storm_zero_lost_updates(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -157,6 +158,7 @@ class TestFsioConcurrencyAndCrash(unittest.TestCase):
                     self.assertIn(f"STORM_{w}_{k:02d}", final_text)
             leftover_tmps = [p for p in inbox.parent.iterdir() if p.name.startswith(".") and p.name.endswith(".tmp")]
             self.assertEqual(leftover_tmps, [])
+            self.assertEqual(list(ws.rglob("*.lock")), [])
 
     def test_mid_write_kill_preserves_inbox_integrity(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

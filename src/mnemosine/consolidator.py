@@ -205,13 +205,14 @@ def analyze_with_cloud(delimited_excerpt: str) -> dict:
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    safe_excerpt, _ = engine.scrub_secrets(delimited_excerpt)
     payload = {
         "model": model,
         "temperature": 0.2,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": CONSOLIDATOR_SYSTEM_PROMPT},
-            {"role": "user", "content": delimited_excerpt},
+            {"role": "user", "content": safe_excerpt},
         ],
     }
     req = urllib.request.Request(
@@ -227,6 +228,7 @@ def analyze_with_cloud(delimited_excerpt: str) -> dict:
 
 
 def analyze_excerpt(delimited_excerpt: str, cfg: dict) -> dict:
+    safe_excerpt, _ = engine.scrub_secrets(delimited_excerpt)
     payload = {
         "model": cfg["consolidator_model"],
         "think": False,
@@ -235,7 +237,7 @@ def analyze_excerpt(delimited_excerpt: str, cfg: dict) -> dict:
         "options": {"num_ctx": 8192, "temperature": 0.2},
         "messages": [
             {"role": "system", "content": CONSOLIDATOR_SYSTEM_PROMPT},
-            {"role": "user", "content": delimited_excerpt},
+            {"role": "user", "content": safe_excerpt},
         ],
     }
     req = urllib.request.Request(
