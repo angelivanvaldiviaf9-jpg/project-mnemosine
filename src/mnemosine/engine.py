@@ -18,6 +18,7 @@ import sys
 import unicodedata
 import urllib.error
 import urllib.request
+import uuid
 from array import array
 from datetime import date, datetime
 from pathlib import Path
@@ -53,7 +54,8 @@ _DRIFT_BACKTICK_RE = re.compile(r"`((?:src|templates|examples|docs|scripts|tests
 _DRIFT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/\\])((?:src|templates|examples|docs|scripts|tests|\.agents)/[A-Za-z0-9_.\-/]+)")
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff\u00ad\u034f]")
-_SCRUB_VERSION = b"scrub-v4\0"
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SCRUB_VERSION = b"scrub-v5-s1\0"
 
 _SECRET_PATTERNS = (
     (
@@ -144,6 +146,30 @@ def scrub_secrets(text: str) -> tuple[str, int]:
     if total == 0:
         return text, 0
     return cleaned, total
+
+
+def sanitize_free_text(
+    text: str,
+    *,
+    single_line: bool = True,
+    escape_pipes: bool = False,
+    escape_brackets: bool = False,
+) -> str:
+    """Strips control chars and prevents free-text fields from forging Markdown structure."""
+    if not text:
+        return ""
+    s = _CONTROL_CHARS_RE.sub("", str(text)).replace("\r\n", "\n").replace("\r", "\n")
+    if single_line:
+        s = re.sub(r"\s*\n+\s*", " ", s).strip()
+        if s.startswith("#"):
+            s = "\\" + s
+    else:
+        s = re.sub(r"(?m)^(\s*)#", r"\1\\#", s).strip()
+    if escape_pipes:
+        s = s.replace("|", "/")
+    if escape_brackets:
+        s = s.replace("[", "(").replace("]", ")")
+    return s
 
 
 def normalize_text(text: str) -> str:
@@ -427,6 +453,31 @@ def _split_lines_with_ranges(
     return parts
 
 
+def _extract_structured_metadata(part: str, heading: str) -> tuple[str, str]:
+    """Collects metadata strictly from generated/header lines rather than free-text prose."""
+    meta_lines: list[str] = []
+    in_consol = "consolidation" in normalize_text(heading)
+    for idx, line in enumerate(part.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if re.match(r"^#{1,3}\s+", stripped):
+            meta_lines.append(stripped)
+            continue
+        if idx <= 2 and re.match(r"^(?:date|fecha)\s*:", stripped, re.I) and "|" in stripped:
+            meta_lines.append(stripped)
+            continue
+        if re.match(r"^-\s+\*\*(?:status|estado|principle|principio):\*\*", stripped, re.I):
+            meta_lines.append(stripped)
+            continue
+        if in_consol:
+            m_tag = re.match(r"^-\s+\[((?:fact|hecho|dpo|antibody|anticuerpo)\s*\|[^\]]+)\]", stripped, re.I)
+            if m_tag:
+                meta_lines.append(m_tag.group(1))
+    meta_text = "\n".join(meta_lines)
+    return meta_text, normalize_text(meta_text)
+
+
 def chunk_markdown(rel_path: str, content: str, doc_date: str) -> list[dict]:
     lines = content.splitlines()
     sections: list[tuple[str, int, list[str]]] = []
@@ -463,19 +514,26 @@ def chunk_markdown(rel_path: str, content: str, doc_date: str) -> list[dict]:
     for heading, l_start, sec_lines in sections:
         for part, real_start, real_end in _split_lines_with_ranges(sec_lines, l_start):
             norm = normalize_text(part)
-            if "[superseded" in norm or "status: superseded" in norm or "validity: superseded" in norm:
+            meta_text, meta_norm = _extract_structured_metadata(part, heading)
+            if "[superseded" in meta_norm or re.search(r"(?:\bstatus\s*:\s*|\bvalidity\s*:\s*|\|\s*)superseded\b", meta_norm):
                 validity = "superseded"
-            elif "[historical" in norm or "status: historical" in norm or "validity: historical" in norm:
+            elif "[historical" in meta_norm or re.search(r"(?:\bstatus\s*:\s*|\bvalidity\s*:\s*|\|\s*)historical\b", meta_norm):
                 validity = "historical"
+            elif (
+                "[pending" in meta_norm
+                or re.search(r"(?:\bstatus\s*:\s*|\bvalidity\s*:\s*|\|\s*)pending\b", meta_norm)
+                or "confidence: observed_1x" in meta_norm
+            ):
+                validity = "pending"
             else:
                 validity = "active"
 
-            m_scope = _SCOPE_RE.search(norm)
+            m_scope = _SCOPE_RE.search(meta_norm)
             scope = m_scope.group(1).lower() if m_scope else ("one_off" if is_inbox else "global_rule")
-            m_sup = _SUPERSEDES_RE.search(part)
+            m_sup = _SUPERSEDES_RE.search(meta_text)
             supersedes = m_sup.group(1).strip()[:120] if m_sup else ""
 
-            m_date = re.search(r"(\d{4}-\d{2}-\d{2})", part[:200])
+            m_date = re.search(r"(\d{4}-\d{2}-\d{2})", meta_text[:200] or part[:200])
             chunk_date = m_date.group(1) if m_date else doc_date
 
             chunks.append(
@@ -584,6 +642,68 @@ def list_source_files(cfg: dict) -> list[tuple[Path, str, str]]:
     return candidates
 
 
+def _is_strictly_older(cand: sqlite3.Row, src: sqlite3.Row) -> bool:
+    if cand["id"] == src["id"]:
+        return False
+    c_date = str(cand["doc_date"] or "")
+    s_date = str(src["doc_date"] or "")
+    if c_date and s_date and c_date != s_date:
+        return c_date < s_date
+    if cand["path"] == src["path"]:
+        return int(cand["line_start"]) < int(src["line_start"])
+    return int(cand["id"]) < int(src["id"])
+
+
+def _apply_supersedes(conn: sqlite3.Connection) -> int:
+    """Marks older chunks referenced by `supersedes` as `superseded` in SQLite."""
+    srcs = conn.execute(
+        "SELECT id, path, compartment, line_start, doc_date, supersedes FROM chunks WHERE supersedes != ''"
+    ).fetchall()
+    if not srcs:
+        return 0
+    comps = sorted({str(r["compartment"]) for r in srcs})
+    ph = ",".join("?" for _ in comps)
+    all_cands = conn.execute(
+        f"SELECT id, path, compartment, heading, line_start, doc_date, validity, text_norm FROM chunks WHERE compartment IN ({ph})",
+        comps,
+    ).fetchall()
+    by_comp: dict[str, list[sqlite3.Row]] = {}
+    for cand in all_cands:
+        by_comp.setdefault(str(cand["compartment"]), []).append(cand)
+
+    to_mark: set[int] = set()
+    for src in srcs:
+        sup_raw = str(src["supersedes"] or "").strip()
+        if not sup_raw:
+            continue
+        pool = by_comp.get(str(src["compartment"]), [])
+        m_id = re.match(r"^(?:id:|chunk:|#)(\d+)$", sup_raw, re.I)
+        if m_id:
+            target_id = int(m_id.group(1))
+            for cand in pool:
+                if int(cand["id"]) == target_id and _is_strictly_older(cand, src):
+                    to_mark.add(target_id)
+            continue
+        sup_norm = normalize_text(sup_raw).strip()
+        if len(sup_norm) < 4:
+            continue
+        for cand in pool:
+            if not _is_strictly_older(cand, src):
+                continue
+            head_norm = normalize_text(str(cand["heading"] or ""))
+            if sup_norm in head_norm or sup_norm in str(cand["text_norm"] or ""):
+                to_mark.add(int(cand["id"]))
+
+    if not to_mark:
+        return 0
+    id_ph = ",".join("?" for _ in to_mark)
+    cur = conn.execute(
+        f"UPDATE chunks SET validity = 'superseded' WHERE id IN ({id_ph}) AND validity != 'superseded'",
+        sorted(to_mark),
+    )
+    return int(cur.rowcount or 0)
+
+
 def index_file(
     conn: sqlite3.Connection,
     fp: Path,
@@ -668,6 +788,7 @@ def index_file(
                 blob,
             ),
         )
+    _apply_supersedes(conn)
     conn.commit()
     return True, len(new_chunks)
 
@@ -734,6 +855,8 @@ def _sync_partition_db(
                 chunks_created += n
             else:
                 skipped += 1
+        _apply_supersedes(conn)
+        conn.commit()
     finally:
         conn.close()
     return {
@@ -904,7 +1027,9 @@ def _search_conn(
         util_val = max(0.3, min(2.0, float(r["utility"] if r["utility"] is not None else 1.0)))
 
         # Forgetting curve for `one_off`, reinforcement for active reuse, and penalty for historical/superseded
-        if validity in ("historical", "superseded"):
+        if validity == "superseded":
+            score *= 0.30
+        elif validity == "historical":
             score *= 0.45
         elif scope == "one_off":
             fdate = _parse_iso_date(r["doc_date"] or "")
@@ -917,7 +1042,7 @@ def _search_conn(
         if validity == "active" and acc_cnt > 0:
             score += min(0.08, 0.02 * math.log1p(acc_cnt))
 
-        if util_val != 1.0:
+        if util_val != 1.0 and (validity == "active" or util_val < 1.0):
             score *= util_val
 
         results.append(
@@ -967,6 +1092,9 @@ def _record_usage(items: list[dict], db_path: Path, personal_db_path: Path) -> N
             sys.stderr.write(f"[mnemosine] Usage tracking skipped (read-only/locked): {e}\n")
 
 
+_VALIDITY_RANK = {"active": 3, "pending": 2, "historical": 1, "superseded": 0}
+
+
 def search(
     query: str,
     compartments: list[str] | None = None,
@@ -976,6 +1104,7 @@ def search(
     max_tokens: int | None = None,
     max_per_file: int | None = 2,
     record_usage: bool = True,
+    include_superseded: bool = True,
     cfg: dict | None = None,
     db_path: Path | None = None,
     personal_db_path: Path | None = None,
@@ -1023,7 +1152,18 @@ def search(
         finally:
             conn_priv.close()
 
-    results.sort(key=lambda x: x["score"], reverse=True)
+    if not include_superseded:
+        results = [r for r in results if r.get("validity") != "superseded"]
+
+    results.sort(
+        key=lambda x: (
+            x["score"],
+            _VALIDITY_RANK.get(x.get("validity", "active"), 1),
+            x.get("doc_date") or "",
+            x["id"],
+        ),
+        reverse=True,
+    )
 
     chosen: list[dict] = []
     per_file: dict[str, int] = {}
@@ -1375,6 +1515,8 @@ def save_fact(
         raise ValueError(f"Invalid compartment: {compartment}")
     if scope not in VALID_SCOPES:
         raise ValueError(f"Invalid scope: {scope}")
+    if validity not in ("active", "historical", "superseded", "pending"):
+        raise ValueError(f"Invalid validity: {validity}")
     if fact_type == "antibody" and compartment == "personal":
         raise ValueError("Antibodies cannot be stored in the isolated `personal` compartment.")
 
@@ -1382,9 +1524,12 @@ def save_fact(
     target_priv_db = personal_db_path or cfg["personal_db_path"]
     use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
 
-    proj_clean, s_p = scrub_secrets(project.strip())
-    cont_clean, s_c = scrub_secrets(content.strip())
-    sup_clean, s_s = scrub_secrets(supersedes.strip()[:120].replace("|", "/"))
+    proj_sane = sanitize_free_text(project, single_line=True, escape_pipes=True, escape_brackets=True)
+    cont_sane = sanitize_free_text(content, single_line=True, escape_pipes=(fact_type == "antibody"))
+    sup_sane = sanitize_free_text(supersedes, single_line=True, escape_pipes=True, escape_brackets=True)[:120]
+    proj_clean, s_p = scrub_secrets(proj_sane)
+    cont_clean, s_c = scrub_secrets(cont_sane)
+    sup_clean, s_s = scrub_secrets(sup_sane)
     total_secrets = s_p + s_c + s_s
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -1395,7 +1540,8 @@ def save_fact(
         if comp_real == "personal":
             raise ValueError("Antibody destination classified as personal.")
         header = "# Antibodies Registry\n\n| ID | Area | Failure / Symptom | Verifiable Rule |\n|---|---|---|---|\n"
-        block = f"| ANT-{datetime.now().strftime('%m%d%H%M')} | {compartment} | {proj_clean}: {cont_clean} | Registered automatically (scope: {scope}) |\n"
+        ant_id = f"ANT-{datetime.now().strftime('%m%d%H%M')}-{uuid.uuid4().hex[:4]}"
+        block = f"| {ant_id} | {compartment} | {proj_clean}: {cont_clean} | Registered automatically (scope: {scope}) |\n"
         dest_db = target_db
     else:
         dest = _resolve_inbox_dest(compartment, cfg)
@@ -1407,7 +1553,8 @@ def save_fact(
             )
         header = f"# Staging Inbox ({compartment})\n> Observations awaiting review before promotion.\n\n"
         sup_part = f" | supersedes: {sup_clean}" if sup_clean else ""
-        block = f"## [{ts}] {proj_clean} ({compartment} | {fact_type} | {validity} | scope: {scope}{sup_part})\n- {cont_clean}\n\n"
+        val_tag = f" [{validity}]" if validity in ("historical", "superseded", "pending") else ""
+        block = f"## [{ts}] {proj_clean} ({compartment} | {fact_type} | {validity} | scope: {scope}{sup_part}){val_tag}\n- {cont_clean}\n\n"
         dest_db = target_priv_db if compartment == "personal" else target_db
 
     rel_ws = dest.relative_to(cfg["workspace_root"]).as_posix() if dest.is_relative_to(cfg["workspace_root"]) else rel_mem
@@ -1449,11 +1596,11 @@ def save_episode(
     target_db = db_path or cfg["db_path"]
     use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
 
-    t_clean, s1 = scrub_secrets(title.strip())
-    p_clean, s2 = scrub_secrets(problem.strip())
-    d_clean, s3 = scrub_secrets(discarded.strip())
-    dec_clean, s4 = scrub_secrets(decision.strip())
-    e_clean, s5 = scrub_secrets(evidence.strip())
+    t_clean, s1 = scrub_secrets(sanitize_free_text(title, single_line=True, escape_pipes=True, escape_brackets=True))
+    p_clean, s2 = scrub_secrets(sanitize_free_text(problem, single_line=True))
+    d_clean, s3 = scrub_secrets(sanitize_free_text(discarded, single_line=True))
+    dec_clean, s4 = scrub_secrets(sanitize_free_text(decision, single_line=True))
+    e_clean, s5 = scrub_secrets(sanitize_free_text(evidence, single_line=True))
     today = datetime.now().strftime("%Y-%m-%d")
 
     dest = Path(cfg["episodes_path"]) if "episodes_path" in cfg else (cfg["memory_dir"] / "technical" / "episodes.md")
