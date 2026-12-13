@@ -117,6 +117,7 @@ def _clean_field(
     *,
     escape_pipes: bool = False,
     escape_brackets: bool = False,
+    neutralize_meta: bool = False,
 ) -> tuple[str, int]:
     if not isinstance(val, str):
         return "", 0
@@ -125,6 +126,7 @@ def _clean_field(
         single_line=True,
         escape_pipes=escape_pipes,
         escape_brackets=escape_brackets,
+        neutralize_meta=neutralize_meta,
     )
     cleaned, n_sec = engine.scrub_secrets(sane)
     return cleaned[:max_len], n_sec
@@ -159,8 +161,10 @@ def validate_consolidation_output(data: dict, allow_personal: bool = False) -> d
             continue
         comp_raw, s0 = _clean_field(item.get("compartment"), 32, escape_pipes=True, escape_brackets=True)
         comp = comp_raw.lower()
-        proj, s1 = _clean_field(item.get("project", "general"), 120, escape_pipes=True, escape_brackets=True)
-        fact, s2 = _clean_field(item.get("fact"), 400)
+        proj, s1 = _clean_field(
+            item.get("project", "general"), 120, escape_pipes=True, escape_brackets=True, neutralize_meta=True
+        )
+        fact, s2 = _clean_field(item.get("fact"), 400, escape_brackets=True, neutralize_meta=True)
         scope_raw, s3 = _clean_field(item.get("scope", "one_off"), 32, escape_pipes=True, escape_brackets=True)
         scope = scope_raw.lower() if scope_raw.lower() in ALLOWED_SCOPES else "one_off"
         secrets_total += s0 + s1 + s2 + s3
@@ -176,9 +180,9 @@ def validate_consolidation_output(data: dict, allow_personal: bool = False) -> d
             continue
         cat_raw, s0 = _clean_field(item.get("category", "style"), 32, escape_pipes=True, escape_brackets=True)
         cat = cat_raw.lower()
-        prompt, s1 = _clean_field(item.get("prompt"), 400, escape_pipes=True)
-        rej, s2 = _clean_field(item.get("rejected"), 400, escape_pipes=True)
-        cho, s3 = _clean_field(item.get("chosen"), 400, escape_pipes=True)
+        prompt, s1 = _clean_field(item.get("prompt"), 400, escape_pipes=True, neutralize_meta=True)
+        rej, s2 = _clean_field(item.get("rejected"), 400, escape_pipes=True, neutralize_meta=True)
+        cho, s3 = _clean_field(item.get("chosen"), 400, escape_pipes=True, neutralize_meta=True)
         secrets_total += s0 + s1 + s2 + s3
         if cat not in ALLOWED_PUBLIC_COMPS or not prompt or not rej or not cho:
             dropped += 1
@@ -192,8 +196,8 @@ def validate_consolidation_output(data: dict, allow_personal: bool = False) -> d
             continue
         area_raw, s0 = _clean_field(item.get("area", "technical"), 32, escape_pipes=True, escape_brackets=True)
         area = area_raw.lower()
-        err, s1 = _clean_field(item.get("error"), 400, escape_pipes=True)
-        rule, s2 = _clean_field(item.get("rule"), 400, escape_pipes=True)
+        err, s1 = _clean_field(item.get("error"), 400, escape_pipes=True, neutralize_meta=True)
+        rule, s2 = _clean_field(item.get("rule"), 400, escape_pipes=True, neutralize_meta=True)
         secrets_total += s0 + s1 + s2
         if area not in ALLOWED_PUBLIC_COMPS or not err or not rule:
             dropped += 1
@@ -306,7 +310,7 @@ def append_to_inbox(
 
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
     safe_source = engine.sanitize_free_text(
-        source, single_line=True, escape_pipes=True, escape_brackets=True
+        source, single_line=True, escape_pipes=True, escape_brackets=True, neutralize_meta=True
     )[:80] or "cloud-model"
     use_emb = bool(cfg.get("use_embeddings", False))
     targets: list[tuple[str, Path, str, str, int]] = []
@@ -395,11 +399,18 @@ def run_decay_and_promotion(
     reviewed = 0
     expired = 0
     chunks_reindexed = 0
+    skipped_invalid: list[str] = []
     occurrences: dict[str, dict] = defaultdict(lambda: {"count": 0, "text": "", "file": ""})
     use_emb = bool(cfg.get("use_embeddings", False))
 
     hdr_re = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?\]")
     for comp, inbox_path in inboxes:
+        try:
+            engine._validate_write_dest(inbox_path, comp, cfg, public_only=True)
+        except ValueError as e:
+            sys.stderr.write(f"[mnemosine] Skipping invalid decay inbox {inbox_path}: {e}\n")
+            skipped_invalid.append(str(inbox_path))
+            continue
         if not dry_run and inbox_path.parent.exists():
             fsio.cleanup_orphan_temps(inbox_path.parent)
         lock_ctx = nullcontext() if dry_run else fsio.file_lock(inbox_path)
@@ -562,6 +573,7 @@ def run_decay_and_promotion(
         "expired": expired,
         "chunks_reindexed": chunks_reindexed,
         "promotion_candidates": candidates,
+        "skipped_invalid": skipped_invalid,
         "dry_run": dry_run,
     }
 

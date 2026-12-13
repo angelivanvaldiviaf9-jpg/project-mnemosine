@@ -55,7 +55,19 @@ _DRIFT_BACKTICK_RE = re.compile(r"`((?:src|templates|examples|docs|scripts|tests
 _DRIFT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/\\])((?:src|templates|examples|docs|scripts|tests|\.agents)/[A-Za-z0-9_.\-/]+)")
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff\u00ad\u034f]")
+_UNICODE_BREAKS_RE = re.compile(r"[\r\n\x0b\x0c\x1c-\x1e\u0085\u2028\u2029]+")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_META_KEYS_RE = re.compile(
+    r"\b(scope|status|validity|supersedes|confidence|alcance|estado|vigencia|confianza)\s*:",
+    re.I,
+)
+_RESERVED_PROJECT_RE = re.compile(r"^\s*(consolidation|consolidacion|expired|caducado)\b", re.I)
+_DEFAULT_COMPARTMENTS = {
+    "style": ["style/"],
+    "academic": ["academic/"],
+    "personal": ["personal/"],
+    "technical": ["technical/"],
+}
 _SCRUB_VERSION = b"scrub-v5-s1\0"
 
 _SECRET_PATTERNS = (
@@ -155,11 +167,13 @@ def sanitize_free_text(
     single_line: bool = True,
     escape_pipes: bool = False,
     escape_brackets: bool = False,
+    neutralize_meta: bool = False,
 ) -> str:
-    """Strips control chars and prevents free-text fields from forging Markdown structure."""
+    """Strips control chars, normalizes Unicode breaks, and prevents metadata/structure forging."""
     if not text:
         return ""
-    s = _CONTROL_CHARS_RE.sub("", str(text)).replace("\r\n", "\n").replace("\r", "\n")
+    s = _UNICODE_BREAKS_RE.sub("\n", str(text))
+    s = _CONTROL_CHARS_RE.sub("", s)
     if single_line:
         s = re.sub(r"\s*\n+\s*", " ", s).strip()
         if s.startswith("#"):
@@ -170,6 +184,8 @@ def sanitize_free_text(
         s = s.replace("|", "/")
     if escape_brackets:
         s = s.replace("[", "(").replace("]", ")")
+    if neutralize_meta:
+        s = _META_KEYS_RE.sub(r"\1=", s)
     return s
 
 
@@ -200,7 +216,7 @@ def classify_compartment(rel_to_memory: str, cfg: dict) -> str | None:
     if "personal" in parts[:-1] or stem == "personal" or stem.startswith(_PERSONAL_STEM_PREFIXES):
         return "personal"
 
-    comp_map = cfg.get("compartments") or {}
+    comp_map = cfg.get("compartments") or _DEFAULT_COMPARTMENTS
     dir_map: dict[str, set[str]] = {}
     file_map: dict[str, set[str]] = {}
     for comp_name in ("personal", "style", "academic", "technical"):
@@ -495,7 +511,8 @@ def _split_lines_with_ranges(
 def _extract_structured_metadata(part: str, heading: str) -> tuple[str, str]:
     """Collects metadata strictly from generated/header lines rather than free-text prose."""
     meta_lines: list[str] = []
-    in_consol = "consolidation" in normalize_text(heading)
+    head_norm = normalize_text(heading)
+    in_consol = bool(re.search(r"(?:^|>\s*)\[\d{4}-\d{2}-\d{2}[^\]]*\]\s+consolidati?on\s*\(", head_norm))
     for idx, line in enumerate(part.splitlines()):
         stripped = line.strip()
         if not stripped:
@@ -551,9 +568,11 @@ def chunk_markdown(rel_path: str, content: str, doc_date: str) -> list[dict]:
     is_inbox = "inbox" in Path(rel_path).name.lower()
     chunks = []
     for heading, l_start, sec_lines in sections:
+        sec_hdr = sec_lines[0].strip() if (sec_lines and re.match(r"^#{1,3}\s+", sec_lines[0].strip())) else ""
         for part, real_start, real_end in _split_lines_with_ranges(sec_lines, l_start):
             norm = normalize_text(part)
-            meta_text, meta_norm = _extract_structured_metadata(part, heading)
+            meta_input = f"{sec_hdr}\n{part}" if (sec_hdr and not part.lstrip().startswith(sec_hdr)) else part
+            meta_text, meta_norm = _extract_structured_metadata(meta_input, heading)
             if "[superseded" in meta_norm or re.search(r"(?:\bstatus\s*:\s*|\bvalidity\s*:\s*|\|\s*)superseded\b", meta_norm):
                 validity = "superseded"
             elif "[historical" in meta_norm or re.search(r"(?:\bstatus\s*:\s*|\bvalidity\s*:\s*|\|\s*)historical\b", meta_norm):
@@ -606,8 +625,9 @@ def chunk_antibodies(rel_path: str, content: str, doc_date: str) -> list[dict]:
         rule = m.group(4).strip()
         text = f"[{ant_id} | {comp}] Symptom: {symptom}\nRule: {rule}"
         norm = normalize_text(text)
-        validity = "superseded" if "[superseded" in norm else ("historical" if "[historical" in norm else "active")
-        m_scope = _SCOPE_RE.search(norm)
+        rule_norm = normalize_text(rule)
+        validity = "superseded" if "[superseded" in rule_norm else ("historical" if "[historical" in rule_norm else "active")
+        m_scope = _SCOPE_RE.search(rule_norm)
         scope = m_scope.group(1).lower() if m_scope else "global_rule"
         chunks.append(
             {
@@ -700,7 +720,7 @@ def _validate_write_dest(
 ) -> tuple[str, str, str]:
     """Ensures `dest` resolves inside `memory_dir`, does not escape via symlinks, and matches compartment."""
     mem_root = Path(cfg["memory_dir"]).resolve()
-    ws_root = Path(cfg["workspace_root"]).resolve()
+    ws_root = Path(cfg.get("workspace_root", cfg["memory_dir"])).resolve()
     raw_dest = Path(dest)
     if raw_dest.is_symlink():
         dest_res = raw_dest.resolve()
@@ -1631,9 +1651,21 @@ def save_fact(
     target_priv_db = personal_db_path or cfg["personal_db_path"]
     use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
 
-    proj_sane = sanitize_free_text(project, single_line=True, escape_pipes=True, escape_brackets=True)
-    cont_sane = sanitize_free_text(content, single_line=True, escape_pipes=(fact_type == "antibody"))
-    sup_sane = sanitize_free_text(supersedes, single_line=True, escape_pipes=True, escape_brackets=True)[:120]
+    proj_sane = sanitize_free_text(
+        project, single_line=True, escape_pipes=True, escape_brackets=True, neutralize_meta=True
+    )
+    if _RESERVED_PROJECT_RE.match(proj_sane):
+        proj_sane = f"user-{proj_sane.lstrip()}"
+    cont_sane = sanitize_free_text(
+        content,
+        single_line=True,
+        escape_pipes=(fact_type == "antibody"),
+        escape_brackets=True,
+        neutralize_meta=True,
+    )
+    sup_sane = sanitize_free_text(
+        supersedes, single_line=True, escape_pipes=True, escape_brackets=True, neutralize_meta=True
+    )[:120]
     proj_clean, s_p = scrub_secrets(proj_sane)
     cont_clean, s_c = scrub_secrets(cont_sane)
     sup_clean, s_s = scrub_secrets(sup_sane)
@@ -1694,11 +1726,13 @@ def save_episode(
     target_db = db_path or cfg["db_path"]
     use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
 
-    t_clean, s1 = scrub_secrets(sanitize_free_text(title, single_line=True, escape_pipes=True, escape_brackets=True))
-    p_clean, s2 = scrub_secrets(sanitize_free_text(problem, single_line=True))
-    d_clean, s3 = scrub_secrets(sanitize_free_text(discarded, single_line=True))
-    dec_clean, s4 = scrub_secrets(sanitize_free_text(decision, single_line=True))
-    e_clean, s5 = scrub_secrets(sanitize_free_text(evidence, single_line=True))
+    t_clean, s1 = scrub_secrets(
+        sanitize_free_text(title, single_line=True, escape_pipes=True, escape_brackets=True, neutralize_meta=True)
+    )
+    p_clean, s2 = scrub_secrets(sanitize_free_text(problem, single_line=True, neutralize_meta=True))
+    d_clean, s3 = scrub_secrets(sanitize_free_text(discarded, single_line=True, neutralize_meta=True))
+    dec_clean, s4 = scrub_secrets(sanitize_free_text(decision, single_line=True, neutralize_meta=True))
+    e_clean, s5 = scrub_secrets(sanitize_free_text(evidence, single_line=True, neutralize_meta=True))
     today = datetime.now().strftime("%Y-%m-%d")
 
     dest = Path(cfg["episodes_path"]) if "episodes_path" in cfg else (cfg["memory_dir"] / "technical" / "episodes.md")
