@@ -629,6 +629,12 @@ def chunk_markdown(rel_path: str, content: str, doc_date: str, base_line: int = 
 
             m_date = re.search(r"(\d{4}-\d{2}-\d{2})", meta_text[:200] or part[:200])
             chunk_date = m_date.group(1) if m_date else doc_date
+            in_consol = bool(
+                re.search(
+                    r"(?:^|>\s*)\[\d{4}-\d{2}-\d{2}[^\]]*\]\s+consolidati?on\s*\(",
+                    normalize_text(heading),
+                )
+            )
 
             chunks.append(
                 {
@@ -639,6 +645,7 @@ def chunk_markdown(rel_path: str, content: str, doc_date: str, base_line: int = 
                     "validity": validity,
                     "scope": scope,
                     "supersedes": supersedes,
+                    "source": "consolidator" if in_consol else "",
                     "text": part,
                     "text_norm": norm,
                 }
@@ -866,6 +873,26 @@ def _is_strictly_older(cand: sqlite3.Row, src: sqlite3.Row) -> bool:
     return int(cand["id"]) < int(src["id"])
 
 
+def _is_valid_uid_target(cand: sqlite3.Row, src: sqlite3.Row) -> bool:
+    if cand["id"] == src["id"]:
+        return False
+    src_uid = str(src["chunk_uid"] or "")
+    cand_uid = str(cand["chunk_uid"] or "")
+    if src_uid and cand_uid == src_uid:
+        return False
+    if src_uid:
+        cand_sups = [p.strip() for p in str(cand["supersedes"] or "").split(",") if p.strip()]
+        if src_uid in cand_sups:
+            return False
+    c_date = str(cand["doc_date"] or "")
+    s_date = str(src["doc_date"] or "")
+    if c_date and s_date and c_date > s_date:
+        return False
+    if cand["path"] == src["path"]:
+        return int(cand["line_start"]) < int(src["line_start"])
+    return True
+
+
 def _apply_supersedes(
     conn: sqlite3.Connection,
     *,
@@ -882,7 +909,7 @@ def _apply_supersedes(
     comps = sorted({str(r["compartment"]) for r in srcs} | set(COMPARTMENTS_PUBLIC))
     ph = ",".join("?" for _ in comps)
     all_cands = conn.execute(
-        f"SELECT id, chunk_uid, path, compartment, heading, line_start, doc_date, validity, text_norm "
+        f"SELECT id, chunk_uid, path, compartment, heading, line_start, doc_date, validity, text_norm, supersedes "
         f"FROM chunks WHERE compartment IN ({ph})",
         comps,
     ).fetchall()
@@ -925,7 +952,7 @@ def _apply_supersedes(
                         if (
                             str(cand["chunk_uid"] or "") == tok
                             and str(cand["validity"] or "") != "superseded"
-                            and _is_strictly_older(cand, src)
+                            and _is_valid_uid_target(cand, src)
                         ):
                             src_matches.add(int(cand["id"]))
                 elif m_sid := _STRICT_ID_RE.match(tok):
@@ -948,7 +975,7 @@ def _apply_supersedes(
                     if (
                         str(cand["chunk_uid"] or "") == tok
                         and str(cand["validity"] or "") != "superseded"
-                        and _is_strictly_older(cand, src)
+                        and _is_valid_uid_target(cand, src)
                     ):
                         src_matches.add(int(cand["id"]))
                 continue
@@ -1019,11 +1046,12 @@ def _insert_chunks_rows(
 
         blob = _pack_vec(emb) if emb else None
         base_util = float(c["initial_utility"]) if "initial_utility" in c else 1.0
-        acc_cnt, last_acc, util, created_at, src_val = 0, "", base_util, now_iso, default_source
+        chunk_src = str(c.get("source") or "")
+        acc_cnt, last_acc, util, created_at, src_val = 0, "", base_util, now_iso, chunk_src or default_source
         if prev_meta_by_uid and chunk_uid in prev_meta_by_uid:
             acc_cnt, last_acc, util, prev_created, prev_src = prev_meta_by_uid[chunk_uid]
             created_at = prev_created or now_iso
-            src_val = prev_src or default_source
+            src_val = chunk_src or prev_src or default_source
         elif prev_meta_legacy and (c["heading"], c["line_start"]) in prev_meta_legacy:
             acc_cnt, last_acc, util = prev_meta_legacy[(c["heading"], c["line_start"])]
 
@@ -1833,7 +1861,12 @@ def search(
     if not include_history:
         has_strong_active = any(r.get("validity") == "active" and r.get("score", 0.0) >= 0.30 for r in results)
         if has_strong_active:
-            results = [r for r in results if r.get("validity") not in ("historical", "pending")]
+            results = [
+                r
+                for r in results
+                if r.get("validity") not in ("historical", "pending")
+                or (r.get("validity") == "pending" and bool(r.get("supersedes")))
+            ]
 
     results.sort(
         key=lambda x: (
