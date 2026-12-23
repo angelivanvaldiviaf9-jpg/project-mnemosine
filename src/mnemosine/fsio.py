@@ -1,13 +1,16 @@
 """Cross-platform file locking and crash-atomic text persistence helpers."""
 
 from contextlib import contextmanager
+from datetime import datetime
 import hashlib
 import os
 from pathlib import Path
 import random
+import sys
 import tempfile
 import time
 from typing import Iterator
+import uuid
 
 if os.name == "nt":
     import msvcrt
@@ -136,3 +139,50 @@ def cleanup_orphan_temps(directory: Path, max_age_seconds: float = 300.0) -> int
         except OSError:
             continue
     return removed
+
+
+def read_text_clean(path: Path) -> tuple[str, int]:
+    """Reads a text file with UTF-8 BOM stripping and logs lossy replacement counts."""
+    target = Path(path)
+    raw = target.read_bytes()
+    try:
+        return raw.decode("utf-8-sig"), 0
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8-sig", errors="replace")
+        replacements = text.count("\ufffd")
+        sys.stderr.write(
+            f"[mnemosine] Encoding warning in {target.name}: {replacements} invalid UTF-8 byte(s) replaced.\n"
+        )
+        return text, replacements
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    for attempt in range(8):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(0.015 * (attempt + 1))
+
+
+def quarantine_file(target_path: Path, suffix: str = "corrupt") -> Path | None:
+    """Moves a corrupt/empty file (and SQLite -wal/-shm sidecars) aside without hard deletion."""
+    target = Path(target_path)
+    if not target.is_file():
+        return None
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    tag = uuid.uuid4().hex[:4]
+    safe_suffix = "".join(ch for ch in str(suffix) if ch.isalnum() or ch in ("_", "-")) or "corrupt"
+    dest = target.with_name(f"{target.name}.{safe_suffix}.{stamp}.{tag}")
+    _replace_with_retry(target, dest)
+    for side_ext in ("-wal", "-shm"):
+        side = target.with_name(f"{target.name}{side_ext}")
+        if side.is_file():
+            side_dest = dest.with_name(f"{dest.name}{side_ext}")
+            try:
+                _replace_with_retry(side, side_dest)
+            except OSError:
+                pass
+    return dest

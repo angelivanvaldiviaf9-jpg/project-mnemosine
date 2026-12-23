@@ -35,12 +35,32 @@ SRC_DIR = Path(__file__).resolve().parents[1]
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from mnemosine import fsio
+from mnemosine import fsio, security
 from mnemosine.config import load_config
-
-COMPARTMENTS_PUBLIC = ("style", "technical", "academic")
-COMPARTMENTS_ALL = ("style", "technical", "academic", "personal")
-VALID_SCOPES = ("one_off", "recurring", "global_rule", "contextual_exception")
+from mnemosine.security import (
+    ALLOWED_EPISODE_STATES,
+    ALLOWED_FACT_TYPES,
+    ALLOWED_VALIDITIES,
+    COMPARTMENTS_ALL,
+    COMPARTMENTS_PUBLIC,
+    VALID_SCOPES,
+    _COLON_TOKEN_RE,
+    _CONTROL_CHARS_RE,
+    _DEFAULT_COMPARTMENTS,
+    _EXCLUDED_DIR_PARTS,
+    _META_KEY_NAMES,
+    _PERSONAL_STEM_PREFIXES,
+    _RESERVED_PROJECT_RE,
+    _SECRET_PATTERNS,
+    _UNICODE_BREAKS_RE,
+    _ZERO_WIDTH_RE,
+    _neutralize_meta_colons,
+    classify_compartment,
+    normalize_text,
+    sanitize_free_text,
+    scrub_secrets,
+    validate_endpoint_url,
+)
 
 STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is",
@@ -54,218 +74,7 @@ _SUPERSEDES_RE = re.compile(r"supersedes\s*:\s*([^\n|)\]]+)", re.I)
 _DRIFT_BACKTICK_RE = re.compile(r"`((?:src|templates|examples|docs|scripts|tests|\.agents)/[^`\n]+)`")
 _DRIFT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/\\])((?:src|templates|examples|docs|scripts|tests|\.agents)/[A-Za-z0-9_.\-/]+)")
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff\u00ad\u034f]")
-_UNICODE_BREAKS_RE = re.compile(r"[\r\n\x0b\x0c\x1c-\x1e\u0085\u2028\u2029]+")
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_META_KEY_NAMES = frozenset(
-    {
-        "scope",
-        "status",
-        "validity",
-        "supersedes",
-        "confidence",
-        "alcance",
-        "estado",
-        "vigencia",
-        "confianza",
-    }
-)
-_COLON_TOKEN_RE = re.compile(r"([^\s:：\ufe13\ufe55]+)(\s*)[:：\ufe13\ufe55]")
-_RESERVED_PROJECT_RE = re.compile(r"^\s*(consolidation|consolidacion|expired|caducado)\b", re.I)
-_DEFAULT_COMPARTMENTS = {
-    "style": ["style/"],
-    "academic": ["academic/"],
-    "personal": ["personal/"],
-    "technical": ["technical/"],
-}
 _SCRUB_VERSION = b"scrub-v5-s1\0"
-
-_SECRET_PATTERNS = (
-    (
-        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S),
-        "[REDACTED_PRIVATE_KEY]",
-    ),
-    (
-        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\n]*(?:\n(?![ \t]*\n)[^\n]*)*"),
-        "[REDACTED_PRIVATE_KEY]",
-    ),
-    (
-        re.compile(r"\bssh-(?:rsa|ed25519|dss)\s+[A-Za-z0-9+/=]{32,}(?:\s+[^\s\n]+)?"),
-        "[REDACTED_SSH_KEY]",
-    ),
-    (
-        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-        "[REDACTED_JWT]",
-    ),
-    (
-        re.compile(
-            r"\b(?:sk-(?:proj-|ant-[A-Za-z0-9_\-]+-)?[A-Za-z0-9_\-]{16,}|"
-            r"(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|"
-            r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
-            r"glpat-[A-Za-z0-9_\-=]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|"
-            r"pypi-[A-Za-z0-9_\-]{20,}|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}|"
-            r"AIza[0-9A-Za-z_\-]{30,}|xox[baprs]-[0-9A-Za-z\-]{10,}|"
-            r"(?:AKIA|ASIA)[0-9A-Z]{16})\b"
-        ),
-        "[REDACTED_SECRET]",
-    ),
-    (
-        re.compile(r"\b(Bearer\s+)(?![\[<])[A-Za-z0-9._\-+/=]{12,}", re.I),
-        r"\1[REDACTED_TOKEN]",
-    ),
-    (
-        re.compile(r"\b(Authorization\s*:\s*Basic\s+)(?![\[<])[A-Za-z0-9+/]{8,}={0,2}\b", re.I),
-        r"\1[REDACTED_BASIC_AUTH]",
-    ),
-    (
-        re.compile(r"\b(Basic\s+)(?=[A-Za-z0-9+/=]*[0-9+/=])(?![\[<])[A-Za-z0-9+/]{12,}={0,2}\b", re.I),
-        r"\1[REDACTED_BASIC_AUTH]",
-    ),
-    (
-        re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)(?![\[<])(?:[^/\s:@]*):([^/\s@]+)@"),
-        r"\1[REDACTED_CREDS]@",
-    ),
-    (
-        re.compile(
-            r"\b((?:[A-Za-z0-9_]*?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
-            r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
-            r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*(['\"`]))"
-            r"(?![\[<])(?!(?:true|false|null|none)\2)(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})\2)((?:(?!\2)[^\n]){6,})(\2)",
-            re.I,
-        ),
-        r"\1[REDACTED_SECRET]\4",
-    ),
-    (
-        re.compile(
-            r"\b((?:[A-Za-z0-9_]*?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
-            r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
-            r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*)"
-            r"(?![\[<'\"`])(?!(?:true|false|null|none)\b)(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})\b)([^\s'\"`,;&|}\]>\n]{6,})",
-            re.I,
-        ),
-        r"\1[REDACTED_SECRET]",
-    ),
-    (
-        re.compile(
-            r"\b((?:my\s+|mi\s+)?(?:password|passwd|contrase[nñ]a)\s+(?:is|was|es|era)\s+['\"`]?)"
-            r"(?![\[<])([^\s'\"`,.;&|}\]>\n]{4,})",
-            re.I,
-        ),
-        r"\1[REDACTED_SECRET]",
-    ),
-)
-
-
-def scrub_secrets(text: str) -> tuple[str, int]:
-    """Redacts private key blocks, API tokens, and URL credentials before persistence."""
-    if not text:
-        return "", 0
-    candidate = _ZERO_WIDTH_RE.sub("", text) if _ZERO_WIDTH_RE.search(text) else text
-    cleaned = candidate
-    total = 0
-    for pattern, replacement in _SECRET_PATTERNS:
-        cleaned, n = pattern.subn(replacement, cleaned)
-        total += n
-    if total == 0:
-        return text, 0
-    return cleaned, total
-
-
-def _neutralize_meta_colons(text: str) -> str:
-    def _repl(m: re.Match) -> str:
-        folded = re.sub(r"[^a-z]", "", normalize_text(m.group(1)))
-        if any(folded.endswith(k) for k in _META_KEY_NAMES):
-            return f"{m.group(1)}{m.group(2)}="
-        return m.group(0)
-
-    return _COLON_TOKEN_RE.sub(_repl, text)
-
-
-def sanitize_free_text(
-    text: str,
-    *,
-    single_line: bool = True,
-    escape_pipes: bool = False,
-    escape_brackets: bool = False,
-    neutralize_meta: bool = False,
-) -> str:
-    """Strips control chars, normalizes Unicode breaks, and prevents metadata/structure forging."""
-    if not text:
-        return ""
-    s = _UNICODE_BREAKS_RE.sub("\n", str(text))
-    s = _CONTROL_CHARS_RE.sub("", s)
-    if single_line:
-        s = re.sub(r"\s*\n+\s*", " ", s).strip()
-        if s.startswith("#"):
-            s = "\\" + s
-    else:
-        s = re.sub(r"(?m)^(\s*)#", r"\1\\#", s).strip()
-    if escape_pipes:
-        s = s.replace("|", "/")
-    if escape_brackets:
-        s = s.replace("[", "(").replace("]", ")")
-    if neutralize_meta:
-        s = _neutralize_meta_colons(s)
-    return s
-
-
-def normalize_text(text: str) -> str:
-    nfkd = unicodedata.normalize("NFKD", text or "")
-    stripped = "".join(c for c in nfkd if not unicodedata.combining(c))
-    return stripped.lower()
-
-
-_EXCLUDED_DIR_PARTS = {"backups", "trash", "papelera", "benchmarks_out", "__pycache__"}
-_PERSONAL_STEM_PREFIXES = ("personal-", "personal_", "private-", "private_", "inbox-personal")
-
-
-def classify_compartment(rel_to_memory: str, cfg: dict) -> str | None:
-    p = rel_to_memory.replace("\\", "/").strip("/")
-    p_low = p.lower()
-    if not p_low:
-        return None
-    if p_low.endswith((".db", ".db-wal", ".db-shm", ".docx", ".pdf", ".pyc", ".png", ".jpg", ".html", ".log", ".lock", ".tmp")):
-        return None
-    parts = [seg for seg in p_low.split("/") if seg]
-    if not parts or ".." in parts:
-        return None
-    if any(seg in _EXCLUDED_DIR_PARTS for seg in parts[:-1]) or parts[-1] == "consolidator_state.json":
-        return None
-
-    stem = Path(parts[-1]).stem
-    if "personal" in parts[:-1] or stem == "personal" or stem.startswith(_PERSONAL_STEM_PREFIXES):
-        return "personal"
-
-    comp_map = cfg.get("compartments") or _DEFAULT_COMPARTMENTS
-    dir_map: dict[str, set[str]] = {}
-    file_map: dict[str, set[str]] = {}
-    for comp_name in ("personal", "style", "academic", "technical"):
-        dirs: set[str] = set()
-        files: set[str] = set()
-        for raw_pat in comp_map.get(comp_name, []):
-            pat = str(raw_pat).replace("\\", "/").strip().lower()
-            if not pat:
-                continue
-            if pat.endswith("/"):
-                seg = pat.strip("/")
-                if seg:
-                    dirs.add(seg)
-            else:
-                files.add(pat)
-        dir_map[comp_name] = dirs
-        file_map[comp_name] = files
-
-    if len(parts) >= 2:
-        top_seg = parts[0]
-        for comp_name in ("personal", "style", "academic", "technical"):
-            if top_seg in dir_map.get(comp_name, ()):
-                return comp_name
-        return None
-
-    for comp_name in ("personal", "style", "academic", "technical"):
-        if parts[-1] in file_map.get(comp_name, ()):
-            return comp_name
-    return "technical"
 
 
 def connect_db(db_path: Path) -> sqlite3.Connection:
@@ -395,7 +204,11 @@ def get_embeddings(texts: list[str], cfg: dict) -> list[list[float] | None]:
     if not texts:
         return []
     safe_texts = [scrub_secrets(t)[0] for t in texts]
-    ollama_url = cfg["ollama_url"]
+    try:
+        ollama_url = validate_endpoint_url(cfg["ollama_url"]).rstrip("/")
+    except ValueError as e:
+        sys.stderr.write(f"[mnemosine] Embedding endpoint rejected: {e}\n")
+        return [None] * len(safe_texts)
     model = cfg["embed_model"]
     results: list[list[float] | None] = []
     batch_size = 16
