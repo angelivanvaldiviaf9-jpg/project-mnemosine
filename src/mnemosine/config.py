@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -13,8 +14,14 @@ def _resolve_path(base: Path, value: str) -> Path:
 
 
 def _env_bool(name: str, default: bool) -> bool:
-    if name in os.environ:
-        return os.environ[name].strip() == "1"
+    if name not in os.environ:
+        return bool(default)
+    val = os.environ[name].strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off", ""):
+        return False
+    sys.stderr.write(f"[mnemosine] Invalid boolean value for {name}: {val!r}; using default {bool(default)}.\n")
     return bool(default)
 
 
@@ -30,7 +37,9 @@ def load_config(config_path: str | Path | None = None) -> dict:
     else:
         chosen = (REPO_ROOT / "mnemosine.config.example.json").resolve()
 
-    raw = json.loads(chosen.read_text(encoding="utf-8"))
+    raw = json.loads(chosen.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Configuration root must be a JSON object: {chosen.name}")
     ws_raw = raw.get("workspace_root", ".")
     ws_base = Path(ws_raw)
     if not ws_base.is_absolute():
@@ -72,7 +81,11 @@ def load_config(config_path: str | Path | None = None) -> dict:
         "allow_personal_write": _env_bool("MNEMOSINE_ALLOW_PERSONAL_WRITE", bool(raw.get("allow_personal_write", False))),
         "ollama_url": str(raw.get("ollama_url", "http://127.0.0.1:11434")).rstrip("/"),
         "embed_model": str(raw.get("embed_model", "nomic-embed-text:latest")),
-        "consolidator_model": str(raw.get("consolidator_model", "qwen3.8:9b")),
+        "consolidator_model": str(raw.get("consolidator_model", "qwen2.5:7b")),
+        "retrieval_log_path": str(
+            os.environ.get("MNEMOSINE_RETRIEVAL_LOG", raw.get("retrieval_log_path", "")) or ""
+        ).strip(),
+        "sqlite_synchronous": str(raw.get("sqlite_synchronous", "FULL")).strip().upper() or "FULL",
         "compartments": raw.get(
             "compartments",
             {

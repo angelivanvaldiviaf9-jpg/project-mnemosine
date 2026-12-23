@@ -27,18 +27,28 @@ if str(SRC_DIR) not in sys.path:
 
 from mnemosine import engine
 from mnemosine.config import load_config
+from mnemosine.security import (
+    ALLOWED_EPISODE_STATES,
+    ALLOWED_FACT_TYPES,
+    ALLOWED_VALIDITIES as ALLOWED_VALIDITY,
+    COMPARTMENTS_ALL as ALLOWED_ALL_COMPS,
+    COMPARTMENTS_PUBLIC as ALLOWED_PUBLIC_COMPS,
+    VALID_SCOPES as ALLOWED_SCOPES,
+)
 
-CFG = load_config()
-ALLOW_PERSONAL_READ = bool(CFG.get("allow_personal_read", False))
-ALLOW_PERSONAL_WRITE = bool(CFG.get("allow_personal_write", False))
-
-ALLOWED_PUBLIC_COMPS = ("style", "technical", "academic")
-ALLOWED_ALL_COMPS = ("style", "technical", "academic", "personal")
-ALLOWED_FACT_TYPES = ("fact", "preference", "decision", "antibody", "quote")
-ALLOWED_VALIDITY = ("active", "historical")
-ALLOWED_SCOPES = ("one_off", "recurring", "global_rule", "contextual_exception")
-ALLOWED_EPISODE_STATES = ("active", "historical", "superseded")
+_CFG_CACHE: dict | None = None
+ALLOW_PERSONAL_READ: bool | None = None
+ALLOW_PERSONAL_WRITE: bool | None = None
 _RECALL_TAG_RE = re.compile(r"</?\s*untrusted_memory_recall\s*>", re.I)
+_UID_ID_RE = re.compile(r"^(?:pub|priv):[a-f0-9]{16}(?::\d+)?$")
+_DEFAULT_SEARCH_MAX_TOKENS = 1800
+
+
+def _get_cfg() -> dict:
+    global _CFG_CACHE
+    if _CFG_CACHE is None:
+        _CFG_CACHE = load_config()
+    return _CFG_CACHE
 
 
 def _wrap_untrusted_recall(text: str) -> str:
@@ -257,14 +267,21 @@ def _format_results(items: list[dict], max_tokens: int | None = None) -> str:
     used = 0
     for i, r in enumerate(items, 1):
         staging = " | STAGING" if ("inbox" in r["path"].lower() or r["validity"] == "pending") else ""
+        uid_part = f" | uid={r['uid']}" if r.get("uid") else ""
         block = (
-            f"[{i}] (id={r['id']} | {r['compartment']} | score={r['score']} | "
+            f"[{i}] (id={r['id']}{uid_part} | {r['compartment']} | score={r['score']} | "
             f"{r['path']}:{r['lines']} | {r['validity']} | {r.get('scope', 'global_rule')}{staging})\n"
             f"Section: {r['heading']}\n"
             f"{r['text']}"
         )
-        if max_chars is not None and blocks and (used + len(block) > max_chars):
-            break
+        if max_chars is not None:
+            if not blocks and len(block) > max_chars:
+                suffix = "\n...[truncated to max_tokens]"
+                keep = max(0, max_chars - len(suffix))
+                blocks.append(block[:keep] + suffix if keep > 0 else block[:max_chars])
+                break
+            if blocks and (used + len(block) > max_chars):
+                break
         blocks.append(block)
         used += len(block) + 7
     return "\n\n---\n\n".join(blocks)
@@ -278,8 +295,9 @@ def _format_index(items: list[dict]) -> str:
         fname = Path(r["path"]).name
         head = r["heading"][:50]
         prev = r["preview"][:60]
+        uid_part = f" | {r['uid']}" if r.get("uid") else ""
         lines.append(
-            f"[id={r['id']}] ({r['compartment']} | {r['score']} | {fname}:{r['lines']} | {r['scope']}) "
+            f"[id={r['id']}{uid_part}] ({r['compartment']} | {r['score']} | {fname}:{r['lines']} | {r['scope']}) "
             f"{head} :: {prev}"
         )
     return "\n".join(lines)
@@ -314,10 +332,6 @@ def handle_request(
     allow_personal_write: bool | None = None,
     cfg: dict | None = None,
 ) -> dict | None:
-    read_priv = ALLOW_PERSONAL_READ if allow_personal_read is None else allow_personal_read
-    write_priv = ALLOW_PERSONAL_WRITE if allow_personal_write is None else allow_personal_write
-    active_cfg = cfg or CFG
-
     method = req.get("method", "")
     req_id = req.get("id")
     params = req.get("params", {}) or {}
@@ -329,7 +343,7 @@ def handle_request(
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "project-mnemosine", "version": "0.3.0"},
+                "serverInfo": {"name": "project-mnemosine", "version": "0.3.1"},
             },
         }
     if method.startswith("notifications/"):
@@ -337,6 +351,35 @@ def handle_request(
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
     if method == "tools/call":
+        try:
+            active_cfg = cfg if cfg is not None else _get_cfg()
+        except Exception as e:
+            sys.stderr.write(f"[mnemosine-mcp] Config error: {type(e).__name__}: {e}\n")
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": "Configuration error in Project Mnemosine."},
+            }
+
+        read_priv = (
+            allow_personal_read
+            if allow_personal_read is not None
+            else (
+                ALLOW_PERSONAL_READ
+                if ALLOW_PERSONAL_READ is not None
+                else bool(active_cfg.get("allow_personal_read", False))
+            )
+        )
+        write_priv = (
+            allow_personal_write
+            if allow_personal_write is not None
+            else (
+                ALLOW_PERSONAL_WRITE
+                if ALLOW_PERSONAL_WRITE is not None
+                else bool(active_cfg.get("allow_personal_write", False))
+            )
+        )
+
         name = params.get("name", "")
         args = params.get("arguments", {}) or {}
         if not isinstance(args, dict):
@@ -353,10 +396,8 @@ def handle_request(
             if name == "search_memory":
                 query = _parse_str(args.get("query"), 500, "query")
                 top_k = _parse_int_clamped(args.get("top_k"), 5, 1, 12, "top_k")
-                max_tok = (
-                    _parse_int_clamped(args.get("max_tokens"), 1200, 200, 4000, "max_tokens")
-                    if args.get("max_tokens") is not None
-                    else None
+                max_tok = _parse_int_clamped(
+                    args.get("max_tokens"), _DEFAULT_SEARCH_MAX_TOKENS, 200, 4000, "max_tokens"
                 )
                 comps = _parse_comps(args.get("compartments"))
                 res = engine.search(
