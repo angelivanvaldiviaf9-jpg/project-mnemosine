@@ -2438,12 +2438,14 @@ def apply_recent_l5_feedback(
                 for cid in (guia.get("chunk_ids") or [])
                 if isinstance(cid, int) and cid > 0
             ]
+        applied_ids = {int(x) for x in (guia.get("applied_ids") or []) if isinstance(x, int)}
+        pending_items = [it for it in items if it["id"] not in applied_ids]
         if allowed_comps is not None:
-            matched = [it for it in items if not it["compartment"] or it["compartment"] in allowed_comps]
+            matched = [it for it in pending_items if not it["compartment"] or it["compartment"] in allowed_comps]
             if not matched:
                 return []
         else:
-            matched = items
+            matched = pending_items
         if not matched:
             return []
         delta = 0.05 if ok else -0.05
@@ -2452,9 +2454,11 @@ def apply_recent_l5_feedback(
                 adjustments.append(
                     record_l5_utility(it["id"], delta, cfg=eff_cfg, db_path=target_db, db_timeout=db_timeout)
                 )
+                applied_ids.add(it["id"])
             except (ValueError, FileNotFoundError):
                 continue
-        guia["applied"] = True
+        guia["applied_ids"] = sorted(applied_ids)
+        guia["applied"] = all(it["id"] in applied_ids for it in items)
         guia["outcome_ok"] = bool(ok)
         guia["delta_applied"] = delta
         data["last_l5_guidance"] = guia

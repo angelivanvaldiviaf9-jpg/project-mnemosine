@@ -90,12 +90,12 @@ def _is_personal_queue_entry(obj: dict | None, text: str, cfg: dict | None = Non
     return False
 
 
-def is_correction_signal(msg: str) -> bool:
+def is_correction_signal(msg: str, cfg: dict | None = None) -> bool:
     """Returns True when a user message carries a correction/preference signal suitable for consolidation."""
     txt = engine.strip_zero_width(str(msg or "")).strip()
     if not txt:
         return False
-    if _is_personal_queue_entry(None, txt):
+    if _is_personal_queue_entry(None, txt, cfg=cfg):
         return False
     low = engine.normalize_text(txt)
     if "?" in low and len(low) < 120 and not _EXPLICIT_COMPLAINT_RE.search(low):
@@ -838,7 +838,7 @@ def run_decay_and_promotion(
     hdr_re = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?\]")
     consol_src_re = re.compile(r"Consolidation\s*\(([^|)]+)", re.I)
     session_tag_re = re.compile(r"\bsession\s*:\s*([^|)\]]+)", re.I)
-    generic_sources = {"cloud-model", "cli-text", "transcript.jsonl", "transcript_full.jsonl"}
+    generic_sources = {"cloud-model", "cli-text", "batch-queue", "transcript.jsonl", "transcript_full.jsonl"}
     for comp, inbox_path in inboxes:
         try:
             engine._validate_write_dest(inbox_path, comp, cfg, public_only=True)
@@ -1201,6 +1201,7 @@ def process_consolidation_queue(
     discard_personal_counts: Counter[str] = Counter()
     discard_consolidated_counts: Counter[str] = Counter()
     texts: list[str] = []
+    seen_cids: set[str] = set()
     cur_chars = 0
     skipped_corrupt = 0
     skipped_personal = 0
@@ -1241,6 +1242,9 @@ def process_consolidation_queue(
             if texts and (len(texts) >= max(1, int(max_batch_items)) or (is_new_fp and cur_chars + add_chars > max(1, int(max_batch_chars)))):
                 break
             processed_counts[fp] += 1
+            cid_val = str(obj.get("conversation_id") or "").strip()
+            if cid_val and cid_val.lower() != "unknown":
+                seen_cids.add(cid_val)
             if is_new_fp:
                 texts.append(txt)
                 cur_chars += add_chars
@@ -1308,13 +1312,14 @@ def process_consolidation_queue(
             "result": validated,
         }
 
+    eff_session_id = session_id or (next(iter(seen_cids)) if len(seen_cids) == 1 else "")
     write_summary = append_to_inbox(
         source,
         validated,
         cfg,
         allow_personal=False,
         promote_l5=promote_l5,
-        session_id=session_id,
+        session_id=eff_session_id,
         allowed_supersedes_uids=allowed_uids,
     )
 
@@ -1391,6 +1396,10 @@ def main() -> None:
         is_file = len(raw_arg) < 260 and not raw_arg.lstrip().startswith("{") and Path(raw_arg).is_file()
         raw_json = Path(raw_arg).read_text(encoding="utf-8", errors="replace") if is_file else raw_arg
         parsed = _parse_json_output(raw_json)
+        if not isinstance(parsed, dict) or not any(
+            k in parsed for k in ("new_facts", "dpo_pairs", "antibodies")
+        ):
+            raise ValueError("Consolidation JSON missing required schema keys (new_facts, dpo_pairs, antibodies).")
         allowed_uids: set[str] | None = None
         if args.text:
             _, allowed_uids = build_supersedes_candidates(wrap_untrusted_data(args.text), cfg)

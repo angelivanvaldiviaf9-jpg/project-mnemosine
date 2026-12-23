@@ -471,7 +471,8 @@ def handle_request(
                 pending_seen: dict[int, tuple[str, str]] = {}
                 for r in res:
                     key = str(r.get("uid") or "").strip() or f"id:{r['id']}"
-                    c_hash = hashlib.sha256(str(r.get("text") or "").encode("utf-8")).hexdigest()[:16]
+                    hash_payload = f"{r.get('validity', '')}|{r.get('scope', '')}|{r.get('heading', '')}|{r.get('text', '')}"
+                    c_hash = hashlib.sha256(hash_payload.encode("utf-8")).hexdigest()[:16]
                     prev = _SEEN_CHUNKS.get(key)
                     if (
                         not force_full

@@ -148,7 +148,7 @@ def main() -> None:
 
                 queued = False
                 l5_adjustments = 0
-                if msg_clean and consolidator.is_correction_signal(msg_clean):
+                if msg_clean and consolidator.is_correction_signal(msg_clean, cfg=cfg):
                     queued = _enqueue_signal(runtime_dir / "consolidation_queue.jsonl", cid, msg_clean, fsio)
                     target_comps = _infer_feedback_compartments(msg_clean)
                     l5_adjustments = len(
