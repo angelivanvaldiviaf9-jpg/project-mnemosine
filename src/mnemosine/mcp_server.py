@@ -9,9 +9,11 @@ strict input clamping, and sanitized error responses.
 """
 
 import argparse
+import hashlib
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 if hasattr(sys.stdin, "reconfigure"):
@@ -42,6 +44,18 @@ ALLOW_PERSONAL_WRITE: bool | None = None
 _RECALL_TAG_RE = re.compile(r"</?\s*untrusted_memory_recall\b[^>]*>", re.I)
 _UID_ID_RE = re.compile(r"^(?:pub|priv):[a-f0-9]{16}(?::\d+)?$")
 _DEFAULT_SEARCH_MAX_TOKENS = 1800
+_DEFAULT_PERSONAL_MAX_TOKENS = 1500
+_SEEN_TTL_SEC = 1800.0
+_SEEN_MAX_TURNS = 25
+_SEEN_CHUNKS: dict[str, tuple[str, float, int]] = {}
+_SESSION_TURN = 0
+
+
+def reset_session_cache() -> None:
+    """Clears per-process seen_chunks session cache (used by tests)."""
+    global _SESSION_TURN
+    _SEEN_CHUNKS.clear()
+    _SESSION_TURN = 0
 
 
 def _get_cfg() -> dict:
@@ -78,6 +92,8 @@ MCP_TOOLS = [
                 },
                 "top_k": {"type": "integer", "default": 5, "description": "Max results (clamped 1-12)."},
                 "max_tokens": {"type": "integer", "description": "Optional approximate token budget (clamped 200-4000)."},
+                "include_history": {"type": "boolean", "default": False, "description": "Include superseded/historical/pending records."},
+                "force_full": {"type": "boolean", "default": False, "description": "Bypass session seen_chunks stubs and return full text."},
             },
             "required": ["query"],
         },
@@ -98,6 +114,7 @@ MCP_TOOLS = [
                     "items": {"type": "string", "enum": ["style", "technical", "academic"]},
                 },
                 "top_k": {"type": "integer", "default": 8, "description": "Max index items (clamped 1-12)."},
+                "include_history": {"type": "boolean", "default": False, "description": "Include superseded/historical/pending records."},
             },
             "required": ["query"],
         },
@@ -154,6 +171,7 @@ MCP_TOOLS = [
             "properties": {
                 "query": {"type": "string", "description": "Personal topic to query (max 500 chars)."},
                 "top_k": {"type": "integer", "default": 4},
+                "max_tokens": {"type": "integer", "default": _DEFAULT_PERSONAL_MAX_TOKENS, "description": "Token cap (clamped 200-4000)."},
             },
             "required": ["query"],
         },
@@ -172,7 +190,7 @@ MCP_TOOLS = [
                 "project": {"type": "string"},
                 "type": {"type": "string", "enum": ["fact", "preference", "decision", "antibody", "quote"]},
                 "content": {"type": "string"},
-                "validity": {"type": "string", "enum": ["active", "historical"], "default": "active"},
+                "validity": {"type": "string", "enum": list(ALLOWED_VALIDITY), "default": "active"},
                 "scope": {
                     "type": "string",
                     "enum": ["one_off", "recurring", "global_rule", "contextual_exception"],
@@ -266,14 +284,24 @@ def _format_results(items: list[dict], max_tokens: int | None = None) -> str:
     blocks = []
     used = 0
     for i, r in enumerate(items, 1):
-        staging = " | STAGING" if ("inbox" in r["path"].lower() or r["validity"] == "pending") else ""
-        uid_part = f" | uid={r['uid']}" if r.get("uid") else ""
-        block = (
-            f"[{i}] (id={r['id']}{uid_part} | {r['compartment']} | score={r['score']} | "
-            f"{r['path']}:{r['lines']} | {r['validity']} | {r.get('scope', 'global_rule')}{staging})\n"
-            f"Section: {r['heading']}\n"
-            f"{r['text']}"
-        )
+        if r.get("_already_delivered"):
+            uid_s = str(r.get("uid") or "").strip()
+            if uid_s:
+                block = (
+                    f'[{i}] (id={r["id"]} | uid={uid_s} | already delivered; '
+                    f'call get_details(["{uid_s}"]) if compacted)'
+                )
+            else:
+                block = f'[{i}] (id={r["id"]} | already delivered; call get_details([{r["id"]}]) if compacted)'
+        else:
+            staging = " | STAGING" if ("inbox" in r["path"].lower() or r["validity"] == "pending") else ""
+            uid_part = f" | uid={r['uid']}" if r.get("uid") else ""
+            block = (
+                f"[{i}] (id={r['id']}{uid_part} | {r['compartment']} | score={r['score']} | "
+                f"{r['path']}:{r['lines']} | {r['validity']} | {r.get('scope', 'global_rule')}{staging})\n"
+                f"Section: {r['heading']}\n"
+                f"{r['text']}"
+            )
         if max_chars is not None:
             if not blocks and len(block) > max_chars:
                 suffix = "\n...[truncated to max_tokens]"
@@ -351,6 +379,8 @@ def handle_request(
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
     if method == "tools/call":
+        global _SESSION_TURN
+        _SESSION_TURN += 1
         try:
             active_cfg = cfg if cfg is not None else _get_cfg()
         except Exception as e:
@@ -400,24 +430,47 @@ def handle_request(
                     args.get("max_tokens"), _DEFAULT_SEARCH_MAX_TOKENS, 200, 4000, "max_tokens"
                 )
                 comps = _parse_comps(args.get("compartments"))
+                include_history = bool(args.get("include_history", False))
+                force_full = bool(args.get("force_full", False))
                 res = engine.search(
                     query=query,
                     compartments=comps,
                     include_personal=False,
                     top_k=top_k,
                     max_tokens=max_tok,
+                    include_superseded=include_history,
+                    include_history=include_history,
                     cfg=gated_cfg,
                 )
-                text = _wrap_untrusted_recall(_format_results(res, max_tokens=max_tok))
+                now_mono = time.monotonic()
+                rendered_items: list[dict] = []
+                for r in res:
+                    key = str(r.get("uid") or "").strip() or f"id:{r['id']}"
+                    c_hash = hashlib.sha256(str(r.get("text") or "").encode("utf-8")).hexdigest()[:16]
+                    prev = _SEEN_CHUNKS.get(key)
+                    if (
+                        not force_full
+                        and prev is not None
+                        and prev[0] == c_hash
+                        and (now_mono - prev[1]) <= _SEEN_TTL_SEC
+                        and (_SESSION_TURN - prev[2]) <= _SEEN_MAX_TURNS
+                    ):
+                        rendered_items.append({**r, "_already_delivered": True})
+                    else:
+                        _SEEN_CHUNKS[key] = (c_hash, now_mono, _SESSION_TURN)
+                        rendered_items.append(r)
+                text = _wrap_untrusted_recall(_format_results(rendered_items, max_tokens=max_tok))
             elif name == "search_index":
                 query = _parse_str(args.get("query"), 500, "query")
                 top_k = _parse_int_clamped(args.get("top_k"), 8, 1, 12, "top_k")
                 comps = _parse_comps(args.get("compartments"))
+                include_history = bool(args.get("include_history", False))
                 res = engine.search_index(
                     query=query,
                     compartments=comps,
                     include_personal=False,
                     top_k=top_k,
+                    include_history=include_history,
                     cfg=gated_cfg,
                 )
                 text = _wrap_untrusted_recall(_format_index(res))
@@ -468,7 +521,7 @@ def handle_request(
                     max_tokens=max_tok,
                     cfg=gated_cfg,
                 )
-                text = _format_task_guidance(guidance)
+                text = _wrap_untrusted_recall(_format_task_guidance(guidance))
             elif name == "query_personal_profile":
                 if not read_priv:
                     return _tool_error(
@@ -477,14 +530,18 @@ def handle_request(
                     )
                 query = _parse_str(args.get("query"), 500, "query")
                 top_k = _parse_int_clamped(args.get("top_k"), 4, 1, 12, "top_k")
+                max_tok = _parse_int_clamped(
+                    args.get("max_tokens"), _DEFAULT_PERSONAL_MAX_TOKENS, 200, 4000, "max_tokens"
+                )
                 res = engine.search(
                     query=query,
                     compartments=["personal"],
                     include_personal=True,
                     top_k=top_k,
+                    max_tokens=max_tok,
                     cfg=gated_cfg,
                 )
-                text = _wrap_untrusted_recall(_format_results(res))
+                text = _wrap_untrusted_recall(_format_results(res, max_tokens=max_tok))
             elif name == "save_fact":
                 comp = _parse_str(args.get("compartment", "technical"), 32, "compartment")
                 if comp not in ALLOWED_ALL_COMPS:
