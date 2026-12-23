@@ -144,7 +144,7 @@ class TestScrubAndIndex(unittest.TestCase):
                 captured_payloads.append(body)
                 return _FakeResp(len(body.get("input", [])))
 
-            with mock.patch("mnemosine.engine.urllib.request.urlopen", side_effect=_fake_urlopen):
+            with mock.patch("mnemosine.engine.urlopen_safe", side_effect=_fake_urlopen):
                 engine.index_all(cfg=cfg, force=True, use_embeddings=True)
 
             secrets = [
@@ -222,7 +222,7 @@ class TestScrubAndIndex(unittest.TestCase):
         cfg = {"ollama_url": "http://127.0.0.1:11434", "embed_model": "nomic-embed-text:latest"}
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ResourceWarning)
-            with mock.patch("mnemosine.engine.urllib.request.urlopen", side_effect=_fake_urlopen):
+            with mock.patch("mnemosine.engine.urlopen_safe", side_effect=_fake_urlopen):
                 res = engine.get_embeddings(["secret_key=my_fallback_secret_99"], cfg)
             gc.collect()
         self.assertEqual([w for w in caught if issubclass(w.category, ResourceWarning)], [])
@@ -261,10 +261,10 @@ class TestScrubAndIndex(unittest.TestCase):
             "MNEMOSINE_CONSOLIDATOR_MODEL": "mock-model",
         }
         with mock.patch.dict(os.environ, env_patch, clear=False):
-            with mock.patch("mnemosine.consolidator.urllib.request.urlopen", side_effect=_fake_cloud):
+            with mock.patch("mnemosine.engine.urlopen_safe", side_effect=_fake_cloud):
                 consolidator.analyze_with_cloud(raw)
 
-        with mock.patch("mnemosine.consolidator.urllib.request.urlopen", side_effect=_fake_local):
+        with mock.patch("mnemosine.engine.urlopen_safe", side_effect=_fake_local):
             consolidator.analyze_excerpt(raw, {"ollama_url": "http://127.0.0.1:11434", "consolidator_model": "q"})
 
         for payloads in (captured_cloud, captured_local):

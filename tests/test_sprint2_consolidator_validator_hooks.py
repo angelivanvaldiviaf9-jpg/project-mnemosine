@@ -137,7 +137,7 @@ class TestSprint2ConsolidatorValidatorHooks(unittest.TestCase):
                 "MNEMOSINE_CONSOLIDATOR_API_URL": "https://api.example.com/v1/chat",
                 "MNEMOSINE_CONSOLIDATOR_MODEL": "test-model",
             },
-        ), mock.patch("urllib.request.urlopen", side_effect=_fake_open):
+        ), mock.patch("mnemosine.engine.urlopen_safe", side_effect=_fake_open):
             res = consolidator.analyze_with_cloud("<UNTRUSTED_TRANSCRIPT_DATA>hi</UNTRUSTED_TRANSCRIPT_DATA>", retries=3, backoff_base=0.01)
             self.assertEqual(calls["n"], 2)
             self.assertEqual(res["new_facts"], [])
@@ -151,7 +151,7 @@ class TestSprint2ConsolidatorValidatorHooks(unittest.TestCase):
                 "MNEMOSINE_CONSOLIDATOR_API_URL": "https://api.example.com/v1/chat",
                 "MNEMOSINE_CONSOLIDATOR_MODEL": "test-model",
             },
-        ), mock.patch("urllib.request.urlopen", side_effect=_fake_null):
+        ), mock.patch("mnemosine.engine.urlopen_safe", side_effect=_fake_null):
             with self.assertRaises(ValueError):
                 consolidator.analyze_with_cloud("hi", retries=1)
 
