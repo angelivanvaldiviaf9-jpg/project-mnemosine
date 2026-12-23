@@ -57,11 +57,11 @@ CONSOLIDATOR_SYSTEM_PROMPT = (
 )
 
 
-_UNTRUSTED_TAG_RE = re.compile(r"</?\s*UNTRUSTED_TRANSCRIPT_DATA\s*>", re.I)
+_UNTRUSTED_TAG_RE = re.compile(r"</?\s*UNTRUSTED_TRANSCRIPT_DATA\b[^>]*>", re.I)
 
 
 def wrap_untrusted_data(text: str, max_chars: int = 5800) -> str:
-    cleaned, _ = engine.scrub_secrets(text.strip())
+    cleaned, _ = engine.scrub_secrets(engine.strip_zero_width(text).strip())
     if not cleaned:
         return ""
     safe = _UNTRUSTED_TAG_RE.sub("[ESCAPED_TAG]", cleaned)
@@ -74,16 +74,28 @@ def wrap_untrusted_data(text: str, max_chars: int = 5800) -> str:
 
 def _filter_plain_text_user_lines(text: str) -> str:
     kept: list[str] = []
+    skip_block = False
     for line in text.splitlines():
         if _PLAIN_NON_USER_PREFIX_RE.match(line):
+            skip_block = True
             continue
-        kept.append(line)
+        if re.match(r"^\s*(?:user|human)\s*:", line, re.I):
+            skip_block = False
+            kept.append(line)
+            continue
+        if not line.strip() or line.strip().startswith("---"):
+            skip_block = False
+            kept.append(line)
+            continue
+        if not skip_block:
+            kept.append(line)
     return "\n".join(kept).strip()
 
 
 def extract_transcript_excerpt(path: Path, max_chars: int = 5800) -> str:
     raw_file, _ = fsio.read_text_clean(path)
     turns: list[tuple[bool, str]] = []
+    allowed_roles = {"user", "human", "user_input"}
     for raw in raw_file.splitlines():
         raw = raw.strip()
         if not raw:
@@ -98,8 +110,12 @@ def extract_transcript_excerpt(path: Path, max_chars: int = 5800) -> str:
             if obj.get("type") != "USER_INPUT" or obj.get("source") != "USER_EXPLICIT":
                 continue
         else:
-            role = str(obj.get("role") or obj.get("sender") or obj.get("type") or "").strip().lower()
-            if role not in ("user", "human"):
+            role_fields = [
+                str(obj[k]).strip().lower()
+                for k in ("role", "sender", "type")
+                if k in obj and obj[k] is not None and str(obj[k]).strip()
+            ]
+            if not role_fields or not all(rf in allowed_roles for rf in role_fields):
                 continue
 
         content = obj.get("content") or obj.get("text") or obj.get("message") or ""
@@ -318,7 +334,7 @@ def _urlopen_json_with_retry(
     last_err: Exception | None = None
     for attempt in range(attempts):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with engine.urlopen_safe(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             code = exc.code

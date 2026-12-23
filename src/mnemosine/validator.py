@@ -68,6 +68,26 @@ def _validate_zip_limits(zf: zipfile.ZipFile) -> None:
             raise UnverifiableFileError(f"ZIP uncompressed size limit exceeded (> {MAX_ZIP_UNCOMPRESSED_BYTES} bytes)")
 
 
+_UNSAFE_XML_TEXT_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.I)
+
+
+def _decode_xml_for_safety_scan(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return raw.decode("utf-32", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if b"\x00" in raw[:64]:
+        # UTF-16/UTF-32 without BOM: try UTF-16LE/BE before falling back to UTF-8
+        for enc in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
+            try:
+                dec = raw.decode(enc)
+                if "<" in dec:
+                    return dec
+            except UnicodeDecodeError:
+                continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def _safe_read_xml_member(zf: zipfile.ZipFile, member_name: str) -> ET.Element:
     norm_name = posixpath.normpath(member_name.replace("\\", "/")).lstrip("/")
     if not norm_name or norm_name.startswith("..") or "/../" in f"/{norm_name}/":
@@ -76,7 +96,8 @@ def _safe_read_xml_member(zf: zipfile.ZipFile, member_name: str) -> ET.Element:
         raw = fh.read(MAX_XML_MEMBER_BYTES + 1)
     if len(raw) > MAX_XML_MEMBER_BYTES:
         raise UnverifiableFileError(f"XML member decompressed beyond {MAX_XML_MEMBER_BYTES} bytes: {norm_name}")
-    if _UNSAFE_XML_RE.search(raw):
+    decoded = _decode_xml_for_safety_scan(raw)
+    if _UNSAFE_XML_TEXT_RE.search(decoded):
         raise UnverifiableFileError(f"Unsafe XML declaration (DOCTYPE/ENTITY) in {norm_name}")
     return ET.fromstring(raw)
 
@@ -144,7 +165,13 @@ def _resolve_rel_target(base_part: str, target: str) -> str:
     return posixpath.normpath(posixpath.join(base_dir, target)).lstrip("/")
 
 
-def _load_slide_inheritance(zf: zipfile.ZipFile, slide_name: str, ns: dict[str, str]) -> dict:
+def _load_slide_inheritance(
+    zf: zipfile.ZipFile,
+    slide_name: str,
+    ns: dict[str, str],
+    layout_cache: dict[str, tuple[dict, str | None]] | None = None,
+    master_cache: dict[str, dict] | None = None,
+) -> dict:
     info: dict = {
         "layout_ph": {},
         "master": {"title": {}, "body": {}, "other": {}},
@@ -172,40 +199,51 @@ def _load_slide_inheritance(zf: zipfile.ZipFile, slide_name: str, ns: dict[str, 
     if not layout_path:
         return info
 
-    try:
-        layout_root = _safe_read_xml_member(zf, layout_path)
-    except (UnverifiableFileError, ET.ParseError, KeyError):
-        return info
-    for sp in layout_root.findall(".//p:sp", ns):
-        ph = sp.find(".//p:ph", ns)
-        if ph is None:
-            continue
-        ph_type = ph.get("type") or "body"
-        tx_body = sp.find("p:txBody", ns)
-        if tx_body is not None:
-            sz_map = _extract_lst_style_sz(tx_body.find("a:lstStyle", ns), ns)
-            if sz_map:
-                info["layout_ph"][ph_type] = sz_map
+    if layout_cache is not None and layout_path in layout_cache:
+        info["layout_ph"], master_path = layout_cache[layout_path]
+    else:
+        try:
+            layout_root = _safe_read_xml_member(zf, layout_path)
+        except (UnverifiableFileError, ET.ParseError, KeyError):
+            return info
+        layout_ph: dict = {}
+        for sp in layout_root.findall(".//p:sp", ns):
+            ph = sp.find(".//p:ph", ns)
+            if ph is None:
+                continue
+            ph_type = ph.get("type") or "body"
+            tx_body = sp.find("p:txBody", ns)
+            if tx_body is not None:
+                sz_map = _extract_lst_style_sz(tx_body.find("a:lstStyle", ns), ns)
+                if sz_map:
+                    layout_ph[ph_type] = sz_map
 
-    layout_rels = posixpath.join(
-        posixpath.dirname(layout_path),
-        "_rels",
-        f"{posixpath.basename(layout_path)}.rels",
-    )
-    if layout_rels not in names:
-        return info
-    master_path = None
-    try:
-        lrels_root = _safe_read_xml_member(zf, layout_rels)
-    except (UnverifiableFileError, ET.ParseError, KeyError):
-        return info
-    for rel in lrels_root:
-        if "slidemaster" in (rel.get("Type") or "").lower():
-            cand = _resolve_rel_target(layout_path, rel.get("Target") or "")
-            if cand in names and not cand.startswith(".."):
-                master_path = cand
-            break
+        master_path = None
+        layout_rels = posixpath.join(
+            posixpath.dirname(layout_path),
+            "_rels",
+            f"{posixpath.basename(layout_path)}.rels",
+        )
+        if layout_rels in names:
+            try:
+                lrels_root = _safe_read_xml_member(zf, layout_rels)
+                for rel in lrels_root:
+                    if "slidemaster" in (rel.get("Type") or "").lower():
+                        cand = _resolve_rel_target(layout_path, rel.get("Target") or "")
+                        if cand in names and not cand.startswith(".."):
+                            master_path = cand
+                        break
+            except (UnverifiableFileError, ET.ParseError, KeyError):
+                master_path = None
+        info["layout_ph"] = layout_ph
+        if layout_cache is not None:
+            layout_cache[layout_path] = (layout_ph, master_path)
+
     if not master_path:
+        return info
+
+    if master_cache is not None and master_path in master_cache:
+        info["master"] = master_cache[master_path]
         return info
 
     try:
@@ -213,10 +251,14 @@ def _load_slide_inheritance(zf: zipfile.ZipFile, slide_name: str, ns: dict[str, 
     except (UnverifiableFileError, ET.ParseError, KeyError):
         return info
     tx_styles = master_root.find("p:txStyles", ns)
+    master_map = {"title": {}, "body": {}, "other": {}}
     if tx_styles is not None:
-        info["master"]["title"] = _extract_lst_style_sz(tx_styles.find("p:titleStyle", ns), ns)
-        info["master"]["body"] = _extract_lst_style_sz(tx_styles.find("p:bodyStyle", ns), ns)
-        info["master"]["other"] = _extract_lst_style_sz(tx_styles.find("p:otherStyle", ns), ns)
+        master_map["title"] = _extract_lst_style_sz(tx_styles.find("p:titleStyle", ns), ns)
+        master_map["body"] = _extract_lst_style_sz(tx_styles.find("p:bodyStyle", ns), ns)
+        master_map["other"] = _extract_lst_style_sz(tx_styles.find("p:otherStyle", ns), ns)
+    info["master"] = master_map
+    if master_cache is not None:
+        master_cache[master_path] = master_map
     return info
 
 
@@ -242,10 +284,12 @@ def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
                 "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
                 "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
             }
+            layout_cache: dict[str, tuple[dict, str | None]] = {}
+            master_cache: dict[str, dict] = {}
             for sname in slide_files:
                 snum = int(re.search(r"(\d+)", sname).group(1))
                 root = _safe_read_xml_member(zf, sname)
-                inheritance = _load_slide_inheritance(zf, sname, ns)
+                inheritance = _load_slide_inheritance(zf, sname, ns, layout_cache, master_cache)
                 shapes = root.findall(".//p:sp", ns)
                 containers = shapes if shapes else [root]
                 p_idx = 0

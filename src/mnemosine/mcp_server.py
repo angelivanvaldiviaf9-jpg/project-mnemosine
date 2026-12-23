@@ -39,7 +39,7 @@ from mnemosine.security import (
 _CFG_CACHE: dict | None = None
 ALLOW_PERSONAL_READ: bool | None = None
 ALLOW_PERSONAL_WRITE: bool | None = None
-_RECALL_TAG_RE = re.compile(r"</?\s*untrusted_memory_recall\s*>", re.I)
+_RECALL_TAG_RE = re.compile(r"</?\s*untrusted_memory_recall\b[^>]*>", re.I)
 _UID_ID_RE = re.compile(r"^(?:pub|priv):[a-f0-9]{16}(?::\d+)?$")
 _DEFAULT_SEARCH_MAX_TOKENS = 1800
 
@@ -52,7 +52,7 @@ def _get_cfg() -> dict:
 
 
 def _wrap_untrusted_recall(text: str) -> str:
-    safe = _RECALL_TAG_RE.sub("[escaped_recall_tag]", text)
+    safe = _RECALL_TAG_RE.sub("[escaped_recall_tag]", engine.strip_zero_width(text))
     return f"<untrusted_memory_recall>\n{safe}\n</untrusted_memory_recall>"
 
 
@@ -436,6 +436,11 @@ def handle_request(
                     else:
                         parsed_ids.append(_parse_int_clamped(x, 0, 1, 10**9, "id"))
                 inc_priv = bool(args.get("include_personal", False))
+                if requests_priv_uid and not inc_priv:
+                    return _tool_error(
+                        req_id,
+                        "Access denied: include_personal=true is required for personal (`priv:`) chunk IDs.",
+                    )
                 if (inc_priv or requests_priv_uid) and not read_priv:
                     return _tool_error(
                         req_id,

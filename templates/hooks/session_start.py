@@ -26,7 +26,10 @@ def _find_repo_root() -> Path:
 def _iter_bounded_lines(path: Path, max_bytes: int = MAX_SCAN_BYTES):
     read_bytes = 0
     with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
-        for line in fh:
+        while read_bytes < max_bytes:
+            line = fh.readline(min(65536, max_bytes - read_bytes))
+            if not line:
+                break
             read_bytes += len(line.encode("utf-8", errors="ignore"))
             yield line
             if read_bytes >= max_bytes:

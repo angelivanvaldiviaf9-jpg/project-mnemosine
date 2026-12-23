@@ -29,7 +29,8 @@ def _resolve_log_path() -> Path:
     env_log = os.environ.get("MNEMOSINE_HOOK_LOG", "").strip()
     if env_log:
         return Path(env_log)
-    return Path(tempfile.gettempdir()) / "mnemosine_logs" / "post_write_check.log"
+    dir_name = f"mnemosine_logs_{os.getuid()}" if hasattr(os, "getuid") else "mnemosine_logs"
+    return Path(tempfile.gettempdir()) / dir_name / "post_write_check.log"
 
 
 def main() -> None:
@@ -55,7 +56,8 @@ def main() -> None:
                         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         findings = res.get("findings", []) or []
                         status = res.get("status") or ("PASS" if res.get("ok") else "FAIL")
-                        line = f"[{ts}] {p} -> {status} ({len(findings)} findings)\n"
+                        safe_p = str(p).replace("\r", " ").replace("\n", " ")
+                        line = f"[{ts}] {safe_p} -> {status} ({len(findings)} findings)\n"
                         fsio.locked_append_text(log_path, line)
                         if not res.get("ok"):
                             sys.stderr.write(f"[post_write_check] {p.name} -> {status} ({len(findings)} findings)\n")
