@@ -23,12 +23,23 @@ _PERSONAL_SKIP_HINTS = (
     "bfi-44",
     "personal journal",
 )
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff\u00ad\u034f]")
+_PERSONAL_PATH_RE = re.compile(r"(?:^|[\s\"'`(\[/\\])personal[/\\]", re.I)
+_PRIV_UID_RE = re.compile(r"\bpriv:[a-f0-9]{16}(?::\d+)?\b", re.I)
 
 
-def _count_pending_queue(queue_path: Path | None, normalize_fn=None) -> int:
+def _count_pending_queue(
+    queue_path: Path | None,
+    *,
+    cfg: dict | None = None,
+    normalize_fn=None,
+    personal_check_fn=None,
+    fp_fn=None,
+    strip_zw_fn=None,
+) -> int:
     if not queue_path or not queue_path.exists():
         return 0
-    count = 0
+    seen_fps: set[str] = set()
     try:
         for raw_line in _iter_bounded_lines(queue_path, MAX_SCAN_BYTES):
             s = raw_line.strip()
@@ -40,19 +51,29 @@ def _count_pending_queue(queue_path: Path | None, normalize_fn=None) -> int:
                 continue
             if not isinstance(obj, dict) or obj.get("consolidated") is True:
                 continue
-            if str(obj.get("compartment") or "").strip().lower() == "personal" or bool(obj.get("is_personal")):
-                continue
-            txt = str(obj.get("text") or "").strip()
+            raw_txt = str(obj.get("text") or "")
+            txt = (strip_zw_fn(raw_txt) if strip_zw_fn else _ZERO_WIDTH_RE.sub("", raw_txt)).strip()
             if not txt:
                 continue
-            low = normalize_fn(txt) if normalize_fn else txt.lower()
-            if any(pk in low for pk in _PERSONAL_SKIP_HINTS):
-                continue
-            count += 1
+            if personal_check_fn is not None:
+                if personal_check_fn(obj, txt, cfg=cfg):
+                    continue
+            else:
+                if str(obj.get("compartment") or "").strip().lower() == "personal" or bool(obj.get("is_personal")):
+                    continue
+                low = normalize_fn(txt) if normalize_fn else txt.lower()
+                if (
+                    any(pk in low for pk in _PERSONAL_SKIP_HINTS)
+                    or _PERSONAL_PATH_RE.search(low)
+                    or _PRIV_UID_RE.search(low)
+                ):
+                    continue
+            fp = fp_fn(obj, s) if fp_fn is not None else (str(obj.get("hash") or "").strip() or s)
+            seen_fps.add(fp)
     except Exception as exc:
         sys.stderr.write(f"[session_start] Queue scan skipped (fail-soft): {type(exc).__name__}: {exc}\n")
         return 0
-    return count
+    return len(seen_fps)
 
 
 def _find_repo_root() -> Path:
@@ -88,15 +109,19 @@ def main() -> None:
     if src_dir.exists() and str(src_dir) not in sys.path:
         sys.path.insert(0, str(src_dir))
 
+    cfg: dict | None = None
     tasks_file: Path | None = None
     public_inboxes: list[Path] = []
     queue_file: Path | None = None
     queue_threshold = 8
     normalize_fn = None
+    personal_check_fn = None
+    fp_fn = None
+    strip_zw_fn = None
     config_failed = False
     try:
         from mnemosine.config import load_config
-        from mnemosine import engine as mn_engine
+        from mnemosine import consolidator as mn_consolidator, engine as mn_engine
         cfg = load_config()
         tasks_file = Path(cfg["tasks_path"])
         inbox_map = cfg.get("inbox_by_compartment") or {}
@@ -105,6 +130,9 @@ def main() -> None:
         queue_threshold = max(1, int(cfg.get("consolidation_queue_threshold", 8)))
         queue_file = mn_engine.resolve_runtime_dir(cfg) / "consolidation_queue.jsonl"
         normalize_fn = mn_engine.normalize_text
+        strip_zw_fn = mn_engine.strip_zero_width
+        personal_check_fn = mn_consolidator._is_personal_queue_entry
+        fp_fn = mn_consolidator._queue_entry_fingerprint
     except Exception as exc:
         config_failed = True
         sys.stderr.write(f"[session_start] Config load error (skipping examples fallback): {type(exc).__name__}: {exc}\n")
@@ -124,7 +152,18 @@ def main() -> None:
                     if "[historical" not in low and "[superseded" not in low:
                         inbox_count += 1
 
-    queue_count = _count_pending_queue(queue_file, normalize_fn=normalize_fn) if not config_failed else 0
+    queue_count = (
+        _count_pending_queue(
+            queue_file,
+            cfg=cfg,
+            normalize_fn=normalize_fn,
+            personal_check_fn=personal_check_fn,
+            fp_fn=fp_fn,
+            strip_zw_fn=strip_zw_fn,
+        )
+        if not config_failed
+        else 0
+    )
 
     parts = [
         "[Project Mnemosine L1] Compartments: search_memory (style, technical, academic) | query_personal_profile (physically isolated).",
@@ -144,6 +183,14 @@ def main() -> None:
         sample = ", ".join(str(n) for n in high_lines[:3])
         parts = [
             f"Open [HIGH] tasks: {len(high_lines)} (see {tasks_file.name} lines {sample})"
+            if p.startswith("Open [HIGH] tasks:")
+            else p
+            for p in parts
+        ]
+        msg = "\n".join(parts)
+    if len(msg) > MAX_L1_CHARS and high_lines:
+        parts = [
+            f"Open [HIGH] tasks: {len(high_lines)}"
             if p.startswith("Open [HIGH] tasks:")
             else p
             for p in parts
