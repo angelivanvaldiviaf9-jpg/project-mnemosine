@@ -732,11 +732,22 @@ def suite_e_mcp_consolidator_and_hooks(cfg: dict, db_path: Path, priv_db_path: P
         input=json.dumps({"toolCall": {"name": "write_file", "args": {"Path": "README.md"}}}),
         text=True, capture_output=True, encoding="utf-8", timeout=15, cwd=str(REPO_ROOT),
     )
+    with tempfile.TemporaryDirectory() as sdir:
+        stop_env = os.environ.copy()
+        stop_env["MNEMOSINE_CONFIG"] = str(tmp_cfg)
+        stop_env["MNEMOSINE_STATE_DIR"] = sdir
+        p_stop = subprocess.run(
+            [sys.executable, str(hooks_dir / "stop_session_capture.py")],
+            input=json.dumps({"conversationId": "bench-s1", "lastUserInput": "ok thanks", "terminationReason": "idle"}),
+            text=True, capture_output=True, encoding="utf-8", timeout=15, cwd=str(REPO_ROOT), env=stop_env,
+        )
+        stop_ok = p_stop.returncode == 0 and json.loads(p_stop.stdout).get("decision") == "allow"
     checks.extend(
         [
             {"case": "hook_session_start", "pass": ss_ok},
             {"case": "hook_guard_destructive", "pass": json.loads(p_allow.stdout).get("decision") == "allow" and json.loads(p_ask.stdout).get("decision") == "ask"},
             {"case": "hook_post_write_check", "pass": p_post.returncode == 0 and json.loads(p_post.stdout) == {}},
+            {"case": "hook_stop_session_capture", "pass": stop_ok},
         ]
     )
 
