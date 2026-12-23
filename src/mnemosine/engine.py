@@ -722,7 +722,7 @@ def chunk_jsonl(content: str, base_line: int = 1) -> list[dict]:
     return chunks
 
 
-def list_source_files(cfg: dict) -> list[tuple[Path, str, str]]:
+def list_source_files(cfg: dict, include_personal: bool = True) -> list[tuple[Path, str, str]]:
     mem_dir: Path = cfg["memory_dir"]
     ws_root: Path = cfg["workspace_root"]
     candidates: list[tuple[Path, str, str]] = []
@@ -730,23 +730,53 @@ def list_source_files(cfg: dict) -> list[tuple[Path, str, str]]:
         return candidates
     mem_resolved = mem_dir.resolve()
     ws_resolved = ws_root.resolve()
-    for fp in sorted(mem_dir.rglob("*")):
-        if not fp.is_file() or fp.suffix.lower() not in (".md", ".jsonl", ".txt"):
-            continue
-        try:
-            fp_resolved = fp.resolve()
-        except OSError:
-            continue
-        if not fp_resolved.is_relative_to(mem_resolved):
-            continue
-        rel_mem_raw = fp.relative_to(mem_dir).as_posix()
-        rel_mem_res = fp_resolved.relative_to(mem_resolved).as_posix()
-        comp = classify_compartment(rel_mem_res, cfg)
-        comp_raw = classify_compartment(rel_mem_raw, cfg)
-        if comp is None or comp_raw != comp:
-            continue
-        rel_ws = fp_resolved.relative_to(ws_resolved).as_posix() if fp_resolved.is_relative_to(ws_resolved) else rel_mem_res
-        candidates.append((fp_resolved, rel_ws, comp))
+    comp_map = cfg.get("compartments") or _DEFAULT_COMPARTMENTS
+    personal_dirs = {"personal"}
+    for raw_pat in comp_map.get("personal", []):
+        pat = str(raw_pat).replace("\\", "/").strip().lower()
+        if pat.endswith("/") and pat.strip("/"):
+            personal_dirs.add(pat.strip("/").split("/")[0])
+
+    for root_str, dirnames, filenames in os.walk(mem_dir, topdown=True):
+        root_path = Path(root_str)
+        is_mem_root = root_path == mem_dir
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            d_low = d.lower()
+            if d_low in _EXCLUDED_DIR_PARTS:
+                continue
+            if not include_personal and (d_low == "personal" or (is_mem_root and d_low in personal_dirs)):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            if Path(fname).suffix.lower() not in (".md", ".jsonl", ".txt"):
+                continue
+            fp = root_path / fname
+            rel_mem_raw = fp.relative_to(mem_dir).as_posix()
+            comp_raw = classify_compartment(rel_mem_raw, cfg)
+            if comp_raw is None:
+                continue
+            if not include_personal and comp_raw == "personal":
+                continue
+            if not fp.is_file():
+                continue
+            try:
+                fp_resolved = fp.resolve()
+            except OSError:
+                continue
+            if not fp_resolved.is_relative_to(mem_resolved):
+                continue
+            rel_mem_res = fp_resolved.relative_to(mem_resolved).as_posix()
+            comp = classify_compartment(rel_mem_res, cfg)
+            if comp is None or comp_raw != comp:
+                continue
+            if not include_personal and comp == "personal":
+                continue
+            rel_ws = fp_resolved.relative_to(ws_resolved).as_posix() if fp_resolved.is_relative_to(ws_resolved) else rel_mem_res
+            candidates.append((fp_resolved, rel_ws, comp))
+    candidates.sort(key=lambda item: item[1])
     return candidates
 
 
@@ -1412,6 +1442,124 @@ def _search_conn(
             }
         )
     return results
+
+
+def _sync_dirty_files_if_needed(
+    db_path: Path,
+    is_personal: bool,
+    cfg: dict,
+    *,
+    use_embeddings: bool = False,
+    cooldown_sec: float | None = None,
+) -> dict:
+    """Lightweight mtime_ns+size dirty-check with cooldown and fail-soft read safety."""
+    if is_personal and not bool(cfg.get("allow_personal_read", False)):
+        return {"synced": 0, "removed": 0}
+    mem_dir = Path(cfg["memory_dir"])
+    if not db_path.exists() or not mem_dir.exists():
+        return {"synced": 0, "removed": 0}
+
+    eff_cd = DIRTY_CHECK_COOLDOWN_SEC if cooldown_sec is None else float(cooldown_sec)
+    cache_key = (str(db_path.resolve()), bool(is_personal))
+    now_mono = time.monotonic()
+    last_check = _DIRTY_CHECK_CACHE.get(cache_key)
+    if eff_cd > 0 and last_check is not None and (now_mono - last_check) < eff_cd:
+        return {"synced": 0, "removed": 0, "cooldown_hit": True}
+
+    all_cands = list_source_files(cfg, include_personal=is_personal)
+    candidates = (
+        [(fp, rel, comp) for fp, rel, comp in all_cands if comp == "personal"]
+        if is_personal
+        else [(fp, rel, comp) for fp, rel, comp in all_cands if comp != "personal"]
+    )
+    where_clause = "compartment = 'personal'" if is_personal else "compartment != 'personal'"
+
+    try:
+        conn_ro = connect_db_readonly(db_path)
+        try:
+            fcols = {r["name"] for r in conn_ro.execute("PRAGMA table_info(files)").fetchall()}
+            has_v3 = {"mtime_ns", "size"}.issubset(fcols)
+            if has_v3:
+                rows = conn_ro.execute(
+                    f"SELECT path, mtime, mtime_ns, size FROM files WHERE {where_clause}"
+                ).fetchall()
+                db_meta = {
+                    str(r["path"]): (float(r["mtime"] or 0.0), int(r["mtime_ns"] or 0), int(r["size"] or 0))
+                    for r in rows
+                }
+            else:
+                rows = conn_ro.execute(
+                    f"SELECT path, mtime FROM files WHERE {where_clause}"
+                ).fetchall()
+                db_meta = {str(r["path"]): (float(r["mtime"] or 0.0), 0, -1) for r in rows}
+        finally:
+            conn_ro.close()
+    except sqlite3.DatabaseError as exc:
+        if _is_corruption_error(exc):
+            return {"synced": 0, "removed": 0}
+        sys.stderr.write(f"[mnemosine] Dirty-check skipped ({db_path.name}): {exc}\n")
+        _DIRTY_CHECK_CACHE[cache_key] = now_mono
+        return {"synced": 0, "removed": 0}
+
+    modified_or_new: list[tuple[Path, str, str]] = []
+    active_paths: set[str] = set()
+    for fp, rel, comp in candidates:
+        active_paths.add(rel)
+        try:
+            st = fp.stat()
+        except OSError:
+            continue
+        meta = db_meta.get(rel)
+        if meta is None:
+            modified_or_new.append((fp, rel, comp))
+            continue
+        db_mtime, db_mtime_ns, db_size = meta
+        if db_size != st.st_size:
+            modified_or_new.append((fp, rel, comp))
+        elif db_mtime_ns > 0 and st.st_mtime_ns != db_mtime_ns:
+            modified_or_new.append((fp, rel, comp))
+        elif db_mtime_ns == 0 and abs(st.st_mtime - db_mtime) > 1e-3:
+            modified_or_new.append((fp, rel, comp))
+
+    deleted = set(db_meta.keys()) - active_paths
+    if not modified_or_new and not deleted:
+        _DIRTY_CHECK_CACHE[cache_key] = now_mono
+        return {"synced": 0, "removed": 0}
+
+    synced_count = 0
+    removed_count = 0
+    try:
+        conn_w = connect_db(db_path)
+        try:
+            if deleted:
+                try:
+                    safe_removed = _check_purge_guard(conn_w, candidates, is_personal, prune=False)
+                except RuntimeError as pg_exc:
+                    sys.stderr.write(f"[mnemosine] Dirty-check purge skipped: {pg_exc}\n")
+                    safe_removed = set()
+                if safe_removed:
+                    with write_tx(conn_w):
+                        for r_del in safe_removed:
+                            conn_w.execute("DELETE FROM chunks WHERE path = ?", (r_del,))
+                            conn_w.execute("DELETE FROM files WHERE path = ?", (r_del,))
+                    removed_count = len(safe_removed)
+            for fp, rel, comp in modified_or_new:
+                with fsio.file_lock(fp):
+                    changed, _ = index_file(conn_w, fp, rel, comp, cfg, force=False, use_embeddings=use_embeddings)
+                if changed:
+                    synced_count += 1
+            if modified_or_new or removed_count:
+                with write_tx(conn_w):
+                    _apply_supersedes(conn_w)
+        finally:
+            conn_w.close()
+    except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError, PermissionError) as exc:
+        sys.stderr.write(f"[mnemosine] Dirty-check fail-soft ({db_path.name}): {exc}\n")
+        _DIRTY_CHECK_CACHE[cache_key] = now_mono
+        return {"synced": synced_count, "removed": removed_count, "fail_soft": True}
+
+    _DIRTY_CHECK_CACHE[cache_key] = time.monotonic()
+    return {"synced": synced_count, "removed": removed_count}
 
 
 def _record_usage(items: list[dict], db_path: Path, personal_db_path: Path) -> None:
