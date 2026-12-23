@@ -59,6 +59,14 @@ def main() -> None:
                         safe_p = str(p).replace("\r", " ").replace("\n", " ")
                         line = f"[{ts}] {safe_p} -> {status} ({len(findings)} findings)\n"
                         fsio.locked_append_text(log_path, line)
+                        if not res.get("error") and os.environ.get("MNEMOSINE_NO_HOOK_STATE") != "1":
+                            try:
+                                from mnemosine import engine
+                                from mnemosine.config import load_config
+
+                                engine.apply_recent_l5_feedback(ok=bool(res.get("ok")), cfg=load_config())
+                            except Exception as l5_exc:
+                                sys.stderr.write(f"[post_write_check] L5 feedback skipped: {l5_exc}\n")
                         if not res.get("ok"):
                             sys.stderr.write(f"[post_write_check] {p.name} -> {status} ({len(findings)} findings)\n")
                             summary = [f"[Mnemosine PostToolUse] {p.name}: {status} ({len(findings)} findings)"]

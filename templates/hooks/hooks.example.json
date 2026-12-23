@@ -35,5 +35,14 @@
         ]
       }
     ]
+  },
+  "mnemosine-stop-capture": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python ./hooks/stop_session_capture.py",
+        "timeout": 15
+      }
+    ]
   }
 }

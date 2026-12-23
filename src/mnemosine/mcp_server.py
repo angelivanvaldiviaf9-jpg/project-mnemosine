@@ -78,8 +78,8 @@ MCP_TOOLS = [
     {
         "name": "search_memory",
         "description": (
-            "Search lossless raw chunks in Project Mnemosine using SQLite FTS5. "
-            "Searches only `style`, `technical`, and `academic` compartments; never opens or exposes the isolated `personal` DB."
+            "Retrieve lossless chunks from SQLite FTS5 (`style`, `technical`, `academic` only). "
+            "Prefer calling `search_index` first to save tokens, then `get_details`; never opens the isolated `personal` DB."
         ),
         "inputSchema": {
             "type": "object",
@@ -101,9 +101,8 @@ MCP_TOOLS = [
     {
         "name": "search_index",
         "description": (
-            "Step 1 (Progressive Disclosure): search memory and return only compact index entries "
-            "(id, compartment, score, path, lines, scope, short preview) to save tokens before fetching details. "
-            "Searches only public compartments (`style`, `technical`, `academic`)."
+            "Call FIRST (Step 1 Progressive Disclosure) before `search_memory`: return compact index entries "
+            "(id, uid, compartment, score, path, lines, scope, preview) for public compartments (`style`, `technical`, `academic`)."
         ),
         "inputSchema": {
             "type": "object",
@@ -142,8 +141,8 @@ MCP_TOOLS = [
     {
         "name": "get_task_guidance",
         "description": (
-            "Active Layer 5 feedback: retrieve the most relevant [REJECTED -> APPROVED] DPO pairs "
-            "and atomic antibodies for a specific task within a bounded token budget."
+            "Call BEFORE drafting documents, slides, or code: fetch active [REJECTED -> APPROVED] DPO pairs "
+            "and atomic antibodies for the task within a bounded token budget (records IDs for automatic L5 feedback)."
         ),
         "inputSchema": {
             "type": "object",
@@ -179,8 +178,8 @@ MCP_TOOLS = [
     {
         "name": "save_fact",
         "description": (
-            "Append a new observation, decision, or antibody into its compartment inbox with secret scrubbing "
-            "and scope (`one_off`, `recurring`, `global_rule`, `contextual_exception`). "
+            "Call AFTER user corrections or verified decisions: append an observation, decision, or antibody "
+            "with secret scrubbing and scope (`one_off`, `recurring`, `global_rule`, `contextual_exception`). "
             "Writing to `personal` requires MNEMOSINE_ALLOW_PERSONAL_WRITE=1 or --allow-personal-write."
         ),
         "inputSchema": {
@@ -190,6 +189,7 @@ MCP_TOOLS = [
                 "project": {"type": "string"},
                 "type": {"type": "string", "enum": ["fact", "preference", "decision", "antibody", "quote"]},
                 "content": {"type": "string"},
+                "rule": {"type": "string", "description": "Optional verifiable rule when type='antibody' (max 400 chars)."},
                 "validity": {"type": "string", "enum": list(ALLOWED_VALIDITY), "default": "active"},
                 "scope": {
                     "type": "string",
@@ -218,8 +218,8 @@ MCP_TOOLS = [
     {
         "name": "save_episode",
         "description": (
-            "Record a 5-field technical Episodic Card (Problem, Discarded and why, Decision, Evidence, Status) "
-            "into episodes_path and reindex into the public SQLite DB."
+            "Call when closing a technical milestone or bugfix: record a 5-field Episodic Card "
+            "(Problem, Discarded and why, Decision, Evidence, Status) into episodes_path and reindex."
         ),
         "inputSchema": {
             "type": "object",
@@ -563,6 +563,7 @@ def handle_request(
                 if scope not in ALLOWED_SCOPES:
                     raise ValidationError("Disallowed scope")
                 supersedes = _parse_str(args.get("supersedes"), 120, "supersedes", required=False)
+                rule = _parse_str(args.get("rule"), 400, "rule", required=False)
                 res = engine.save_fact(
                     compartment=comp,
                     project=project,
@@ -571,6 +572,7 @@ def handle_request(
                     validity=validity,
                     scope=scope,
                     supersedes=supersedes,
+                    rule=rule,
                     cfg=gated_cfg,
                 )
                 text = json.dumps(res, ensure_ascii=False)
