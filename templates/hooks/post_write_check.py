@@ -1,7 +1,9 @@
-"""Portable PostToolUse hook: runs deterministic validation on supported outputs."""
+"""Portable PostToolUse hook: runs deterministic validation and surfaces actionable feedback."""
 
 import json
+import os
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -9,6 +11,10 @@ if hasattr(sys.stdin, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+SUPPORTED_EXTS = (".java", ".pptx", ".docx", ".md", ".txt")
 
 
 def _find_src_dir() -> Path | None:
@@ -19,30 +25,50 @@ def _find_src_dir() -> Path | None:
     return None
 
 
+def _resolve_log_path() -> Path:
+    env_log = os.environ.get("MNEMOSINE_HOOK_LOG", "").strip()
+    if env_log:
+        return Path(env_log)
+    return Path(tempfile.gettempdir()) / "mnemosine_logs" / "post_write_check.log"
+
+
 def main() -> None:
+    out_obj: dict = {}
     try:
         raw = sys.stdin.read()
         if raw.strip():
             payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise ValueError("Hook payload must be a JSON object.")
             args = (payload.get("toolCall") or {}).get("args", {}) or {}
             path_str = str(args.get("Path", args.get("TargetFile", "")))
             if path_str:
                 p = Path(path_str)
-                if p.suffix.lower() in (".java", ".pptx", ".docx") and p.exists():
+                if p.suffix.lower() in SUPPORTED_EXTS and p.exists():
                     src_dir = _find_src_dir()
                     if src_dir is not None:
                         if str(src_dir) not in sys.path:
                             sys.path.insert(0, str(src_dir))
-                        from mnemosine import validator
+                        from mnemosine import fsio, validator
                         res = validator.validate_file(str(p))
-                        log_path = src_dir.parent / "post_write_check.log"
+                        log_path = _resolve_log_path()
                         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        status = "PASS" if res.get("ok") else f"FAIL ({len(res.get('findings', []))} findings)"
-                        log_path.write_text(f"[{ts}] {p} -> {status}\n", encoding="utf-8")
-    except Exception:
-        pass
+                        findings = res.get("findings", []) or []
+                        status = res.get("status") or ("PASS" if res.get("ok") else "FAIL")
+                        line = f"[{ts}] {p} -> {status} ({len(findings)} findings)\n"
+                        fsio.locked_append_text(log_path, line)
+                        if not res.get("ok"):
+                            sys.stderr.write(f"[post_write_check] {p.name} -> {status} ({len(findings)} findings)\n")
+                            summary = [f"[Mnemosine PostToolUse] {p.name}: {status} ({len(findings)} findings)"]
+                            if res.get("error"):
+                                summary.append(f"- Error: {str(res['error'])[:140]}")
+                            for item in findings[:3]:
+                                summary.append(f"- {item.get('location', '?')}: {item.get('rule', 'violation')}")
+                            out_obj = {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(summary)}}]}
+    except Exception as exc:
+        sys.stderr.write(f"[post_write_check] Error: {type(exc).__name__}: {exc}\n")
 
-    sys.stdout.write("{}\n")
+    sys.stdout.write(json.dumps(out_obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
 

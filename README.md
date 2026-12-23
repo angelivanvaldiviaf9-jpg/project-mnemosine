@@ -2,7 +2,7 @@
 
 [Leer en Español](./README.es.md)
 
-**A 5-layer evolving memory harness for AI coding agents (`v0.3.0`): pure Python stdlib, physically isolated SQLite FTS5 databases with prefix matching and forgetting-curve decay, 2-step progressive disclosure, atomic Layer 5 task guidance, episodic cards, drift detection, fail-closed 8-tool MCP server, and Style Compliance Validator.**
+**A 5-layer evolving memory harness for AI coding agents (`v0.3.1`): pure Python stdlib, physically isolated SQLite FTS5 databases (`user_version=2`) with stable `chunk_uid` namespaces, forgetting-curve decay, incremental append indexing, 2-step progressive disclosure, atomic Layer 5 task guidance, episodic cards, drift detection, fail-closed 8-tool MCP server, and Style Compliance Validator.**
 
 Named after *57 Mnemosyne* (asteroid and Titaness of memory), **Project Mnemosine** is designed as a core star inside a modular **Constellation** of developer agent tools. Instead of stuffing bloated prompts into every chat or letting models overwrite sensitive context, Mnemosine keeps raw knowledge lossless, retrieves only what the current turn needs, and prevents regressions across generations.
 
@@ -33,7 +33,7 @@ flowchart TD
 ### Layer Breakdown
 - **L1 (Lightweight Router):** Keeps startup context small while routing agents to exact compartments, operational cognitive preferences (`cognitive-profile.md`), and progressive skills.
 - **L2 (Lossless Hybrid Engine):** Indexes Markdown (including atomic row-by-row `antibodies.md` splitting) and JSONL by section headers with SHA-256 incremental updates, exact per-chunk line ranges, and 4 memory scopes (`one_off`, `recurring`, `global_rule`, `contextual_exception`). Runs pure `SQLite FTS5` with prefix wildcard `*` matching (`len >= 4`), `one_off` half-life forgetting decay, active reuse reinforcement, `max_per_file=2` deduplication, and `search_index` -> `get_details` 2-step progressive disclosure, while physically isolating `personal` in `mnemosine_personal.db` and scrubbing secrets on every write.
-- **L3 (Style Compliance Validator & Hooks):** Enforces deterministic rules via zero-dependency validators (`.docx` body + headers/footers, `.pptx` font size `>= 16 pt`, `.java` Allman braces ignoring `/* ... */` multiline comments, style blacklists) and runtime lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse`).
+- **L3 (Style Compliance Validator & Hooks):** Enforces deterministic rules via zero-dependency validators (`.docx` body + headers/footers, `.pptx` font size `>= 16 pt` with layout/master inheritance, `.java` Allman braces ignoring `/* ... */` multiline comments, OOXML/ZIP bomb & XXE checks returning `UNVERIFIABLE` on invalid packages) and runtime lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse` with actionable feedback).
 - **L4 (Cloud-First Consolidator & Decay):** Strictly filters user turns (`user`/`human` only, never assistant/tool messages), wraps text in `<UNTRUSTED_TRANSCRIPT_DATA>` delimiters, validates strict JSON schemas, routes accepted entries to compartment inboxes via `--extract-only` / `--apply-json`, and runs `--decay` / `--days 60` to archive expired `one_off` entries and flag repeated patterns for promotion.
 - **L5 (Evolutionary Loop & Episodic Cards):** Converts real mistakes into atomic row-level **antibodies**, accumulates `[rejected -> approved]` pairs in `dpo_dataset.jsonl`, injects bounded task-specific rules via `get_task_guidance` (weighted by feedback utility `[0.3, 2.0]`), records 5-field technical **Episodic Cards**, audits stale paths with `drift_scan`, and gates changes with `benchmark.py` (`Gen 3`).
 
@@ -59,7 +59,7 @@ Both read and write paths enforce physical separation:
 
 ### Requirements
 - **Python 3.10+** (zero `pip` dependencies; standard library only)
-- **Optional:** Cloud OpenAI-compatible endpoint (via `MNEMOSINE_CONSOLIDATOR_API_URL` / `MNEMOSINE_CONSOLIDATOR_MODEL`) or local Ollama if opted in explicitly
+- **Optional:** Cloud OpenAI-compatible HTTPS endpoint (via `MNEMOSINE_CONSOLIDATOR_API_URL` / `MNEMOSINE_CONSOLIDATOR_MODEL`) or local loopback Ollama (`http://127.0.0.1:11434`) for optional embeddings/consolidation when opted in explicitly
 
 ### 1. Clone and Run the Benchmark
 ```bash
@@ -117,9 +117,9 @@ Copy `templates/hooks/hooks.example.json` and `templates/hooks/*.py` into `.agen
 
 ---
 
-## Verified Benchmark Results (`Gen 3 / V4.3`)
+## Verified Benchmark & Test Results (`v0.3.1` / `Gen 3`)
 
-Measured in isolated temporary directories on `examples/` with Python 3.14 + pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`):
+Run `python -m unittest discover -s tests -v` for unit, security, concurrency, recovery, and hook regression suites (also run in CI on Ubuntu and Windows via `.github/workflows/ci.yml`). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`):
 
 | Suite | Scope | Result |
 |---|---|---|

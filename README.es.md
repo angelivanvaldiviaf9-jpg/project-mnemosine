@@ -2,7 +2,7 @@
 
 [Read in English](./README.md)
 
-**Harness evolutivo de memoria en 5 capas para agentes de codigo IA (`v0.3.0`): Python stdlib puro, bases SQLite FTS5 aisladas fisicamente con busqueda por prefijo y curva de olvido, divulgacion progresiva en 2 pasos, guia L5 atomica, cartas episodicas, detector de drift, servidor MCP de 8 herramientas fail-closed y Style Compliance Validator.**
+**Harness evolutivo de memoria en 5 capas para agentes de código IA (`v0.3.1`): Python stdlib puro, bases SQLite FTS5 aisladas físicamente (`user_version=2`) con namespaces estables `chunk_uid`, curva de olvido, indexación incremental en appends, divulgación progresiva en 2 pasos, guía L5 atómica, cartas episódicas, detector de drift, servidor MCP de 8 herramientas fail-closed y Style Compliance Validator.**
 
 Nombrado en honor a *57 Mnemosyne* (asteroide y titanide de la memoria), **Project Mnemosine** funciona como una estrella central dentro de una **Constelacion** modular de herramientas para agentes. En lugar de inflar prompts en cada sesion o dejar que los modelos mezclen datos sensibles, Mnemosine conserva la memoria integra sin perdida, recupera solo los fragmentos exactos que ocupa el turno actual y evita regresiones entre generaciones.
 
@@ -32,7 +32,7 @@ flowchart TD
 
 - **L1 (Router Ligero):** Mantiene el arranque liviano mientras dirige al agente hacia los compartimentos, perfil cognitivo operativo (`cognitive-profile.md`) y skills adecuadas.
 - **L2 (Motor Hibrido):** Indexa Markdown (con particion atomica fila por fila en `antibodies.md`) y JSONL por encabezados con SHA-256 incremental, rangos exactos de linea y 4 alcances (`one_off`, `recurring`, `global_rule`, `contextual_exception`). Usa `SQLite FTS5` con prefijo `*` (`len >= 4`), curva de olvido para notas `one_off`, refuerzo por uso, deduplicacion `max_per_file=2` y divulgacion progresiva `search_index` -> `get_details`, separando fisicamente `personal` en `mnemosine_personal.db` con redaccion de secretos al escribir.
-- **L3 (Style Compliance Validator y Hooks):** Valida entregables sin dependencias externas (`.docx` cuerpo + encabezados/pies, `.pptx` con cuerpo `>= 16 pt`, `.java` Allman estricto ignorando comentarios multilinea `/* ... */` y listas de estilo) junto con hooks reales (`SessionStart`, `PreToolUse`, `PostToolUse`).
+- **L3 (Style Compliance Validator y Hooks):** Valida entregables sin dependencias externas (`.docx` cuerpo + encabezados/pies, `.pptx` con cuerpo `>= 16 pt` y resolución de herencia en layout/master, `.java` Allman estricto ignorando comentarios multilínea `/* ... */`, límites anti zip-bomb y XML seguro con estado `UNVERIFIABLE`) junto con hooks de ciclo de vida (`SessionStart`, `PreToolUse`, `PostToolUse` con retroalimentación visible).
 - **L4 (Consolidador Cloud-First y Decay):** Filtra unicamente turnos del usuario (`user`/`human`, nunca asistente o tools), envuelve los datos en `<UNTRUSTED_TRANSCRIPT_DATA>`, valida esquema JSON estricto, enruta hacia el inbox de cada compartimento mediante `--extract-only` / `--apply-json` y ejecuta `--decay` / `--days 60` para marcar entradas vencidas como `[historical]` y detectar patrones repetidos.
 - **L5 (Evolucion Generacional y Cartas Episodicas):** Convierte fallos reales en **anticuerpos** atomicos por fila, acumula pares `[rechazado -> aprobado]` en `dpo_dataset.jsonl`, inyecta guias activas con `get_task_guidance` ponderadas por utilidad (`[0.3, 2.0]`), registra **Episodic Cards** de 5 campos, detecta rutas rotas con `drift_scan` y valida cada cambio con `benchmark.py` (`Gen 3`).
 
@@ -58,7 +58,7 @@ El aislamiento se cumple tanto al leer como al escribir:
 
 ### Requisitos
 - **Python 3.10+** (cero dependencias de `pip`, solo biblioteca estandar)
-- **Opcional:** Endpoint en nube OpenAI-compatible (`MNEMOSINE_CONSOLIDATOR_API_URL` / `MNEMOSINE_CONSOLIDATOR_MODEL`) u Ollama local si se habilita manualmente
+- **Opcional:** Endpoint HTTPS en nube OpenAI-compatible (`MNEMOSINE_CONSOLIDATOR_API_URL` / `MNEMOSINE_CONSOLIDATOR_MODEL`) u Ollama local en loopback (`http://127.0.0.1:11434`) para embeddings/consolidación opcional cuando se habilita explícitamente
 
 ### 1. Clonar y correr el benchmark
 ```bash
@@ -112,9 +112,9 @@ Herramientas expuestas (`8`): `search_memory`, `search_index`, `get_details`, `g
 
 ---
 
-## Resultados Verificados del Benchmark (`Gen 3 / V4.3`)
+## Resultados Verificados de Benchmark y Pruebas (`v0.3.1` / `Gen 3`)
 
-Ejecutado en directorios temporales aislados sobre `examples/` con Python 3.14 + SQLite FTS5 puro (`9` archivos, `36` chunks entre `academic`, `style`, `technical` y `personal` aislado):
+Ejecuta `python -m unittest discover -s tests -v` para las pruebas unitarias, de seguridad, concurrencia, recuperación y hooks (también en CI en Ubuntu y Windows mediante `.github/workflows/ci.yml`). Benchmark ejecutado en directorios temporales aislados sobre `examples/` con SQLite FTS5 puro (`9` archivos, `36` chunks entre `academic`, `style`, `technical` y `personal` aislado):
 
 | Suite | Que evalua | Resultado |
 |---|---|---|
