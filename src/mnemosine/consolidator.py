@@ -464,6 +464,7 @@ def append_to_inbox(
     reindex: bool = True,
     promote_l5: bool = False,
     initial_utility: float = 0.85,
+    session_id: str = "",
 ) -> dict:
     validated = validate_consolidation_output(result, allow_personal=allow_personal)
     by_comp: dict[str, list[str]] = {}
@@ -490,6 +491,10 @@ def append_to_inbox(
     )[:80] or "cloud-model"
     use_emb = bool(cfg.get("use_embeddings", False))
     targets: list[tuple[str, Path, str, str, int]] = []
+    safe_sid = engine.sanitize_free_text(
+        session_id, single_line=True, escape_pipes=True, escape_brackets=True, neutralize_meta=True
+    )[:64] if session_id else ""
+    sid_part = f" | session: {safe_sid}" if safe_sid else ""
     for comp, lines in by_comp.items():
         if not lines:
             continue
@@ -499,7 +504,7 @@ def append_to_inbox(
             f"# Staging Inbox ({comp})\n"
             "> Extracted under strict schema; requires review before promotion.\n\n"
         )
-        block = [f"## [{ts}] Consolidation ({safe_source} | status: pending | confidence: observed_1x)", *lines, ""]
+        block = [f"## [{ts}] Consolidation ({safe_source}{sid_part} | status: pending | confidence: observed_1x)", *lines, ""]
         targets.append((comp, dest, "\n".join(block) + "\n", header, len(lines)))
 
     if reindex and targets:
@@ -676,6 +681,8 @@ def run_decay_and_promotion(
 
     hdr_re = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?\]")
     consol_src_re = re.compile(r"Consolidation\s*\(([^|)]+)", re.I)
+    session_tag_re = re.compile(r"\bsession\s*:\s*([^|)\]]+)", re.I)
+    generic_sources = {"cloud-model", "cli-text", "transcript.jsonl", "transcript_full.jsonl"}
     for comp, inbox_path in inboxes:
         try:
             engine._validate_write_dest(inbox_path, comp, cfg, public_only=True)
@@ -723,12 +730,20 @@ def run_decay_and_promotion(
                 return m_bsc.group(1).lower() if m_bsc else default_scope
 
             def _session_key_from_header(hdr_line: str, ts_val: str) -> str:
+                day_str = ts_val[:10] if len(ts_val) >= 10 else today.strftime("%Y-%m-%d")
+                m_sid = session_tag_re.search(hdr_line)
+                if m_sid:
+                    sid_tok = engine.normalize_text(m_sid.group(1)).strip()
+                    if sid_tok:
+                        return f"sess:{sid_tok}"
                 m_src = consol_src_re.search(hdr_line)
                 if m_src:
                     src_tok = engine.normalize_text(m_src.group(1)).strip()
+                    if src_tok in generic_sources:
+                        return f"consol:{src_tok}:{day_str}"
                     if src_tok:
                         return f"consol:{src_tok}"
-                return f"{inbox_path.name}:{ts_val or hdr_line.strip()}"
+                return f"manual:{inbox_path.name}:{day_str}"
 
             def _record_occ(bullet_line: str, session_key: str) -> None:
                 raw_bullet = bullet_line.strip()[2:].strip()
@@ -930,6 +945,7 @@ def main() -> None:
     parser.add_argument("--extract-only", action="store_true", help="Print system_prompt + delimited excerpt for a cloud LLM")
     parser.add_argument("--apply-json", help="Inline JSON or path to .json file produced by a cloud LLM")
     parser.add_argument("--source", default="cloud-model", help="Source label when using --apply-json")
+    parser.add_argument("--session-id", default="", help="Explicit session ID recorded in Consolidation header for distinct_sessions tracking")
     parser.add_argument("--allow-personal", action="store_true", help="Allow routing personal items into personal/inbox.md")
     parser.add_argument("--legacy-ollama", action="store_true", help="Explicitly opt into local Ollama chat endpoint")
     parser.add_argument("--decay", action="store_true", help="Run expiry decay and promotion detection on public inboxes")
@@ -971,6 +987,7 @@ def main() -> None:
                 cfg,
                 allow_personal=args.allow_personal,
                 promote_l5=args.promote_l5,
+                session_id=args.session_id,
             )
         print(json.dumps({"validated": validated, "write": write_summary}, ensure_ascii=False, indent=2))
         return
@@ -980,7 +997,10 @@ def main() -> None:
         delimited = wrap_untrusted_data(args.text)
     elif args.file:
         p = Path(args.file)
-        source_name = p.name
+        if p.name.lower() in ("transcript.jsonl", "transcript_full.jsonl") and len(p.parts) >= 4:
+            source_name = f"sess-{p.parts[-4][:12]}"
+        else:
+            source_name = p.name
         if p.suffix.lower() == ".jsonl":
             delimited = extract_transcript_excerpt(p)
         else:
@@ -1023,6 +1043,7 @@ def main() -> None:
             cfg,
             allow_personal=args.allow_personal,
             promote_l5=args.promote_l5,
+            session_id=args.session_id,
         )
     print(json.dumps({"source": source_name, "write": write_summary, "result": validated}, ensure_ascii=False, indent=2))
 

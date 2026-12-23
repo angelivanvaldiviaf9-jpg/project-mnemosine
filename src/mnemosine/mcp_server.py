@@ -47,15 +47,29 @@ _DEFAULT_SEARCH_MAX_TOKENS = 1800
 _DEFAULT_PERSONAL_MAX_TOKENS = 1500
 _SEEN_TTL_SEC = 1800.0
 _SEEN_MAX_TURNS = 25
+_SEEN_MAX_ENTRIES = 512
 _SEEN_CHUNKS: dict[str, tuple[str, float, int]] = {}
 _SESSION_TURN = 0
 
 
 def reset_session_cache() -> None:
-    """Clears per-process seen_chunks session cache (used by tests)."""
+    """Clears per-process seen_chunks session cache (used by tests and initialize)."""
     global _SESSION_TURN
     _SEEN_CHUNKS.clear()
     _SESSION_TURN = 0
+
+
+def _prune_seen_chunks(now_mono: float) -> None:
+    stale = [
+        k for k, (_h, ts, trn) in _SEEN_CHUNKS.items()
+        if (now_mono - ts) > _SEEN_TTL_SEC or (_SESSION_TURN - trn) > _SEEN_MAX_TURNS
+    ]
+    for k in stale:
+        _SEEN_CHUNKS.pop(k, None)
+    if len(_SEEN_CHUNKS) > _SEEN_MAX_ENTRIES:
+        ordered = sorted(_SEEN_CHUNKS.items(), key=lambda kv: (kv[1][2], kv[1][1]))
+        for k, _ in ordered[: len(_SEEN_CHUNKS) - _SEEN_MAX_ENTRIES]:
+            _SEEN_CHUNKS.pop(k, None)
 
 
 def _get_cfg() -> dict:
@@ -277,14 +291,16 @@ def _parse_comps(comps_raw: object) -> list[str] | None:
     return list(comps_raw)
 
 
-def _format_results(items: list[dict], max_tokens: int | None = None) -> str:
+def _format_results_tracked(items: list[dict], max_tokens: int | None = None) -> tuple[str, list[dict]]:
     if not items:
-        return "No matching records in queried compartments."
+        return "No matching records in queried compartments.", []
     max_chars = (max_tokens * 4) if max_tokens is not None else None
     blocks = []
+    fully_delivered: list[dict] = []
     used = 0
     for i, r in enumerate(items, 1):
-        if r.get("_already_delivered"):
+        is_stub = bool(r.get("_already_delivered"))
+        if is_stub:
             uid_s = str(r.get("uid") or "").strip()
             if uid_s:
                 block = (
@@ -311,8 +327,15 @@ def _format_results(items: list[dict], max_tokens: int | None = None) -> str:
             if blocks and (used + len(block) > max_chars):
                 break
         blocks.append(block)
+        if not is_stub:
+            fully_delivered.append(r)
         used += len(block) + 7
-    return "\n\n---\n\n".join(blocks)
+    return "\n\n---\n\n".join(blocks), fully_delivered
+
+
+def _format_results(items: list[dict], max_tokens: int | None = None) -> str:
+    text, _ = _format_results_tracked(items, max_tokens=max_tokens)
+    return text
 
 
 def _format_index(items: list[dict]) -> str:
@@ -365,6 +388,7 @@ def handle_request(
     params = req.get("params", {}) or {}
 
     if method == "initialize":
+        reset_session_cache()
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -444,6 +468,7 @@ def handle_request(
                 )
                 now_mono = time.monotonic()
                 rendered_items: list[dict] = []
+                pending_seen: dict[int, tuple[str, str]] = {}
                 for r in res:
                     key = str(r.get("uid") or "").strip() or f"id:{r['id']}"
                     c_hash = hashlib.sha256(str(r.get("text") or "").encode("utf-8")).hexdigest()[:16]
@@ -457,9 +482,15 @@ def handle_request(
                     ):
                         rendered_items.append({**r, "_already_delivered": True})
                     else:
-                        _SEEN_CHUNKS[key] = (c_hash, now_mono, _SESSION_TURN)
+                        pending_seen[id(r)] = (key, c_hash)
                         rendered_items.append(r)
-                text = _wrap_untrusted_recall(_format_results(rendered_items, max_tokens=max_tok))
+                formatted_txt, fully_delivered = _format_results_tracked(rendered_items, max_tokens=max_tok)
+                for r in fully_delivered:
+                    meta = pending_seen.get(id(r))
+                    if meta is not None:
+                        _SEEN_CHUNKS[meta[0]] = (meta[1], now_mono, _SESSION_TURN)
+                _prune_seen_chunks(now_mono)
+                text = _wrap_untrusted_recall(formatted_txt)
             elif name == "search_index":
                 query = _parse_str(args.get("query"), 500, "query")
                 top_k = _parse_int_clamped(args.get("top_k"), 8, 1, 12, "top_k")
