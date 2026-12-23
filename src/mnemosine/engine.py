@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 import uuid
 from array import array
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
@@ -78,9 +79,36 @@ _DRIFT_BACKTICK_RE = re.compile(r"`((?:src|templates|examples|docs|scripts|tests
 _DRIFT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/\\])((?:src|templates|examples|docs|scripts|tests|\.agents)/[A-Za-z0-9_.\-/]+)")
 
 _SCRUB_VERSION = b"scrub-v5-s1\0"
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _CHUNKER_VERSION = "chunker-v2"
 _UID_REF_RE = re.compile(r"^(pub|priv):([a-f0-9]{16})(?::(\d+))?$")
+DIRTY_CHECK_COOLDOWN_SEC = 1.5
+_DIRTY_CHECK_CACHE: dict[tuple[str, bool], float] = {}
+
+
+def reset_dirty_check_cache() -> None:
+    """Clears in-memory dirty-check cooldown entries (used by tests)."""
+    _DIRTY_CHECK_CACHE.clear()
+
+
+@contextmanager
+def write_tx(conn: sqlite3.Connection):
+    """Explicit BEGIN IMMEDIATE / COMMIT / ROLLBACK transaction manager for autocommit connections."""
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        if conn.in_transaction:
+            conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
 
 
 def _compute_chunk_uid(is_personal: bool, rel: str, heading: str, text_norm: str, occ: int = 0) -> str:
@@ -113,6 +141,8 @@ def _init_db_schema(conn: sqlite3.Connection, sync_mode: str) -> None:
             compartment TEXT NOT NULL,
             sha256 TEXT NOT NULL,
             mtime REAL NOT NULL,
+            mtime_ns INTEGER NOT NULL DEFAULT 0,
+            size INTEGER NOT NULL DEFAULT 0,
             doc_date TEXT NOT NULL,
             validity TEXT NOT NULL
         );
@@ -195,35 +225,48 @@ def _init_db_schema(conn: sqlite3.Connection, sync_mode: str) -> None:
         """
     )
 
-    missing_uids = conn.execute(
-        "SELECT id, path, compartment, heading, text_norm FROM chunks WHERE chunk_uid = '' OR chunk_uid IS NULL ORDER BY id ASC"
-    ).fetchall()
-    if missing_uids:
-        seen_occ: dict[str, int] = {}
-        for row in conn.execute("SELECT chunk_uid FROM chunks WHERE chunk_uid != ''").fetchall():
-            base_u = str(row["chunk_uid"]).split(":")
-            if len(base_u) >= 2:
-                bk = f"{base_u[0]}:{base_u[1]}"
-                occ_v = int(base_u[2]) + 1 if len(base_u) >= 3 and base_u[2].isdigit() else 1
-                seen_occ[bk] = max(seen_occ.get(bk, 0), occ_v)
-        for row in missing_uids:
-            is_priv = row["compartment"] == "personal"
-            base_uid = _compute_chunk_uid(is_priv, str(row["path"]), str(row["heading"]), str(row["text_norm"]), 0)
-            occ = seen_occ.get(base_uid, 0)
-            seen_occ[base_uid] = occ + 1
-            final_uid = base_uid if occ == 0 else f"{base_uid}:{occ}"
-            conn.execute("UPDATE chunks SET chunk_uid = ? WHERE id = ?", (final_uid, row["id"]))
+    file_cols = {r["name"] for r in conn.execute("PRAGMA table_info(files)").fetchall()}
+    file_migrations = (
+        ("mtime_ns", "INTEGER NOT NULL DEFAULT 0"),
+        ("size", "INTEGER NOT NULL DEFAULT 0"),
+    )
+    for col_name, col_def in file_migrations:
+        if col_name not in file_cols:
+            try:
+                conn.execute(f"ALTER TABLE files ADD COLUMN {col_name} {col_def}")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
 
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('chunker_version', ?)",
-        (_CHUNKER_VERSION,),
-    )
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('scrub_version', ?)",
-        (_SCRUB_VERSION.decode("utf-8", errors="ignore").rstrip("\0"),),
-    )
-    conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION};")
-    conn.commit()
+    with write_tx(conn):
+        missing_uids = conn.execute(
+            "SELECT id, path, compartment, heading, text_norm FROM chunks WHERE chunk_uid = '' OR chunk_uid IS NULL ORDER BY id ASC"
+        ).fetchall()
+        if missing_uids:
+            seen_occ: dict[str, int] = {}
+            for row in conn.execute("SELECT chunk_uid FROM chunks WHERE chunk_uid != ''").fetchall():
+                base_u = str(row["chunk_uid"]).split(":")
+                if len(base_u) >= 2:
+                    bk = f"{base_u[0]}:{base_u[1]}"
+                    occ_v = int(base_u[2]) + 1 if len(base_u) >= 3 and base_u[2].isdigit() else 1
+                    seen_occ[bk] = max(seen_occ.get(bk, 0), occ_v)
+            for row in missing_uids:
+                is_priv = row["compartment"] == "personal"
+                base_uid = _compute_chunk_uid(is_priv, str(row["path"]), str(row["heading"]), str(row["text_norm"]), 0)
+                occ = seen_occ.get(base_uid, 0)
+                seen_occ[base_uid] = occ + 1
+                final_uid = base_uid if occ == 0 else f"{base_uid}:{occ}"
+                conn.execute("UPDATE chunks SET chunk_uid = ? WHERE id = ?", (final_uid, row["id"]))
+
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('chunker_version', ?)",
+            (_CHUNKER_VERSION,),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('scrub_version', ?)",
+            (_SCRUB_VERSION.decode("utf-8", errors="ignore").rstrip("\0"),),
+        )
+        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION};")
 
 
 _CORRUPTION_MARKERS = (
@@ -245,7 +288,7 @@ def _is_corruption_error(exc: Exception) -> bool:
 def connect_db(db_path: Path, *, synchronous: str = "FULL") -> sqlite3.Connection:
     db_path = Path(db_path)
     if db_path.is_dir():
-        return sqlite3.connect(str(db_path), timeout=15)
+        return sqlite3.connect(str(db_path), timeout=15, isolation_level=None)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with fsio.file_lock(db_path):
         if db_path.is_file() and db_path.stat().st_size == 0:
@@ -254,7 +297,7 @@ def connect_db(db_path: Path, *, synchronous: str = "FULL") -> sqlite3.Connectio
 
         conn = None
         try:
-            conn = sqlite3.connect(str(db_path), timeout=15)
+            conn = sqlite3.connect(str(db_path), timeout=15, isolation_level=None)
             conn.row_factory = sqlite3.Row
             check = conn.execute("PRAGMA quick_check(1);").fetchone()
             if check is None or str(check[0]).lower() != "ok":
@@ -273,7 +316,7 @@ def connect_db(db_path: Path, *, synchronous: str = "FULL") -> sqlite3.Connectio
             sys.stderr.write(
                 f"[mnemosine] Quarantined corrupt DB {db_path.name} -> {q_dest.name if q_dest else 'none'} ({exc}); recreating.\n"
             )
-            conn2 = sqlite3.connect(str(db_path), timeout=15)
+            conn2 = sqlite3.connect(str(db_path), timeout=15, isolation_level=None)
             conn2.row_factory = sqlite3.Row
             _init_db_schema(conn2, synchronous)
             return conn2
@@ -891,10 +934,19 @@ def index_file(
     raw_content, _replacements = fsio.read_text_clean(fp)
     sig = _compute_index_signature(cfg, use_embeddings)
     sha = hashlib.sha256(sig + raw_content.encode("utf-8")).hexdigest()
-    mtime = fp.stat().st_mtime
+    st = fp.stat()
+    mtime = st.st_mtime
+    mtime_ns = st.st_mtime_ns
+    size = st.st_size
 
-    row = conn.execute("SELECT sha256 FROM files WHERE path = ?", (rel,)).fetchone()
+    row = conn.execute("SELECT sha256, mtime_ns, size FROM files WHERE path = ?", (rel,)).fetchone()
     if row and row["sha256"] == sha and not force:
+        if int(row["mtime_ns"] or 0) == 0 or int(row["size"] or 0) != size or int(row["mtime_ns"] or 0) != mtime_ns:
+            with write_tx(conn):
+                conn.execute(
+                    "UPDATE files SET mtime = ?, mtime_ns = ?, size = ? WHERE path = ?",
+                    (mtime, mtime_ns, size, rel),
+                )
         return False, 0
 
     content, _ = scrub_secrets(raw_content)
@@ -933,24 +985,25 @@ def index_file(
         stored_sha = f"partial:{sha[:16]}"
     else:
         stored_sha = sha
-    conn.execute("DELETE FROM chunks WHERE path = ?", (rel,))
-    conn.execute("DELETE FROM files WHERE path = ?", (rel,))
-    conn.execute(
-        "INSERT INTO files (path, compartment, sha256, mtime, doc_date, validity) VALUES (?, ?, ?, ?, ?, ?)",
-        (rel, default_comp, stored_sha, mtime, doc_date, "active"),
-    )
+    with write_tx(conn):
+        conn.execute("DELETE FROM chunks WHERE path = ?", (rel,))
+        conn.execute("DELETE FROM files WHERE path = ?", (rel,))
+        conn.execute(
+            "INSERT INTO files (path, compartment, sha256, mtime, mtime_ns, size, doc_date, validity) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (rel, default_comp, stored_sha, mtime, mtime_ns, size, doc_date, "active"),
+        )
 
-    _insert_chunks_rows(
-        conn,
-        rel,
-        default_comp,
-        new_chunks,
-        embs,
-        prev_meta_by_uid=prev_meta_by_uid,
-        prev_meta_legacy=prev_meta_legacy,
-    )
-    _apply_supersedes(conn)
-    conn.commit()
+        _insert_chunks_rows(
+            conn,
+            rel,
+            default_comp,
+            new_chunks,
+            embs,
+            prev_meta_by_uid=prev_meta_by_uid,
+            prev_meta_legacy=prev_meta_legacy,
+        )
+        _apply_supersedes(conn)
     return True, len(new_chunks)
 
 
@@ -993,7 +1046,10 @@ def index_appended_block(
     raw_full, _ = fsio.read_text_clean(fp)
     sig = _compute_index_signature(cfg, use_embeddings)
     new_sha = hashlib.sha256(sig + raw_full.encode("utf-8")).hexdigest()
-    mtime = fp.stat().st_mtime
+    st = fp.stat()
+    mtime = st.st_mtime
+    mtime_ns = st.st_mtime_ns
+    size = st.st_size
     scrubbed_block, _ = scrub_secrets(appended_text)
     doc_date = _extract_doc_date(rel, scrubbed_block) or _extract_doc_date(rel, raw_full[:600])
     anti_name = Path(cfg["antibodies_path"]).name.lower() if "antibodies_path" in cfg else "antibodies.md"
@@ -1023,22 +1079,22 @@ def index_appended_block(
             occ_v = int(parts[2]) + 1 if len(parts) >= 3 and parts[2].isdigit() else 1
             seen_occ[bk] = max(seen_occ.get(bk, 0), occ_v)
 
-    _insert_chunks_rows(
-        conn,
-        rel,
-        default_comp,
-        new_chunks,
-        embs,
-        seen_occ=seen_occ,
-        default_source=source,
-    )
-    conn.execute(
-        "UPDATE files SET sha256 = ?, mtime = ? WHERE path = ?",
-        (new_sha, mtime, rel),
-    )
-    if any(c.get("supersedes") for c in new_chunks):
-        _apply_supersedes(conn)
-    conn.commit()
+    with write_tx(conn):
+        _insert_chunks_rows(
+            conn,
+            rel,
+            default_comp,
+            new_chunks,
+            embs,
+            seen_occ=seen_occ,
+            default_source=source,
+        )
+        conn.execute(
+            "UPDATE files SET sha256 = ?, mtime = ?, mtime_ns = ?, size = ? WHERE path = ?",
+            (new_sha, mtime, mtime_ns, size, rel),
+        )
+        if any(c.get("supersedes") for c in new_chunks):
+            _apply_supersedes(conn)
     return len(new_chunks)
 
 
@@ -1079,19 +1135,17 @@ def _sync_partition_db(
     try:
         removed = _check_purge_guard(conn, candidates, is_personal, prune)
 
-        if is_personal:
-            conn.execute("DELETE FROM chunks WHERE compartment != 'personal'")
-            conn.execute("DELETE FROM files WHERE compartment != 'personal'")
-        else:
-            conn.execute("DELETE FROM chunks WHERE compartment = 'personal'")
-            conn.execute("DELETE FROM files WHERE compartment = 'personal'")
-        conn.commit()
+        with write_tx(conn):
+            if is_personal:
+                conn.execute("DELETE FROM chunks WHERE compartment != 'personal'")
+                conn.execute("DELETE FROM files WHERE compartment != 'personal'")
+            else:
+                conn.execute("DELETE FROM chunks WHERE compartment = 'personal'")
+                conn.execute("DELETE FROM files WHERE compartment = 'personal'")
 
-        for r_del in removed:
-            conn.execute("DELETE FROM chunks WHERE path = ?", (r_del,))
-            conn.execute("DELETE FROM files WHERE path = ?", (r_del,))
-        if removed:
-            conn.commit()
+            for r_del in removed:
+                conn.execute("DELETE FROM chunks WHERE path = ?", (r_del,))
+                conn.execute("DELETE FROM files WHERE path = ?", (r_del,))
 
         updated = 0
         skipped = 0
@@ -1104,8 +1158,8 @@ def _sync_partition_db(
                 chunks_created += n
             else:
                 skipped += 1
-        _apply_supersedes(conn)
-        conn.commit()
+        with write_tx(conn):
+            _apply_supersedes(conn)
     finally:
         conn.close()
     return {
@@ -1374,11 +1428,11 @@ def _record_usage(items: list[dict], db_path: Path, personal_db_path: Path) -> N
             conn = connect_db(target_db)
             try:
                 ph = ",".join("?" for _ in id_list)
-                conn.execute(
-                    f"UPDATE chunks SET access_count = access_count + 1, last_accessed = ? WHERE id IN ({ph})",
-                    [today_str, *id_list],
-                )
-                conn.commit()
+                with write_tx(conn):
+                    conn.execute(
+                        f"UPDATE chunks SET access_count = access_count + 1, last_accessed = ? WHERE id IN ({ph})",
+                        [today_str, *id_list],
+                    )
             finally:
                 conn.close()
         except sqlite3.OperationalError as e:
@@ -1908,13 +1962,13 @@ def record_l5_utility(
         raise FileNotFoundError(f"Public DB not found: {target_db}")
     conn = connect_db(target_db)
     try:
-        cur = conn.execute(
-            "UPDATE chunks SET utility = ROUND(MAX(0.3, MIN(2.0, COALESCE(utility, 1.0) + ?)), 4) WHERE id = ?",
-            (float(delta), chunk_id),
-        )
-        if cur.rowcount == 0:
-            raise ValueError(f"Chunk not found: {chunk_id}")
-        conn.commit()
+        with write_tx(conn):
+            cur = conn.execute(
+                "UPDATE chunks SET utility = ROUND(MAX(0.3, MIN(2.0, COALESCE(utility, 1.0) + ?)), 4) WHERE id = ?",
+                (float(delta), chunk_id),
+            )
+            if cur.rowcount == 0:
+                raise ValueError(f"Chunk not found: {chunk_id}")
         row = conn.execute("SELECT utility FROM chunks WHERE id = ?", (chunk_id,)).fetchone()
         new_val = float(row["utility"])
     finally:
