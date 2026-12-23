@@ -1334,6 +1334,7 @@ def _search_conn(
         "id, chunk_uid, path, compartment, heading, line_start, line_end, doc_date, "
         "validity, scope, access_count, last_accessed, utility, supersedes, text, embedding"
     )
+    used_like_fallback = False
     if q_vec is not None:
         rows = conn.execute(
             f"SELECT {sel_cols} FROM chunks WHERE compartment IN ({placeholders})",
@@ -1347,11 +1348,15 @@ def _search_conn(
             [*id_list, *allowed_db],
         ).fetchall()
     elif tokens:
-        like_clauses = " OR ".join("(LOWER(heading) LIKE ? OR LOWER(path) LIKE ?)" for _ in tokens)
+        used_like_fallback = True
+        like_tokens = tokens[:6]
+        like_clauses = " OR ".join(
+            "(LOWER(heading) LIKE ? OR LOWER(path) LIKE ? OR text_norm LIKE ?)" for _ in like_tokens
+        )
         like_args = []
-        for t in tokens:
+        for t in like_tokens:
             pat = f"%{t}%"
-            like_args.extend([pat, pat])
+            like_args.extend([pat, pat, pat])
         rows = conn.execute(
             f"SELECT {sel_cols} FROM chunks WHERE compartment IN ({placeholders}) AND ({like_clauses}) LIMIT 30",
             [*allowed_db, *like_args],
@@ -1393,8 +1398,10 @@ def _search_conn(
             score = 0.55 * sem + 0.35 * bm_norm + header_boost
         else:
             score = (0.85 * bm_norm + header_boost) * cov_factor
+            if used_like_fallback and matched_tokens > 0 and score < 0.12 * cov:
+                score = 0.12 * cov
 
-        if score <= 0.01 and cid not in bm25_scores and header_hits == 0:
+        if score <= 0.01 and cid not in bm25_scores and header_hits == 0 and not (used_like_fallback and matched_tokens > 0):
             continue
 
         validity = r["validity"] or "active"
@@ -1599,7 +1606,12 @@ def search(
     max_tokens: int | None = None,
     max_per_file: int | None = 2,
     record_usage: bool = True,
-    include_superseded: bool = True,
+    include_superseded: bool = False,
+    include_history: bool = False,
+    score_gap_ratio: float | None = 0.42,
+    score_floor: float = 0.28,
+    min_keep_before_gap: int = 2,
+    dirty_cooldown: float | None = None,
     cfg: dict | None = None,
     db_path: Path | None = None,
     personal_db_path: Path | None = None,
@@ -1626,6 +1638,15 @@ def search(
 
     if (pub_allowed and not target_db.exists()) or (priv_requested and not target_priv_db.exists()):
         index_all(cfg=cfg, db_path=target_db, personal_db_path=target_priv_db, use_embeddings=use_emb)
+    else:
+        if pub_allowed and target_db.exists():
+            _sync_dirty_files_if_needed(
+                target_db, False, cfg, use_embeddings=use_emb, cooldown_sec=dirty_cooldown
+            )
+        if priv_requested and target_priv_db.exists():
+            _sync_dirty_files_if_needed(
+                target_priv_db, True, cfg, use_embeddings=use_emb, cooldown_sec=dirty_cooldown
+            )
 
     tokens = _tokenize_query(query)
     q_vec = None
@@ -1664,8 +1685,13 @@ def search(
                     continue
                 raise
 
-    if not include_superseded:
+    allow_superseded = bool(include_history or include_superseded)
+    if not allow_superseded:
         results = [r for r in results if r.get("validity") != "superseded"]
+    if not include_history:
+        has_strong_active = any(r.get("validity") == "active" and r.get("score", 0.0) >= 0.30 for r in results)
+        if has_strong_active:
+            results = [r for r in results if r.get("validity") not in ("historical", "pending")]
 
     results.sort(
         key=lambda x: (
@@ -1681,8 +1707,19 @@ def search(
     per_file: dict[str, int] = {}
     char_budget = (max_tokens * 4) if max_tokens is not None else None
     used_chars = 0
+    top_score = results[0]["score"] if results else 0.0
+    eff_gap_ratio = None if allow_superseded else score_gap_ratio
 
     for r in results:
+        if chosen and (not allow_superseded) and r["score"] < 0.08:
+            break
+        if (
+            eff_gap_ratio is not None
+            and len(chosen) >= min_keep_before_gap
+            and top_score >= 0.55
+            and r["score"] < max(score_floor, top_score * eff_gap_ratio)
+        ):
+            break
         p = r["path"]
         if max_per_file is not None and per_file.get(p, 0) >= max_per_file:
             continue
@@ -1710,6 +1747,7 @@ def search_index(
     top_k: int = 8,
     max_per_file: int | None = 2,
     use_embeddings: bool | None = None,
+    include_history: bool = False,
     cfg: dict | None = None,
     db_path: Path | None = None,
     personal_db_path: Path | None = None,
@@ -1727,6 +1765,8 @@ def search_index(
         max_tokens=None,
         max_per_file=max_per_file,
         record_usage=False,
+        include_superseded=include_history,
+        include_history=include_history,
         cfg=cfg,
         db_path=db_path,
         personal_db_path=personal_db_path,
@@ -1851,6 +1891,7 @@ def get_details(
     ids: list[int | str],
     include_personal: bool = False,
     max_tokens: int = 2000,
+    dirty_cooldown: float | None = None,
     cfg: dict | None = None,
     db_path: Path | None = None,
     personal_db_path: Path | None = None,
@@ -1899,6 +1940,7 @@ def get_details(
     found_priv_uid: dict[str, dict] = {}
 
     if (pub_ints or pub_uids) and target_db.exists():
+        _sync_dirty_files_if_needed(target_db, False, cfg, cooldown_sec=dirty_cooldown)
         for attempt in range(2):
             try:
                 conn_pub = connect_db_readonly(target_db)
@@ -1916,6 +1958,7 @@ def get_details(
                 raise
 
     if (priv_ints or priv_uids) and target_priv_db.exists():
+        _sync_dirty_files_if_needed(target_priv_db, True, cfg, cooldown_sec=dirty_cooldown)
         for attempt in range(2):
             try:
                 conn_priv = connect_db_readonly(target_priv_db)
@@ -1964,6 +2007,7 @@ def get_task_guidance(
     max_pairs: int = 3,
     max_antibodies: int = 3,
     max_tokens: int = 700,
+    dirty_cooldown: float | None = None,
     cfg: dict | None = None,
     db_path: Path | None = None,
 ) -> dict:
@@ -1975,6 +2019,8 @@ def get_task_guidance(
             index_all(cfg=cfg, db_path=target_db, personal_db_path=cfg["personal_db_path"])
         else:
             return {"task": task, "dpo_pairs": [], "antibodies": [], "tokens_est": 0}
+    else:
+        _sync_dirty_files_if_needed(target_db, False, cfg, cooldown_sec=dirty_cooldown)
 
     allowed = [c for c in (compartments or COMPARTMENTS_PUBLIC) if c in COMPARTMENTS_PUBLIC]
     if not allowed:
