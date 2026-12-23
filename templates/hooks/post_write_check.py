@@ -15,6 +15,37 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 SUPPORTED_EXTS = (".java", ".pptx", ".docx", ".md", ".txt")
+_INTERNAL_FILENAMES = {
+    "readme.md",
+    "readme.es.md",
+    "tasks.md",
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    "apuntes.md",
+}
+_INTERNAL_DIR_PARTS = {".git", ".agents", "hooks"}
+
+
+def _l5_compartments_for_deliverable(p: Path, cfg: dict) -> list[str] | None:
+    if p.name.lower() in _INTERNAL_FILENAMES:
+        return None
+    parts_low = {seg.lower() for seg in p.parts}
+    if parts_low & _INTERNAL_DIR_PARTS:
+        return None
+    try:
+        p_res = p.resolve()
+        mem_res = Path(cfg["memory_dir"]).resolve()
+        if p_res.is_relative_to(mem_res):
+            return None
+    except OSError:
+        pass
+    ext = p.suffix.lower()
+    if ext == ".java":
+        return ["technical", "academic"]
+    if ext in (".docx", ".pptx", ".md", ".txt"):
+        return ["style", "academic"]
+    return None
 
 
 def _find_src_dir() -> Path | None:
@@ -42,6 +73,7 @@ def main() -> None:
             if not isinstance(payload, dict):
                 raise ValueError("Hook payload must be a JSON object.")
             args = (payload.get("toolCall") or {}).get("args", {}) or {}
+            cid = str(payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or "")
             path_str = str(args.get("Path", args.get("TargetFile", "")))
             if path_str:
                 p = Path(path_str)
@@ -59,12 +91,25 @@ def main() -> None:
                         safe_p = str(p).replace("\r", " ").replace("\n", " ")
                         line = f"[{ts}] {safe_p} -> {status} ({len(findings)} findings)\n"
                         fsio.locked_append_text(log_path, line)
-                        if not res.get("error") and os.environ.get("MNEMOSINE_NO_HOOK_STATE") != "1":
+                        if (
+                            not res.get("error")
+                            and res.get("status") != "UNVERIFIABLE"
+                            and os.environ.get("MNEMOSINE_NO_HOOK_STATE") != "1"
+                        ):
                             try:
                                 from mnemosine import engine
                                 from mnemosine.config import load_config
 
-                                engine.apply_recent_l5_feedback(ok=bool(res.get("ok")), cfg=load_config())
+                                cfg = load_config()
+                                target_comps = _l5_compartments_for_deliverable(p, cfg)
+                                if target_comps:
+                                    engine.apply_recent_l5_feedback(
+                                        ok=bool(res.get("ok")),
+                                        cfg=cfg,
+                                        compartments=target_comps,
+                                        conversation_id=cid,
+                                        db_timeout=2.0,
+                                    )
                             except Exception as l5_exc:
                                 sys.stderr.write(f"[post_write_check] L5 feedback skipped: {l5_exc}\n")
                         if not res.get("ok"):
