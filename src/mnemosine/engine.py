@@ -238,35 +238,36 @@ def connect_db(db_path: Path, *, synchronous: str = "FULL") -> sqlite3.Connectio
     if db_path.is_dir():
         return sqlite3.connect(str(db_path), timeout=15)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    if db_path.is_file() and db_path.stat().st_size == 0:
-        q_dest = fsio.quarantine_file(db_path, suffix="empty")
-        sys.stderr.write(f"[mnemosine] Quarantined empty DB {db_path.name} -> {q_dest.name if q_dest else 'none'}.\n")
+    with fsio.file_lock(db_path):
+        if db_path.is_file() and db_path.stat().st_size == 0:
+            q_dest = fsio.quarantine_file(db_path, suffix="empty")
+            sys.stderr.write(f"[mnemosine] Quarantined empty DB {db_path.name} -> {q_dest.name if q_dest else 'none'}.\n")
 
-    conn = None
-    try:
-        conn = sqlite3.connect(str(db_path), timeout=15)
-        conn.row_factory = sqlite3.Row
-        check = conn.execute("PRAGMA quick_check(1);").fetchone()
-        if check is None or str(check[0]).lower() != "ok":
-            raise sqlite3.DatabaseError(f"quick_check failed: {check[0] if check else 'none'}")
-        _init_db_schema(conn, synchronous)
-        return conn
-    except sqlite3.DatabaseError as exc:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-        if not _is_corruption_error(exc):
-            raise
-        q_dest = fsio.quarantine_file(db_path, suffix="corrupt")
-        sys.stderr.write(
-            f"[mnemosine] Quarantined corrupt DB {db_path.name} -> {q_dest.name if q_dest else 'none'} ({exc}); recreating.\n"
-        )
-        conn2 = sqlite3.connect(str(db_path), timeout=15)
-        conn2.row_factory = sqlite3.Row
-        _init_db_schema(conn2, synchronous)
-        return conn2
+        conn = None
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=15)
+            conn.row_factory = sqlite3.Row
+            check = conn.execute("PRAGMA quick_check(1);").fetchone()
+            if check is None or str(check[0]).lower() != "ok":
+                raise sqlite3.DatabaseError(f"quick_check failed: {check[0] if check else 'none'}")
+            _init_db_schema(conn, synchronous)
+            return conn
+        except sqlite3.DatabaseError as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if not _is_corruption_error(exc):
+                raise
+            q_dest = fsio.quarantine_file(db_path, suffix="corrupt")
+            sys.stderr.write(
+                f"[mnemosine] Quarantined corrupt DB {db_path.name} -> {q_dest.name if q_dest else 'none'} ({exc}); recreating.\n"
+            )
+            conn2 = sqlite3.connect(str(db_path), timeout=15)
+            conn2.row_factory = sqlite3.Row
+            _init_db_schema(conn2, synchronous)
+            return conn2
 
 
 def connect_db_readonly(db_path: Path) -> sqlite3.Connection:
@@ -1600,9 +1601,10 @@ def _recover_corrupt_db_if_needed(
         return False
     if not Path(cfg["memory_dir"]).exists():
         return False
-    q_dest = fsio.quarantine_file(db_file, suffix="corrupt")
+    suffix = "empty" if (db_file.is_file() and db_file.stat().st_size == 0) else "corrupt"
+    q_dest = fsio.quarantine_file(db_file, suffix=suffix)
     sys.stderr.write(
-        f"[mnemosine] Recovered corrupt DB {db_file.name} -> {q_dest.name if q_dest else 'none'} ({exc}).\n"
+        f"[mnemosine] Recovered {suffix} DB {db_file.name} -> {q_dest.name if q_dest else 'none'} ({exc}).\n"
     )
     index_all(cfg=cfg, db_path=target_db, personal_db_path=target_priv_db, force=False)
     return True
