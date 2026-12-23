@@ -56,8 +56,10 @@ class TestSprint2IdentityAndRecovery(unittest.TestCase):
                     c = engine.connect_db(db)
                     ver = c.execute("PRAGMA user_version;").fetchone()[0]
                     cols = {r["name"] for r in c.execute("PRAGMA table_info(chunks);").fetchall()}
-                    assert ver == 2
+                    fcols = {r["name"] for r in c.execute("PRAGMA table_info(files);").fetchall()}
+                    assert ver == engine._SCHEMA_VERSION
                     assert {"chunk_uid", "created_at", "source"}.issubset(cols)
+                    assert {"mtime_ns", "size"}.issubset(fcols)
                     c.close()
                 except Exception as exc:
                     errors.append(exc)

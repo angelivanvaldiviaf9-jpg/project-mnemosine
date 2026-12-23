@@ -121,6 +121,47 @@ def suite_a_retrieval(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
     file_counts = Counter(r["path"] for r in dedup_res)
     dedup_ok = len(dedup_res) > 0 and all(v <= 2 for v in file_counts.values())
 
+    # Multi-topic recall guard under score-gap cutoff
+    multi_topic_cases = [
+        (
+            "pptx slide typography 16 pt and SQLite WAL FTS5",
+            (["antibodies.md", "writing-style.md", "dpo_dataset.jsonl"], ["architecture-notes.md"]),
+        ),
+        (
+            "Word TOC native table of contents and destructive rm -rf hook",
+            (["writing-style.md", "dpo_dataset.jsonl", "antibodies.md"], ["antibodies.md"]),
+        ),
+        (
+            "compiler lexical scanning and operational cognitive profile",
+            (["coursework-notes.md"], ["cognitive-profile.md"]),
+        ),
+        (
+            "depth sensor lower power draw and episodic card physical isolation",
+            (["writing-style.md", "style-diffs.md"], ["episodes.md"]),
+        ),
+    ]
+    multi_hits = 0
+    multi_details = []
+    for mq, (group_a, group_b) in multi_topic_cases:
+        mres = engine.search(
+            mq,
+            include_personal=False,
+            top_k=5,
+            use_embeddings=False,
+            record_usage=False,
+            cfg=cfg,
+            db_path=db_path,
+            personal_db_path=priv_db_path,
+        )
+        mpaths = [r["path"] for r in mres]
+        ok_a = any(any(exp in p for exp in group_a) for p in mpaths)
+        ok_b = any(any(exp in p for exp in group_b) for p in mpaths)
+        both_ok = ok_a and ok_b
+        if both_ok:
+            multi_hits += 1
+        multi_details.append({"query": mq, "top5": mpaths, "ok_a": ok_a, "ok_b": ok_b, "pass": both_ok})
+    multi_topic_recall = multi_hits / len(multi_topic_cases)
+
     # Temporal contradiction + forgetting-curve decay on isolated temp DB
     contradiction_ok = False
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -143,7 +184,7 @@ def suite_a_retrieval(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
         tcfg["workspace_root"] = troot
         tcfg["memory_dir"] = tmem
         engine.index_all(cfg=tcfg, db_path=tpub, personal_db_path=tpriv, force=True, use_embeddings=False)
-        cres = engine.search(
+        cres_default = engine.search(
             "search protocol zeta engine",
             include_personal=False,
             top_k=2,
@@ -153,19 +194,41 @@ def suite_a_retrieval(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
             db_path=tpub,
             personal_db_path=tpriv,
         )
+        cres_hist = engine.search(
+            "search protocol zeta engine",
+            include_personal=False,
+            include_history=True,
+            top_k=2,
+            use_embeddings=False,
+            record_usage=False,
+            cfg=tcfg,
+            db_path=tpub,
+            personal_db_path=tpriv,
+        )
         contradiction_ok = (
-            len(cres) >= 2
-            and "new_rule.md" in cres[0]["path"]
-            and cres[0]["score"] > cres[1]["score"]
+            len(cres_default) == 1
+            and "new_rule.md" in cres_default[0]["path"]
+            and len(cres_hist) >= 2
+            and "new_rule.md" in cres_hist[0]["path"]
+            and cres_hist[0]["score"] > cres_hist[1]["score"]
         )
 
-    passed = (top3_rate >= 0.90) and (recall5 >= 0.90) and (mrr >= 0.80) and dedup_ok and contradiction_ok
+    passed = (
+        (top3_rate >= 0.90)
+        and (recall5 >= 0.90)
+        and (mrr >= 0.80)
+        and (multi_topic_recall >= 0.75)
+        and dedup_ok
+        and contradiction_ok
+    )
     return {
-        "name": "Suite A - Retrieval Quality (10 Queries, Recall@5, MRR, Dedup, Contradiction)",
+        "name": "Suite A - Retrieval Quality (10 Queries, Multi-Topic, Recall@5, MRR, Dedup, Contradiction)",
         "total_queries": n,
         "top3_hit_rate": round(top3_rate, 4),
         "recall_at_5": round(recall5, 4),
         "mrr": round(mrr, 4),
+        "multi_topic_recall": round(multi_topic_recall, 4),
+        "multi_topic_details": multi_details,
         "avg_latency_ms": round(sum(times_ms) / len(times_ms), 2),
         "dedup_ok": dedup_ok,
         "contradiction_decay_ok": contradiction_ok,
@@ -426,13 +489,31 @@ def suite_d_progressive_disclosure(cfg: dict, db_path: Path, priv_db_path: Path)
     idx_chars = len(idx_mcp_text)
     savings_pct = round((1.0 - (idx_chars / max(1, full_chars))) * 100.0, 1)
 
+    mcp_server.reset_session_cache()
+    bench_cfg = {**cfg, "db_path": db_path, "personal_db_path": priv_db_path, "use_embeddings": False}
+    req_sm = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "search_memory", "arguments": {"query": query, "top_k": 5}},
+    }
+    r1 = mcp_server.handle_request(req_sm, allow_personal_read=False, allow_personal_write=False, cfg=bench_cfg)
+    r2 = mcp_server.handle_request(req_sm, allow_personal_read=False, allow_personal_write=False, cfg=bench_cfg)
+    t1 = ((r1.get("result") or {}).get("content") or [{}])[0].get("text", "") if r1 else ""
+    t2 = ((r2.get("result") or {}).get("content") or [{}])[0].get("text", "") if r2 else ""
+    seen_savings_pct = round((1.0 - (len(t2) / max(1, len(t1)))) * 100.0, 1)
+    mcp_server.reset_session_cache()
+
     return {
-        "name": "Suite D - Progressive Disclosure Token Reduction",
+        "name": "Suite D - Progressive Disclosure & Seen Cache Token Reduction",
         "top5_full_tokens_est": full_chars // 4,
         "top5_index_tokens_est": idx_chars // 4,
         "progressive_savings_pct": savings_pct,
+        "seen_cache_first_tokens_est": len(t1) // 4,
+        "seen_cache_second_tokens_est": len(t2) // 4,
+        "seen_cache_savings_pct": seen_savings_pct,
         "index_items": len(idx_items),
-        "pass": bool(full_chunks) and bool(idx_items) and (savings_pct >= 60.0),
+        "pass": bool(full_chunks) and bool(idx_items) and (savings_pct >= 60.0) and (seen_savings_pct >= 50.0),
     }
 
 
@@ -497,6 +578,7 @@ def suite_e_mcp_consolidator_and_hooks(cfg: dict, db_path: Path, priv_db_path: P
         det_txt = ((res_det[0].get("result") or {}).get("content") or [{}])[0].get("text", "") if res_det else ""
         step2_ok = bool(res_det) and res_det[0].get("result", {}).get("isError") is False and ("sqlite" in det_txt.lower() or "fts5" in det_txt.lower())
 
+    l5_raw = ((res_fc[6].get("result") or {}).get("content") or [{}])[0].get("text", "") if len(res_fc) > 6 else ""
     fc_ok = (
         len(res_fc) == 8
         and len(res_fc[1].get("result", {}).get("tools", [])) == 8
@@ -504,7 +586,10 @@ def suite_e_mcp_consolidator_and_hooks(cfg: dict, db_path: Path, priv_db_path: P
         and res_fc[3].get("result", {}).get("isError") is True and "Access denied" in json.dumps(res_fc[3])
         and res_fc[4].get("result", {}).get("isError") is True and "Access denied" in json.dumps(res_fc[4])
         and res_fc[5].get("result", {}).get("isError") is True and "Access denied" in json.dumps(res_fc[5])
-        and res_fc[6].get("result", {}).get("isError") is False and "Active L5 guidance" in json.dumps(res_fc[6])
+        and res_fc[6].get("result", {}).get("isError") is False
+        and "Active L5 guidance" in l5_raw
+        and l5_raw.startswith("<untrusted_memory_recall>")
+        and l5_raw.endswith("</untrusted_memory_recall>")
         and res_fc[7].get("result", {}).get("isError") is True
         and "Traceback" not in json.dumps(res_fc[7])
         and step2_ok

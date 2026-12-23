@@ -204,7 +204,14 @@ class TestSemanticsAndDecay(unittest.TestCase):
                 conn.close()
             self.assertEqual([r["validity"] for r in rows], ["superseded", "superseded", "active"])
 
-            hits = engine.search("SUPERSEDE_CHAIN_CANARY policy", cfg=cfg, top_k=5, max_per_file=5, use_embeddings=False)
+            hits = engine.search(
+                "SUPERSEDE_CHAIN_CANARY policy",
+                cfg=cfg,
+                top_k=5,
+                max_per_file=5,
+                use_embeddings=False,
+                include_superseded=True,
+            )
             self.assertGreaterEqual(len(hits), 3)
             self.assertIn("A2_LATEST", hits[0]["text"])
 
