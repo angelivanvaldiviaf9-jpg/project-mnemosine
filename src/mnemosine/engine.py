@@ -286,19 +286,19 @@ def _is_corruption_error(exc: Exception) -> bool:
     return any(marker in msg for marker in _CORRUPTION_MARKERS)
 
 
-def connect_db(db_path: Path, *, synchronous: str = "FULL") -> sqlite3.Connection:
+def connect_db(db_path: Path, *, synchronous: str = "FULL", timeout: float = 15.0) -> sqlite3.Connection:
     db_path = Path(db_path)
     if db_path.is_dir():
-        return sqlite3.connect(str(db_path), timeout=15, isolation_level=None)
+        return sqlite3.connect(str(db_path), timeout=timeout, isolation_level=None)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    with fsio.file_lock(db_path):
+    with fsio.file_lock(db_path, timeout=timeout):
         if db_path.is_file() and db_path.stat().st_size == 0:
             q_dest = fsio.quarantine_file(db_path, suffix="empty")
             sys.stderr.write(f"[mnemosine] Quarantined empty DB {db_path.name} -> {q_dest.name if q_dest else 'none'}.\n")
 
         conn = None
         try:
-            conn = sqlite3.connect(str(db_path), timeout=15, isolation_level=None)
+            conn = sqlite3.connect(str(db_path), timeout=timeout, isolation_level=None)
             conn.row_factory = sqlite3.Row
             check = conn.execute("PRAGMA quick_check(1);").fetchone()
             if check is None or str(check[0]).lower() != "ok":
@@ -311,16 +311,33 @@ def connect_db(db_path: Path, *, synchronous: str = "FULL") -> sqlite3.Connectio
                     conn.close()
                 except Exception:
                     pass
+                conn = None
             if not _is_corruption_error(exc):
                 raise
             q_dest = fsio.quarantine_file(db_path, suffix="corrupt")
             sys.stderr.write(
                 f"[mnemosine] Quarantined corrupt DB {db_path.name} -> {q_dest.name if q_dest else 'none'} ({exc}); recreating.\n"
             )
-            conn2 = sqlite3.connect(str(db_path), timeout=15, isolation_level=None)
-            conn2.row_factory = sqlite3.Row
-            _init_db_schema(conn2, synchronous)
-            return conn2
+            conn2 = None
+            try:
+                conn2 = sqlite3.connect(str(db_path), timeout=timeout, isolation_level=None)
+                conn2.row_factory = sqlite3.Row
+                _init_db_schema(conn2, synchronous)
+                return conn2
+            except BaseException:
+                if conn2 is not None:
+                    try:
+                        conn2.close()
+                    except Exception:
+                        pass
+                raise
+        except BaseException:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            raise
 
 
 def connect_db_readonly(db_path: Path) -> sqlite3.Connection:
@@ -639,20 +656,22 @@ def chunk_antibodies(rel_path: str, content: str, doc_date: str, base_line: int 
         validity = "superseded" if "[superseded" in rule_norm else ("historical" if "[historical" in rule_norm else "active")
         m_scope = _SCOPE_RE.search(rule_norm)
         scope = m_scope.group(1).lower() if m_scope else "global_rule"
-        chunks.append(
-            {
-                "compartment_override": comp,
-                "heading": f"Antibody {ant_id} [{comp}]",
-                "line_start": num,
-                "line_end": num,
-                "doc_date": doc_date,
-                "validity": validity,
-                "scope": scope,
-                "supersedes": "",
-                "text": text,
-                "text_norm": norm,
-            }
-        )
+        m_iu = re.search(r"\(init_utility:\s*([0-9]+(?:\.[0-9]+)?)\)", rule, re.I)
+        row_chunk: dict = {
+            "compartment_override": comp,
+            "heading": f"Antibody {ant_id} [{comp}]",
+            "line_start": num,
+            "line_end": num,
+            "doc_date": doc_date,
+            "validity": validity,
+            "scope": scope,
+            "supersedes": "",
+            "text": text,
+            "text_norm": norm,
+        }
+        if m_iu:
+            row_chunk["initial_utility"] = round(max(0.3, min(2.0, float(m_iu.group(1)))), 4)
+        chunks.append(row_chunk)
     if not chunks:
         return chunk_markdown(rel_path, content, doc_date, base_line=base_line)
     return chunks
@@ -700,21 +719,28 @@ def _chunk_jsonl_checked(content: str, base_line: int = 1) -> tuple[list[dict], 
                 if pos + _JSONL_MAX_CHUNK_CHARS >= len(full_text):
                     break
                 pos += step
+        raw_iu = obj.get("initial_utility")
+        init_u_val = (
+            round(max(0.3, min(2.0, float(raw_iu))), 4)
+            if isinstance(raw_iu, (int, float)) and not isinstance(raw_iu, bool)
+            else None
+        )
         for part in parts:
-            chunks.append(
-                {
-                    "compartment_override": comp,
-                    "heading": heading,
-                    "line_start": num,
-                    "line_end": num,
-                    "doc_date": date_str,
-                    "validity": "active",
-                    "scope": "global_rule",
-                    "supersedes": "",
-                    "text": part,
-                    "text_norm": normalize_text(part),
-                }
-            )
+            dpo_chunk: dict = {
+                "compartment_override": comp,
+                "heading": heading,
+                "line_start": num,
+                "line_end": num,
+                "doc_date": date_str,
+                "validity": "active",
+                "scope": "global_rule",
+                "supersedes": "",
+                "text": part,
+                "text_norm": normalize_text(part),
+            }
+            if init_u_val is not None:
+                dpo_chunk["initial_utility"] = init_u_val
+            chunks.append(dpo_chunk)
     return chunks, bad_lines
 
 
@@ -913,7 +939,8 @@ def _insert_chunks_rows(
         chunk_uid = base_uid if occ == 0 else f"{base_uid}:{occ}"
 
         blob = _pack_vec(emb) if emb else None
-        acc_cnt, last_acc, util, created_at, src_val = 0, "", 1.0, now_iso, default_source
+        base_util = float(c["initial_utility"]) if "initial_utility" in c else 1.0
+        acc_cnt, last_acc, util, created_at, src_val = 0, "", base_util, now_iso, default_source
         if prev_meta_by_uid and chunk_uid in prev_meta_by_uid:
             acc_cnt, last_acc, util, prev_created, prev_src = prev_meta_by_uid[chunk_uid]
             created_at = prev_created or now_iso
@@ -1387,6 +1414,8 @@ def _search_conn(
         haystack = f"{head_norm} {body_norm}"
         header_hits = sum(1 for t in tok_set if t in head_norm)
         matched_tokens = sum(1 for pat in tok_patterns if pat.search(haystack)) if tok_patterns else 0
+        if used_like_fallback and matched_tokens == 0 and tokens:
+            matched_tokens = sum(1 for t in tokens[:6] if t in haystack)
 
         if tok_patterns and q_vec is None and matched_tokens == 0:
             continue
@@ -1459,6 +1488,7 @@ def _sync_dirty_files_if_needed(
     *,
     use_embeddings: bool = False,
     cooldown_sec: float | None = None,
+    db_timeout: float = 15.0,
 ) -> dict:
     """Lightweight mtime_ns+size dirty-check with cooldown and fail-soft read safety."""
     if is_personal and not bool(cfg.get("allow_personal_read", False)):
@@ -1537,7 +1567,7 @@ def _sync_dirty_files_if_needed(
     synced_count = 0
     removed_count = 0
     try:
-        conn_w = connect_db(db_path)
+        conn_w = connect_db(db_path, timeout=db_timeout)
         try:
             if deleted:
                 try:
@@ -1552,7 +1582,7 @@ def _sync_dirty_files_if_needed(
                             conn_w.execute("DELETE FROM files WHERE path = ?", (r_del,))
                     removed_count = len(safe_removed)
             for fp, rel, comp in modified_or_new:
-                with fsio.file_lock(fp):
+                with fsio.file_lock(fp, timeout=db_timeout):
                     changed, _ = index_file(conn_w, fp, rel, comp, cfg, force=False, use_embeddings=use_embeddings)
                 if changed:
                     synced_count += 1
@@ -1716,7 +1746,7 @@ def search(
             break
         if (
             eff_gap_ratio is not None
-            and len(chosen) >= min_keep_before_gap
+            and len(per_file) >= min_keep_before_gap
             and top_score >= 0.55
             and r["score"] < max(score_floor, top_score * eff_gap_ratio)
         ):
@@ -2010,6 +2040,7 @@ def get_task_guidance(
     max_tokens: int = 700,
     dirty_cooldown: float | None = None,
     record_state: bool = True,
+    conversation_id: str = "",
     cfg: dict | None = None,
     db_path: Path | None = None,
 ) -> dict:
@@ -2139,7 +2170,12 @@ def get_task_guidance(
 
     if record_state and (anti_out or dpo_out):
         try:
-            save_l5_guidance_state([x["id"] for x in [*anti_out, *dpo_out]], cfg=cfg, db_path=target_db)
+            save_l5_guidance_state(
+                [{"id": x["id"], "compartment": x["compartment"]} for x in [*anti_out, *dpo_out]],
+                cfg=cfg,
+                db_path=target_db,
+                conversation_id=conversation_id,
+            )
         except Exception as exc:
             sys.stderr.write(f"[mnemosine] L5 state save skipped: {exc}\n")
 
@@ -2168,16 +2204,27 @@ def resolve_runtime_dir(cfg: dict | None = None, db_path: Path | None = None) ->
 
 
 def save_l5_guidance_state(
-    chunk_ids: list[int],
+    chunk_entries: list[int] | list[dict],
     state_path: Path | None = None,
     cfg: dict | None = None,
     db_path: Path | None = None,
+    conversation_id: str = "",
 ) -> Path | None:
-    """Persists chunk IDs served by get_task_guidance for automated L5 utility feedback."""
+    """Persists chunk IDs + compartments served by get_task_guidance for scoped L5 utility feedback."""
     if os.environ.get("MNEMOSINE_NO_HOOK_STATE") == "1" and state_path is None:
         return None
     sp = Path(state_path) if state_path is not None else (resolve_runtime_dir(cfg, db_path) / "l5_state.json")
-    clean_ids = [int(x) for x in chunk_ids if isinstance(x, int) and x > 0][:10]
+    items: list[dict] = []
+    for entry in chunk_entries:
+        if isinstance(entry, dict):
+            cid = entry.get("id")
+            comp = str(entry.get("compartment") or "").strip().lower()
+            if isinstance(cid, int) and cid > 0:
+                items.append({"id": cid, "compartment": comp})
+        elif isinstance(entry, int) and entry > 0:
+            items.append({"id": entry, "compartment": ""})
+        if len(items) >= 10:
+            break
     with fsio.file_lock(sp):
         data: dict = {}
         if sp.exists():
@@ -2188,7 +2235,9 @@ def save_l5_guidance_state(
             except (OSError, json.JSONDecodeError):
                 data = {}
         data["last_l5_guidance"] = {
-            "chunk_ids": clean_ids,
+            "items": items,
+            "chunk_ids": [it["id"] for it in items],
+            "conversation_id": str(conversation_id or ""),
             "epoch": int(time.time()),
             "applied": False,
         }
@@ -2202,9 +2251,12 @@ def apply_recent_l5_feedback(
     state_path: Path | None = None,
     db_path: Path | None = None,
     cfg: dict | None = None,
+    compartments: list[str] | None = None,
+    conversation_id: str = "",
+    db_timeout: float = 15.0,
     window_sec: int = 1800,
 ) -> list[dict]:
-    """Adjusts utility (+0.05 PASS / -0.05 FAIL) for recent unapplied L5 guidance within window_sec."""
+    """Adjusts utility (+0.05 PASS / -0.05 FAIL) for matching unapplied L5 guidance within window_sec."""
     if os.environ.get("MNEMOSINE_NO_HOOK_STATE") == "1" and state_path is None:
         return []
     eff_cfg = cfg or load_config()
@@ -2213,7 +2265,8 @@ def apply_recent_l5_feedback(
     if not sp.exists():
         return []
     adjustments: list[dict] = []
-    with fsio.file_lock(sp):
+    allowed_comps = {c.strip().lower() for c in compartments if c} if compartments is not None else None
+    with fsio.file_lock(sp, timeout=db_timeout):
         try:
             data = json.loads(sp.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -2225,13 +2278,38 @@ def apply_recent_l5_feedback(
             return []
         if (int(time.time()) - int(guia.get("epoch") or 0)) > window_sec:
             return []
+        saved_cid = str(guia.get("conversation_id") or "")
+        if conversation_id and saved_cid and saved_cid != conversation_id:
+            return []
+        raw_items = guia.get("items")
+        if isinstance(raw_items, list):
+            items = [
+                {"id": int(it["id"]), "compartment": str(it.get("compartment") or "").strip().lower()}
+                for it in raw_items
+                if isinstance(it, dict) and isinstance(it.get("id"), int) and it["id"] > 0
+            ]
+        else:
+            items = [
+                {"id": int(cid), "compartment": ""}
+                for cid in (guia.get("chunk_ids") or [])
+                if isinstance(cid, int) and cid > 0
+            ]
+        if allowed_comps is not None:
+            matched = [it for it in items if not it["compartment"] or it["compartment"] in allowed_comps]
+            if not matched:
+                return []
+        else:
+            matched = items
+        if not matched:
+            return []
         delta = 0.05 if ok else -0.05
-        for raw_cid in guia.get("chunk_ids") or []:
-            if isinstance(raw_cid, int) and raw_cid > 0:
-                try:
-                    adjustments.append(record_l5_utility(raw_cid, delta, cfg=eff_cfg, db_path=target_db))
-                except (ValueError, FileNotFoundError):
-                    continue
+        for it in matched:
+            try:
+                adjustments.append(
+                    record_l5_utility(it["id"], delta, cfg=eff_cfg, db_path=target_db, db_timeout=db_timeout)
+                )
+            except (ValueError, FileNotFoundError):
+                continue
         guia["applied"] = True
         guia["outcome_ok"] = bool(ok)
         guia["delta_applied"] = delta
@@ -2245,13 +2323,14 @@ def record_l5_utility(
     delta: float,
     cfg: dict | None = None,
     db_path: Path | None = None,
+    db_timeout: float = 15.0,
 ) -> dict:
     """Adjusts chunk utility weight in public DB within clamped [0.3, 2.0]."""
     cfg = cfg or load_config()
     target_db = db_path or cfg["db_path"]
     if not target_db.exists():
         raise FileNotFoundError(f"Public DB not found: {target_db}")
-    conn = connect_db(target_db)
+    conn = connect_db(target_db, timeout=db_timeout)
     try:
         with write_tx(conn):
             cur = conn.execute(
@@ -2265,6 +2344,25 @@ def record_l5_utility(
     finally:
         conn.close()
     return {"id": chunk_id, "utility": new_val}
+
+
+def _extract_existing_antibody_symptoms(existing_txt: str) -> set[str]:
+    """Extracts normalized Symptom-column strings from ANT-* markdown table rows."""
+    row_re = re.compile(r"^\|\s*ANT-[A-Za-z0-9\-]+\s*\|\s*[^|]+?\s*\|\s*([^|]+?)\s*\|")
+    syms: set[str] = set()
+    for raw in existing_txt.splitlines():
+        m = row_re.match(raw.strip())
+        if not m:
+            continue
+        sym_raw = m.group(1).strip()
+        sym_norm = normalize_text(sym_raw)
+        if sym_norm:
+            syms.add(sym_norm)
+        if ": " in sym_raw:
+            sub_norm = normalize_text(sym_raw.split(": ", 1)[1].strip())
+            if sub_norm:
+                syms.add(sub_norm)
+    return syms
 
 
 def _resolve_inbox_dest(compartment: str, cfg: dict) -> Path:
@@ -2339,6 +2437,10 @@ def save_fact(
         ant_id = f"ANT-{datetime.now().strftime('%m%d%H%M')}-{uuid.uuid4().hex[:4]}"
         symptom_txt = cont_clean if proj_clean in ("consolidation", "general") else f"{proj_clean}: {cont_clean}"
         rule_txt = rule_clean or f"Registered automatically (scope: {scope})"
+        if initial_utility is not None:
+            init_u = round(max(0.3, min(2.0, float(initial_utility))), 4)
+            if "(init_utility:" not in rule_txt.lower():
+                rule_txt = f"{rule_txt} (init_utility: {init_u})"
         block = f"| {ant_id} | {compartment} | {symptom_txt} | {rule_txt} |\n"
         symptom_norm = normalize_text(cont_clean)
         dest_db = target_db
@@ -2354,7 +2456,7 @@ def save_fact(
     with fsio.file_lock(dest):
         if fact_type == "antibody" and dest.exists() and symptom_norm:
             existing_txt, _ = fsio.read_text_clean(dest)
-            if symptom_norm in normalize_text(existing_txt):
+            if symptom_norm in _extract_existing_antibody_symptoms(existing_txt):
                 return {
                     "saved_to": rel_ws,
                     "chunks_reindexed": 0,
@@ -2533,6 +2635,8 @@ def log_dpo_pair(
                 "rejected": r_clean,
                 "chosen": c_clean,
             }
+            if initial_utility is not None:
+                obj["initial_utility"] = round(max(0.3, min(2.0, float(initial_utility))), 4)
             line_out = json.dumps(obj, ensure_ascii=False) + "\n"
             prev_sha, start_line = _snapshot_file_for_append(dest, cfg, use_emb)
             fsio._append_unlocked(dest, line_out)
