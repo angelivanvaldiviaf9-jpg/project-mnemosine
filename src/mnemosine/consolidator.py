@@ -12,6 +12,8 @@ import json
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.request
 from collections import defaultdict
 from contextlib import nullcontext
@@ -353,15 +355,19 @@ def append_to_inbox(
             with fsio.file_lock(dest):
                 conn = engine.connect_db(Path(raw_db))
                 try:
+                    prev_sha, start_line = engine._snapshot_file_for_append(dest, cfg, use_emb)
                     fsio._append_unlocked(dest, block_text, header=header)
-                    _, n = engine.index_file(
+                    n = engine.index_appended_block(
                         conn,
                         dest,
                         rel_ws,
                         comp_real,
                         cfg,
-                        force=True,
+                        prev_sha=prev_sha,
+                        start_line=start_line,
+                        appended_text=block_text,
                         use_embeddings=use_emb,
+                        source="consolidator",
                     )
                 finally:
                     conn.close()
@@ -385,6 +391,7 @@ def run_decay_and_promotion(
     expiry_days: int = 60,
     dry_run: bool = False,
     reindex: bool = True,
+    archive: bool = False,
 ) -> dict:
     """Marks expired one_off inbox entries as [historical] and detects repeated patterns to promote."""
     seen_paths: set[Path] = set()
@@ -398,6 +405,7 @@ def run_decay_and_promotion(
     today = datetime.now().date()
     reviewed = 0
     expired = 0
+    archived_count = 0
     chunks_reindexed = 0
     skipped_invalid: list[str] = []
     occurrences: dict[str, dict] = defaultdict(lambda: {"count": 0, "text": "", "file": ""})
@@ -418,7 +426,8 @@ def run_decay_and_promotion(
             if not inbox_path.exists():
                 continue
             reviewed += 1
-            lines = inbox_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            raw_inbox, _ = fsio.read_text_clean(inbox_path)
+            lines = raw_inbox.splitlines()
             preamble: list[str] = []
             sections: list[tuple[str, list[str]]] = []
             cur_hdr: str | None = None
@@ -539,6 +548,45 @@ def run_decay_and_promotion(
                     for r_b in retained:
                         _record_occ(r_b)
 
+            if archive and not dry_run:
+                arch_sections: list[str] = []
+                kept_lines: list[str] = []
+                pre_done = False
+                cur_sec_lines: list[str] = []
+                cur_sec_hist = False
+
+                def _flush_arch() -> None:
+                    nonlocal archived_count
+                    if not cur_sec_lines:
+                        return
+                    if cur_sec_hist:
+                        arch_sections.append("\n".join(cur_sec_lines).rstrip())
+                        archived_count += 1
+                    else:
+                        kept_lines.extend(cur_sec_lines)
+
+                for ln in new_lines:
+                    if ln.startswith("## ["):
+                        pre_done = True
+                        _flush_arch()
+                        cur_sec_lines = [ln]
+                        low_ln = ln.lower()
+                        cur_sec_hist = "[historical" in low_ln or "[superseded" in low_ln
+                    elif not pre_done:
+                        kept_lines.append(ln)
+                    else:
+                        cur_sec_lines.append(ln)
+                _flush_arch()
+
+                if arch_sections:
+                    arch_dir = Path(cfg["memory_dir"]) / "backups" / "archive"
+                    arch_file = arch_dir / f"{comp}_archive.md"
+                    arch_header = f"# Archived Inbox Entries ({comp})\n\n"
+                    arch_block = "\n\n".join(arch_sections) + "\n\n"
+                    fsio.locked_append_text(arch_file, arch_block, header=arch_header)
+                    new_lines = kept_lines
+                    changed = True
+
             if changed and not dry_run:
                 raw_db = cfg.get("db_path")
                 if reindex and raw_db is not None and Path(raw_db).exists():
@@ -571,6 +619,7 @@ def run_decay_and_promotion(
     return {
         "inboxes_reviewed": reviewed,
         "expired": expired,
+        "archived": archived_count,
         "chunks_reindexed": chunks_reindexed,
         "promotion_candidates": candidates,
         "skipped_invalid": skipped_invalid,
@@ -589,6 +638,7 @@ def main() -> None:
     parser.add_argument("--allow-personal", action="store_true", help="Allow routing personal items into personal/inbox.md")
     parser.add_argument("--legacy-ollama", action="store_true", help="Explicitly opt into local Ollama chat endpoint")
     parser.add_argument("--decay", action="store_true", help="Run expiry decay and promotion detection on public inboxes")
+    parser.add_argument("--archive", action="store_true", help="Move [historical]/[superseded] sections to backups/archive during --decay")
     parser.add_argument("--days", type=int, default=60, help="Expiry threshold in days for --decay (default: 60)")
     parser.add_argument("--dry-run", action="store_true", help="Validate and print output without writing to disk")
     args = parser.parse_args()
@@ -596,7 +646,7 @@ def main() -> None:
     cfg = load_config(args.config)
 
     if args.decay:
-        res_dec = run_decay_and_promotion(cfg, expiry_days=args.days, dry_run=args.dry_run)
+        res_dec = run_decay_and_promotion(cfg, expiry_days=args.days, dry_run=args.dry_run, archive=args.archive)
         print(json.dumps(res_dec, ensure_ascii=False, indent=2))
         return
 

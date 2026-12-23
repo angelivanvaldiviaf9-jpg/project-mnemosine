@@ -16,6 +16,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.request
@@ -918,7 +919,10 @@ def index_file(
     else:
         embs = [None] * len(new_chunks)
 
-    stored_sha = f"partial:{sha[:16]}" if bad_lines > 0 else sha
+    if bad_lines > 0:
+        stored_sha = f"partial:{sha[:16]}"
+    else:
+        stored_sha = sha
     conn.execute("DELETE FROM chunks WHERE path = ?", (rel,))
     conn.execute("DELETE FROM files WHERE path = ?", (rel,))
     conn.execute(
@@ -938,6 +942,93 @@ def index_file(
     _apply_supersedes(conn)
     conn.commit()
     return True, len(new_chunks)
+
+
+def _snapshot_file_for_append(
+    fp: Path,
+    cfg: dict,
+    use_embeddings: bool,
+) -> tuple[str, int]:
+    """Captures current file SHA-256 signature and next 1-based line number under caller lock."""
+    target = Path(fp)
+    if not target.exists() or target.stat().st_size == 0:
+        return "", 1
+    raw_content, _ = fsio.read_text_clean(target)
+    sig = _compute_index_signature(cfg, use_embeddings)
+    prev_sha = hashlib.sha256(sig + raw_content.encode("utf-8")).hexdigest()
+    next_line = raw_content.count("\n") + (0 if raw_content.endswith("\n") else 1) + 1
+    return prev_sha, next_line
+
+
+def index_appended_block(
+    conn: sqlite3.Connection,
+    fp: Path,
+    rel: str,
+    default_comp: str,
+    cfg: dict,
+    *,
+    prev_sha: str,
+    start_line: int,
+    appended_text: str,
+    use_embeddings: bool = False,
+    source: str = "append",
+) -> int:
+    """Incrementally indexes only an appended block when prior file hash matches SQLite."""
+    row = conn.execute("SELECT sha256 FROM files WHERE path = ?", (rel,)).fetchone()
+    if not prev_sha or not row or row["sha256"] != prev_sha:
+        _, n = index_file(conn, fp, rel, default_comp, cfg, force=True, use_embeddings=use_embeddings)
+        return n
+
+    raw_full, _ = fsio.read_text_clean(fp)
+    sig = _compute_index_signature(cfg, use_embeddings)
+    new_sha = hashlib.sha256(sig + raw_full.encode("utf-8")).hexdigest()
+    mtime = fp.stat().st_mtime
+    scrubbed_block, _ = scrub_secrets(appended_text)
+    doc_date = _extract_doc_date(rel, scrubbed_block) or _extract_doc_date(rel, raw_full[:600])
+    anti_name = Path(cfg["antibodies_path"]).name.lower() if "antibodies_path" in cfg else "antibodies.md"
+
+    bad_lines = 0
+    if fp.suffix.lower() == ".jsonl":
+        new_chunks, bad_lines = _chunk_jsonl_checked(scrubbed_block, base_line=start_line)
+    elif fp.name.lower() == anti_name:
+        new_chunks = chunk_antibodies(rel, scrubbed_block, doc_date, base_line=start_line)
+    else:
+        new_chunks = chunk_markdown(rel, scrubbed_block, doc_date, base_line=start_line)
+
+    if bad_lines > 0:
+        _, n = index_file(conn, fp, rel, default_comp, cfg, force=True, use_embeddings=use_embeddings)
+        return n
+
+    if use_embeddings and new_chunks:
+        embs = get_embeddings([f"{c['heading']}\n{c['text']}" for c in new_chunks], cfg)
+    else:
+        embs = [None] * len(new_chunks)
+
+    seen_occ: dict[str, int] = {}
+    for ex in conn.execute("SELECT chunk_uid FROM chunks WHERE path = ?", (rel,)).fetchall():
+        parts = str(ex["chunk_uid"] or "").split(":")
+        if len(parts) >= 2:
+            bk = f"{parts[0]}:{parts[1]}"
+            occ_v = int(parts[2]) + 1 if len(parts) >= 3 and parts[2].isdigit() else 1
+            seen_occ[bk] = max(seen_occ.get(bk, 0), occ_v)
+
+    _insert_chunks_rows(
+        conn,
+        rel,
+        default_comp,
+        new_chunks,
+        embs,
+        seen_occ=seen_occ,
+        default_source=source,
+    )
+    conn.execute(
+        "UPDATE files SET sha256 = ?, mtime = ? WHERE path = ?",
+        (new_sha, mtime, rel),
+    )
+    if any(c.get("supersedes") for c in new_chunks):
+        _apply_supersedes(conn)
+    conn.commit()
+    return len(new_chunks)
 
 
 def _check_purge_guard(
@@ -1063,7 +1154,7 @@ def index_all(
 
 def _tokenize_query(query: str) -> list[str]:
     norm = normalize_text(query)
-    raw = re.findall(r"[a-z0-9_]{2,}", norm)
+    raw = re.findall(r"\w{2,}", norm, flags=re.UNICODE)
     tokens = [t for t in raw if t not in STOPWORDS] or raw
     seen = set()
     out = []
@@ -1072,6 +1163,32 @@ def _tokenize_query(query: str) -> list[str]:
             seen.add(t)
             out.append(t)
     return out[:14]
+
+
+def _log_retrieval_event(
+    cfg: dict,
+    tool: str,
+    query: str,
+    compartments: list[str],
+    results: list[dict],
+    elapsed_ms: float,
+) -> None:
+    log_raw = str(cfg.get("retrieval_log_path") or "").strip()
+    if not log_raw:
+        return
+    try:
+        ev = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "tool": tool,
+            "query_len": len(query or ""),
+            "compartments": list(compartments),
+            "result_ids": [r.get("id") for r in results],
+            "result_uids": [r.get("uid", "") for r in results],
+            "latency_ms": round(elapsed_ms, 2),
+        }
+        fsio.locked_append_text(Path(log_raw), json.dumps(ev, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        sys.stderr.write(f"[mnemosine] Retrieval log warning: {exc}\n")
 
 
 def _parse_iso_date(val: str) -> date | None:
@@ -1149,22 +1266,38 @@ def _search_conn(
 
     results = []
     tok_set = set(tokens)
+    tok_patterns = [
+        re.compile(rf"(?<!\w){re.escape(t)}" if len(t) >= 4 else rf"(?<!\w){re.escape(t)}(?!\w)", re.UNICODE)
+        for t in tokens
+    ]
     today = datetime.now().date()
     for r in rows:
         cid = r["id"]
-        bm_norm = (bm25_scores.get(cid, 0.0) / max_bm25) if cid in bm25_scores else 0.0
+        raw_bm = bm25_scores.get(cid, 0.0)
+        bm_rel = (raw_bm / max_bm25) if raw_bm > 0.0 else 0.0
+        bm_sat = (raw_bm / (raw_bm + 1.5)) if raw_bm > 0.0 else 0.0
+        bm_norm = (0.55 * bm_rel + 0.45 * bm_sat) if raw_bm > 0.0 else 0.0
         sem = 0.0
         if q_vec is not None and r["embedding"] is not None:
             sem = max(0.0, _cosine_dot(q_vec, r["embedding"]))
 
         head_norm = normalize_text(r["heading"] + " " + r["path"])
+        body_norm = normalize_text(r["text"])
+        haystack = f"{head_norm} {body_norm}"
         header_hits = sum(1 for t in tok_set if t in head_norm)
+        matched_tokens = sum(1 for pat in tok_patterns if pat.search(haystack)) if tok_patterns else 0
+
+        if tok_patterns and q_vec is None and matched_tokens == 0:
+            continue
+
+        cov = (matched_tokens / len(tok_patterns)) if tok_patterns else 1.0
+        cov_factor = 0.40 + 0.60 * cov
         header_boost = min(0.15, 0.04 * header_hits)
 
         if q_vec is not None and r["embedding"] is not None:
             score = 0.55 * sem + 0.35 * bm_norm + header_boost
         else:
-            score = 0.85 * bm_norm + header_boost
+            score = (0.85 * bm_norm + header_boost) * cov_factor
 
         if score <= 0.01 and cid not in bm25_scores and header_hits == 0:
             continue
@@ -1288,6 +1421,7 @@ def search(
         if q_embs and q_embs[0]:
             q_vec = _l2_normalize(q_embs[0])
 
+    t0 = time.perf_counter()
     results: list[dict] = []
     if pub_allowed and target_db.exists():
         for attempt in range(2):
@@ -1351,6 +1485,8 @@ def search(
     if record_usage and chosen:
         _record_usage(chosen, target_db, target_priv_db)
 
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    _log_retrieval_event(cfg, "search", query, allowed, chosen, elapsed_ms)
     return chosen
 
 
@@ -1825,8 +1961,20 @@ def save_fact(
     with fsio.file_lock(dest):
         conn = connect_db(dest_db)
         try:
+            prev_sha, start_line = _snapshot_file_for_append(dest, cfg, use_emb)
             fsio._append_unlocked(dest, block, header=header)
-            _, n = index_file(conn, dest, rel_ws, comp_real or compartment, cfg, force=True, use_embeddings=use_emb)
+            n = index_appended_block(
+                conn,
+                dest,
+                rel_ws,
+                comp_real or compartment,
+                cfg,
+                prev_sha=prev_sha,
+                start_line=start_line,
+                appended_text=block,
+                use_embeddings=use_emb,
+                source="save_fact",
+            )
         finally:
             conn.close()
 
@@ -1883,8 +2031,20 @@ def save_episode(
     with fsio.file_lock(dest):
         conn = connect_db(target_db)
         try:
+            prev_sha, start_line = _snapshot_file_for_append(dest, cfg, use_emb)
             fsio._append_unlocked(dest, block, header="# Episodic Cards\n\n")
-            _, n = index_file(conn, dest, rel_ws, comp_real, cfg, force=True, use_embeddings=use_emb)
+            n = index_appended_block(
+                conn,
+                dest,
+                rel_ws,
+                comp_real,
+                cfg,
+                prev_sha=prev_sha,
+                start_line=start_line,
+                appended_text=block,
+                use_embeddings=use_emb,
+                source="save_episode",
+            )
         finally:
             conn.close()
 
@@ -1949,8 +2109,21 @@ def log_dpo_pair(
                 "rejected": r_clean,
                 "chosen": c_clean,
             }
-            fsio._append_unlocked(dest, json.dumps(obj, ensure_ascii=False) + "\n")
-            _, n = index_file(conn, dest, rel_ws, comp_real, cfg, force=True, use_embeddings=use_emb)
+            line_out = json.dumps(obj, ensure_ascii=False) + "\n"
+            prev_sha, start_line = _snapshot_file_for_append(dest, cfg, use_emb)
+            fsio._append_unlocked(dest, line_out)
+            n = index_appended_block(
+                conn,
+                dest,
+                rel_ws,
+                comp_real,
+                cfg,
+                prev_sha=prev_sha,
+                start_line=start_line,
+                appended_text=line_out,
+                use_embeddings=use_emb,
+                source="log_dpo_pair",
+            )
         finally:
             conn.close()
     return {"id": obj["id"], "saved_to": rel_ws, "chunks_reindexed": n, "secrets_redacted": s1 + s2 + s3}
@@ -2018,13 +2191,18 @@ def drift_scan(cfg: dict | None = None) -> dict:
                     continue
                 if any(bad in cand for bad in ("*", "<", ">", "{", "}", "...", "http", "[")):
                     continue
+                if Path(cand).is_absolute() or ".." in cand.replace("\\", "/").split("/"):
+                    continue
                 if cand.rstrip("/") in ("src", "templates", "examples", "docs", "scripts", "tests", ".agents"):
                     continue
                 if cand in seen_in_file:
                     continue
+                cand_resolved = (ws_root / cand).resolve(strict=False)
+                if not cand_resolved.is_relative_to(ws_resolved):
+                    continue
                 seen_in_file.add(cand)
                 refs_verified += 1
-                if not (ws_root / cand).exists():
+                if not cand_resolved.exists():
                     broken.append({"file": rel_ws, "line": lineno, "referenced_path": cand})
 
     return {
