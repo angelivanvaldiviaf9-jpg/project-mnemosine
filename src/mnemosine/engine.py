@@ -16,6 +16,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.error
@@ -2008,6 +2009,7 @@ def get_task_guidance(
     max_antibodies: int = 3,
     max_tokens: int = 700,
     dirty_cooldown: float | None = None,
+    record_state: bool = True,
     cfg: dict | None = None,
     db_path: Path | None = None,
 ) -> dict:
@@ -2135,12 +2137,107 @@ def get_task_guidance(
         dpo_out.append(item)
         used_chars += t_len
 
+    if record_state and (anti_out or dpo_out):
+        try:
+            save_l5_guidance_state([x["id"] for x in [*anti_out, *dpo_out]], cfg=cfg, db_path=target_db)
+        except Exception as exc:
+            sys.stderr.write(f"[mnemosine] L5 state save skipped: {exc}\n")
+
     return {
         "task": task,
         "dpo_pairs": dpo_out,
         "antibodies": anti_out,
         "tokens_est": used_chars // 4,
     }
+
+
+def resolve_runtime_dir(cfg: dict | None = None, db_path: Path | None = None) -> Path:
+    """Returns a runtime state directory outside the workspace (honors MNEMOSINE_STATE_DIR)."""
+    env_dir = os.environ.get("MNEMOSINE_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if db_path is not None:
+        target_db = Path(db_path)
+    elif cfg is not None and cfg.get("db_path"):
+        target_db = Path(cfg["db_path"])
+    else:
+        target_db = Path(load_config()["db_path"])
+    base_name = f"mnemosine_state_{os.getuid()}" if hasattr(os, "getuid") else "mnemosine_state"
+    db_hash = hashlib.sha256(str(target_db.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / base_name / db_hash
+
+
+def save_l5_guidance_state(
+    chunk_ids: list[int],
+    state_path: Path | None = None,
+    cfg: dict | None = None,
+    db_path: Path | None = None,
+) -> Path | None:
+    """Persists chunk IDs served by get_task_guidance for automated L5 utility feedback."""
+    if os.environ.get("MNEMOSINE_NO_HOOK_STATE") == "1" and state_path is None:
+        return None
+    sp = Path(state_path) if state_path is not None else (resolve_runtime_dir(cfg, db_path) / "l5_state.json")
+    clean_ids = [int(x) for x in chunk_ids if isinstance(x, int) and x > 0][:10]
+    with fsio.file_lock(sp):
+        data: dict = {}
+        if sp.exists():
+            try:
+                loaded = json.loads(sp.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, json.JSONDecodeError):
+                data = {}
+        data["last_l5_guidance"] = {
+            "chunk_ids": clean_ids,
+            "epoch": int(time.time()),
+            "applied": False,
+        }
+        fsio.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2))
+    return sp
+
+
+def apply_recent_l5_feedback(
+    ok: bool,
+    *,
+    state_path: Path | None = None,
+    db_path: Path | None = None,
+    cfg: dict | None = None,
+    window_sec: int = 1800,
+) -> list[dict]:
+    """Adjusts utility (+0.05 PASS / -0.05 FAIL) for recent unapplied L5 guidance within window_sec."""
+    if os.environ.get("MNEMOSINE_NO_HOOK_STATE") == "1" and state_path is None:
+        return []
+    eff_cfg = cfg or load_config()
+    target_db = Path(db_path) if db_path is not None else Path(eff_cfg["db_path"])
+    sp = Path(state_path) if state_path is not None else (resolve_runtime_dir(eff_cfg, target_db) / "l5_state.json")
+    if not sp.exists():
+        return []
+    adjustments: list[dict] = []
+    with fsio.file_lock(sp):
+        try:
+            data = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        if not isinstance(data, dict):
+            return []
+        guia = data.get("last_l5_guidance")
+        if not isinstance(guia, dict) or guia.get("applied"):
+            return []
+        if (int(time.time()) - int(guia.get("epoch") or 0)) > window_sec:
+            return []
+        delta = 0.05 if ok else -0.05
+        for raw_cid in guia.get("chunk_ids") or []:
+            if isinstance(raw_cid, int) and raw_cid > 0:
+                try:
+                    adjustments.append(record_l5_utility(raw_cid, delta, cfg=eff_cfg, db_path=target_db))
+                except (ValueError, FileNotFoundError):
+                    continue
+        guia["applied"] = True
+        guia["outcome_ok"] = bool(ok)
+        guia["delta_applied"] = delta
+        data["last_l5_guidance"] = guia
+        fsio.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2))
+    return adjustments
 
 
 def record_l5_utility(
@@ -2185,6 +2282,8 @@ def save_fact(
     validity: str = "active",
     scope: str = "one_off",
     supersedes: str = "",
+    rule: str = "",
+    initial_utility: float | None = None,
     cfg: dict | None = None,
     db_path: Path | None = None,
     personal_db_path: Path | None = None,
@@ -2221,18 +2320,27 @@ def save_fact(
     sup_sane = sanitize_free_text(
         supersedes, single_line=True, escape_pipes=True, escape_brackets=True, neutralize_meta=True
     )[:120]
+    rule_sane = sanitize_free_text(
+        rule, single_line=True, escape_pipes=True, escape_brackets=True, neutralize_meta=True
+    )[:400]
     proj_clean, s_p = scrub_secrets(proj_sane)
     cont_clean, s_c = scrub_secrets(cont_sane)
     sup_clean, s_s = scrub_secrets(sup_sane)
-    total_secrets = s_p + s_c + s_s
+    rule_clean, s_r = scrub_secrets(rule_sane)
+    total_secrets = s_p + s_c + s_s + s_r
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
 
+    ant_id = ""
+    symptom_norm = ""
     if fact_type == "antibody":
         dest: Path = Path(cfg["antibodies_path"])
         comp_real, rel_mem, rel_ws = _validate_write_dest(dest, "technical", cfg, public_only=True)
         header = "# Antibodies Registry\n\n| ID | Area | Failure / Symptom | Verifiable Rule |\n|---|---|---|---|\n"
         ant_id = f"ANT-{datetime.now().strftime('%m%d%H%M')}-{uuid.uuid4().hex[:4]}"
-        block = f"| {ant_id} | {compartment} | {proj_clean}: {cont_clean} | Registered automatically (scope: {scope}) |\n"
+        symptom_txt = cont_clean if proj_clean in ("consolidation", "general") else f"{proj_clean}: {cont_clean}"
+        rule_txt = rule_clean or f"Registered automatically (scope: {scope})"
+        block = f"| {ant_id} | {compartment} | {symptom_txt} | {rule_txt} |\n"
+        symptom_norm = normalize_text(cont_clean)
         dest_db = target_db
     else:
         dest = _resolve_inbox_dest(compartment, cfg)
@@ -2244,6 +2352,19 @@ def save_fact(
         dest_db = target_priv_db if compartment == "personal" else target_db
 
     with fsio.file_lock(dest):
+        if fact_type == "antibody" and dest.exists() and symptom_norm:
+            existing_txt, _ = fsio.read_text_clean(dest)
+            if symptom_norm in normalize_text(existing_txt):
+                return {
+                    "saved_to": rel_ws,
+                    "chunks_reindexed": 0,
+                    "compartment": comp_real,
+                    "scope": scope,
+                    "supersedes": sup_clean,
+                    "target_db": dest_db.name,
+                    "secrets_redacted": total_secrets,
+                    "duplicate": True,
+                }
         conn = connect_db(dest_db)
         try:
             prev_sha, start_line = _snapshot_file_for_append(dest, cfg, use_emb)
@@ -2260,6 +2381,13 @@ def save_fact(
                 use_embeddings=use_emb,
                 source="save_fact",
             )
+            if fact_type == "antibody" and initial_utility is not None and n > 0:
+                init_u = round(max(0.3, min(2.0, float(initial_utility))), 4)
+                with write_tx(conn):
+                    conn.execute(
+                        "UPDATE chunks SET utility = ? WHERE path = ? AND (heading LIKE ? OR text LIKE ?)",
+                        (init_u, rel_ws, f"%{ant_id}%", f"%{ant_id}%"),
+                    )
         finally:
             conn.close()
 
@@ -2347,6 +2475,7 @@ def log_dpo_pair(
     chosen: str,
     category: str = "style",
     generation: str = "gen1",
+    initial_utility: float | None = None,
     cfg: dict | None = None,
     db_path: Path | None = None,
     use_embeddings: bool | None = None,
@@ -2360,30 +2489,40 @@ def log_dpo_pair(
     p_clean, s1 = scrub_secrets(prompt.strip())
     r_clean, s2 = scrub_secrets(rejected.strip())
     c_clean, s3 = scrub_secrets(chosen.strip())
+    p_norm = normalize_text(p_clean)
+    c_norm = normalize_text(c_clean)
 
     dest: Path = Path(cfg["dpo_dataset_path"])
     comp_real, _rel_mem, rel_ws = _validate_write_dest(dest, "technical", cfg, public_only=True)
     with fsio.file_lock(dest):
+        idx = 1
+        if dest.exists():
+            raw_dpo, _ = fsio.read_text_clean(dest)
+            lines_nonempty = [l.strip() for l in raw_dpo.splitlines() if l.strip()]
+            max_id = 0
+            for raw_l in lines_nonempty:
+                try:
+                    prev_obj = json.loads(raw_l)
+                    if isinstance(prev_obj, dict):
+                        m_id = re.match(r"^dpo-(\d+)$", str(prev_obj.get("id", "")))
+                        if m_id:
+                            max_id = max(max_id, int(m_id.group(1)))
+                        if (
+                            normalize_text(str(prev_obj.get("prompt", ""))) == p_norm
+                            and normalize_text(str(prev_obj.get("chosen", ""))) == c_norm
+                        ):
+                            return {
+                                "id": str(prev_obj.get("id", "")),
+                                "saved_to": rel_ws,
+                                "chunks_reindexed": 0,
+                                "secrets_redacted": s1 + s2 + s3,
+                                "duplicate": True,
+                            }
+                except json.JSONDecodeError:
+                    continue
+            idx = max(max_id + 1, len(lines_nonempty) + 1)
         conn = connect_db(target_db)
         try:
-            idx = 1
-            if dest.exists():
-                lines_nonempty = [
-                    l.strip()
-                    for l in dest.read_text(encoding="utf-8", errors="replace").splitlines()
-                    if l.strip()
-                ]
-                max_id = 0
-                for raw_l in lines_nonempty:
-                    try:
-                        prev_obj = json.loads(raw_l)
-                        if isinstance(prev_obj, dict):
-                            m_id = re.match(r"^dpo-(\d+)$", str(prev_obj.get("id", "")))
-                            if m_id:
-                                max_id = max(max_id, int(m_id.group(1)))
-                    except json.JSONDecodeError:
-                        continue
-                idx = max(max_id + 1, len(lines_nonempty) + 1)
             obj = {
                 "id": f"dpo-{idx:03d}",
                 "uid": uuid.uuid4().hex[:8],
@@ -2409,6 +2548,13 @@ def log_dpo_pair(
                 use_embeddings=use_emb,
                 source="log_dpo_pair",
             )
+            if initial_utility is not None and n > 0:
+                init_u = round(max(0.3, min(2.0, float(initial_utility))), 4)
+                with write_tx(conn):
+                    conn.execute(
+                        "UPDATE chunks SET utility = ? WHERE path = ? AND line_start >= ?",
+                        (init_u, rel_ws, start_line),
+                    )
         finally:
             conn.close()
     return {"id": obj["id"], "saved_to": rel_ws, "chunks_reindexed": n, "secrets_redacted": s1 + s2 + s3}
