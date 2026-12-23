@@ -9,6 +9,7 @@ comment /* ... */ and string literal stripping).
 
 import argparse
 import json
+import posixpath
 import re
 import sys
 import zipfile
@@ -44,21 +45,58 @@ BLACKLIST_PATTERNS = [
 ]
 
 
+MAX_ZIP_ENTRIES = 500
+MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+MAX_XML_MEMBER_BYTES = 10 * 1024 * 1024
+_UNSAFE_XML_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.I)
+
+
+class UnverifiableFileError(ValueError):
+    """Raised when an OOXML package is corrupt, incomplete, unsafe, or exceeds size limits."""
+
+
+def _validate_zip_limits(zf: zipfile.ZipFile) -> None:
+    infos = zf.infolist()
+    if len(infos) > MAX_ZIP_ENTRIES:
+        raise UnverifiableFileError(f"ZIP entry limit exceeded ({len(infos)} > {MAX_ZIP_ENTRIES})")
+    total_size = 0
+    for info in infos:
+        if info.file_size > MAX_XML_MEMBER_BYTES and info.filename.lower().endswith((".xml", ".rels")):
+            raise UnverifiableFileError(f"XML member exceeds limit: {info.filename} ({info.file_size} bytes)")
+        total_size += max(0, info.file_size)
+        if total_size > MAX_ZIP_UNCOMPRESSED_BYTES:
+            raise UnverifiableFileError(f"ZIP uncompressed size limit exceeded (> {MAX_ZIP_UNCOMPRESSED_BYTES} bytes)")
+
+
+def _safe_read_xml_member(zf: zipfile.ZipFile, member_name: str) -> ET.Element:
+    norm_name = posixpath.normpath(member_name.replace("\\", "/")).lstrip("/")
+    if not norm_name or norm_name.startswith("..") or "/../" in f"/{norm_name}/":
+        raise UnverifiableFileError(f"Unsafe ZIP member path: {member_name}")
+    with zf.open(norm_name, "r") as fh:
+        raw = fh.read(MAX_XML_MEMBER_BYTES + 1)
+    if len(raw) > MAX_XML_MEMBER_BYTES:
+        raise UnverifiableFileError(f"XML member decompressed beyond {MAX_XML_MEMBER_BYTES} bytes: {norm_name}")
+    if _UNSAFE_XML_RE.search(raw):
+        raise UnverifiableFileError(f"Unsafe XML declaration (DOCTYPE/ENTITY) in {norm_name}")
+    return ET.fromstring(raw)
+
+
 def _extract_docx_blocks(path: Path) -> list[tuple[str, str]]:
     blocks = []
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
     with zipfile.ZipFile(path, "r") as zf:
+        _validate_zip_limits(zf)
         names = set(zf.namelist())
-        targets: list[tuple[str, str]] = []
-        if "word/document.xml" in names:
-            targets.append(("word/document.xml", "paragraph"))
+        if "word/document.xml" not in names:
+            raise UnverifiableFileError("Missing required word/document.xml in DOCX package")
+        targets: list[tuple[str, str]] = [("word/document.xml", "paragraph")]
         for h_name in sorted(n for n in names if re.match(r"word/header\d*\.xml$", n)):
             targets.append((h_name, f"{Path(h_name).stem} p"))
         for f_name in sorted(n for n in names if re.match(r"word/footer\d*\.xml$", n)):
             targets.append((f_name, f"{Path(f_name).stem} p"))
 
         for xml_name, prefix in targets:
-            root = ET.fromstring(zf.read(xml_name))
+            root = _safe_read_xml_member(zf, xml_name)
             for idx, p in enumerate(root.findall(".//w:p", ns), start=1):
                 txt = "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
                 if txt:
@@ -77,57 +115,217 @@ def analyze_text_blocks(blocks: list[tuple[str, str]]) -> list[dict]:
     return findings
 
 
+def _extract_lst_style_sz(lst_el: ET.Element | None, ns: dict[str, str]) -> dict[int, float]:
+    out: dict[int, float] = {}
+    if lst_el is None:
+        return out
+    a_ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    for child in list(lst_el):
+        tag_local = child.tag.replace(a_ns, "")
+        lvl: int | None = None
+        if tag_local == "defPPr":
+            lvl = -1
+        elif re.match(r"^lvl([1-9])pPr$", tag_local):
+            lvl = int(tag_local[3]) - 1
+        if lvl is None:
+            continue
+        dr = child.find("a:defRPr", ns)
+        if dr is not None and dr.get("sz") and dr.get("sz").isdigit():
+            out[lvl] = int(dr.get("sz")) / 100.0
+    if -1 in out and 0 not in out:
+        out[0] = out[-1]
+    return out
+
+
+def _resolve_rel_target(base_part: str, target: str) -> str:
+    if target.startswith("/"):
+        return posixpath.normpath(target.lstrip("/"))
+    base_dir = posixpath.dirname(base_part)
+    return posixpath.normpath(posixpath.join(base_dir, target)).lstrip("/")
+
+
+def _load_slide_inheritance(zf: zipfile.ZipFile, slide_name: str, ns: dict[str, str]) -> dict:
+    info: dict = {
+        "layout_ph": {},
+        "master": {"title": {}, "body": {}, "other": {}},
+    }
+    names = set(zf.namelist())
+    rels_name = posixpath.join(
+        posixpath.dirname(slide_name),
+        "_rels",
+        f"{posixpath.basename(slide_name)}.rels",
+    )
+    if rels_name not in names:
+        return info
+
+    layout_path = None
+    try:
+        rels_root = _safe_read_xml_member(zf, rels_name)
+    except (UnverifiableFileError, ET.ParseError, KeyError):
+        return info
+    for rel in rels_root:
+        if "slidelayout" in (rel.get("Type") or "").lower():
+            cand = _resolve_rel_target(slide_name, rel.get("Target") or "")
+            if cand in names and not cand.startswith(".."):
+                layout_path = cand
+            break
+    if not layout_path:
+        return info
+
+    try:
+        layout_root = _safe_read_xml_member(zf, layout_path)
+    except (UnverifiableFileError, ET.ParseError, KeyError):
+        return info
+    for sp in layout_root.findall(".//p:sp", ns):
+        ph = sp.find(".//p:ph", ns)
+        if ph is None:
+            continue
+        ph_type = ph.get("type") or "body"
+        tx_body = sp.find("p:txBody", ns)
+        if tx_body is not None:
+            sz_map = _extract_lst_style_sz(tx_body.find("a:lstStyle", ns), ns)
+            if sz_map:
+                info["layout_ph"][ph_type] = sz_map
+
+    layout_rels = posixpath.join(
+        posixpath.dirname(layout_path),
+        "_rels",
+        f"{posixpath.basename(layout_path)}.rels",
+    )
+    if layout_rels not in names:
+        return info
+    master_path = None
+    try:
+        lrels_root = _safe_read_xml_member(zf, layout_rels)
+    except (UnverifiableFileError, ET.ParseError, KeyError):
+        return info
+    for rel in lrels_root:
+        if "slidemaster" in (rel.get("Type") or "").lower():
+            cand = _resolve_rel_target(layout_path, rel.get("Target") or "")
+            if cand in names and not cand.startswith(".."):
+                master_path = cand
+            break
+    if not master_path:
+        return info
+
+    try:
+        master_root = _safe_read_xml_member(zf, master_path)
+    except (UnverifiableFileError, ET.ParseError, KeyError):
+        return info
+    tx_styles = master_root.find("p:txStyles", ns)
+    if tx_styles is not None:
+        info["master"]["title"] = _extract_lst_style_sz(tx_styles.find("p:titleStyle", ns), ns)
+        info["master"]["body"] = _extract_lst_style_sz(tx_styles.find("p:bodyStyle", ns), ns)
+        info["master"]["other"] = _extract_lst_style_sz(tx_styles.find("p:otherStyle", ns), ns)
+    return info
+
+
 def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
     findings = []
     text_blocks = []
     sizes_seen = []
     inherited_runs = 0
+    resolved_inherited_runs = 0
     slides_count = 0
 
-    with zipfile.ZipFile(path, "r") as zf:
-        slide_files = sorted(
-            [n for n in zf.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)],
-            key=lambda x: int(re.search(r"(\d+)", x).group(1)),
-        )
-        slides_count = len(slide_files)
-        ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
-        for sname in slide_files:
-            snum = int(re.search(r"(\d+)", sname).group(1))
-            root = ET.fromstring(zf.read(sname))
-            for p_idx, p in enumerate(root.findall(".//a:p", ns), start=1):
-                ppr = p.find("a:pPr", ns)
-                def_sz = None
-                if ppr is not None:
-                    dr = ppr.find("a:defRPr", ns)
-                    if dr is not None and dr.get("sz"):
-                        def_sz = int(dr.get("sz")) / 100.0
-                parts = []
-                for r in p.findall("a:r", ns):
-                    t_el = r.find("a:t", ns)
-                    t_val = (t_el.text or "") if t_el is not None else ""
-                    if not t_val.strip():
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            _validate_zip_limits(zf)
+            slide_files = sorted(
+                [n for n in zf.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)],
+                key=lambda x: int(re.search(r"(\d+)", x).group(1)),
+            )
+            slides_count = len(slide_files)
+            if slides_count == 0:
+                raise UnverifiableFileError("PPTX contains no slides")
+            ns = {
+                "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+                "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+            }
+            for sname in slide_files:
+                snum = int(re.search(r"(\d+)", sname).group(1))
+                root = _safe_read_xml_member(zf, sname)
+                inheritance = _load_slide_inheritance(zf, sname, ns)
+                shapes = root.findall(".//p:sp", ns)
+                containers = shapes if shapes else [root]
+                p_idx = 0
+                for sp in containers:
+                    ph = sp.find(".//p:ph", ns) if sp is not root else None
+                    ph_type = ph.get("type") if ph is not None else None
+                    if ph_type in ("sldNum", "ftr", "dt"):
                         continue
-                    parts.append(t_val)
-                    rpr = r.find("a:rPr", ns)
-                    sz_val = def_sz
-                    if rpr is not None and rpr.get("sz"):
-                        sz_val = int(rpr.get("sz")) / 100.0
-                    if sz_val is None:
-                        inherited_runs += 1
-                    else:
-                        sizes_seen.append(sz_val)
-                        if sz_val < min_pt and len(t_val.strip()) > 15:
-                            findings.append(
-                                {
-                                    "category": "pptx_readability",
-                                    "rule": f"Text smaller than {min_pt:.0f} pt ({sz_val:.1f} pt)",
-                                    "location": f"slide {snum}, p {p_idx}",
-                                    "snippet": t_val.strip()[:120],
-                                }
-                            )
-                joined = "".join(parts).strip()
-                if joined:
-                    text_blocks.append((f"slide {snum}", joined))
+                    tx_body = sp.find("p:txBody", ns) if sp is not root else sp
+                    sp_lst = _extract_lst_style_sz(tx_body.find("a:lstStyle", ns), ns) if tx_body is not None else {}
+
+                    for p in (tx_body.findall(".//a:p", ns) if tx_body is not None else []):
+                        p_idx += 1
+                        ppr = p.find("a:pPr", ns)
+                        def_sz = None
+                        lvl = 0
+                        if ppr is not None:
+                            if ppr.get("lvl") and ppr.get("lvl").isdigit():
+                                lvl = int(ppr.get("lvl"))
+                            dr = ppr.find("a:defRPr", ns)
+                            if dr is not None and dr.get("sz") and dr.get("sz").isdigit():
+                                def_sz = int(dr.get("sz")) / 100.0
+
+                        inherited_base = None
+                        if def_sz is None:
+                            if lvl in sp_lst:
+                                inherited_base = sp_lst[lvl]
+                            elif ph_type and ph_type in inheritance["layout_ph"] and lvl in inheritance["layout_ph"][ph_type]:
+                                inherited_base = inheritance["layout_ph"][ph_type][lvl]
+                            elif ph_type in ("title", "ctrTitle"):
+                                inherited_base = inheritance["master"]["title"].get(lvl) or inheritance["master"]["title"].get(0)
+                            elif ph_type is not None:
+                                inherited_base = inheritance["master"]["body"].get(lvl) or inheritance["master"]["body"].get(0)
+                            else:
+                                inherited_base = inheritance["master"]["other"].get(lvl) or inheritance["master"]["other"].get(0)
+
+                        parts = []
+                        for r in p.findall("a:r", ns):
+                            t_el = r.find("a:t", ns)
+                            t_val = (t_el.text or "") if t_el is not None else ""
+                            if not t_val.strip():
+                                continue
+                            parts.append(t_val)
+                            rpr = r.find("a:rPr", ns)
+                            sz_val = def_sz
+                            from_inherited = False
+                            if rpr is not None and rpr.get("sz") and rpr.get("sz").isdigit():
+                                sz_val = int(rpr.get("sz")) / 100.0
+                            elif sz_val is None and inherited_base is not None:
+                                sz_val = inherited_base
+                                from_inherited = True
+
+                            if sz_val is None:
+                                inherited_runs += 1
+                            else:
+                                if from_inherited:
+                                    resolved_inherited_runs += 1
+                                sizes_seen.append(sz_val)
+                                if sz_val < min_pt and len(t_val.strip()) > 15:
+                                    lbl = f"inherited {sz_val:.1f} pt" if from_inherited else f"{sz_val:.1f} pt"
+                                    findings.append(
+                                        {
+                                            "category": "pptx_readability",
+                                            "rule": f"Text smaller than {min_pt:.0f} pt ({lbl})",
+                                            "location": f"slide {snum}, p {p_idx}",
+                                            "snippet": t_val.strip()[:120],
+                                        }
+                                    )
+                        joined = "".join(parts).strip()
+                        if joined:
+                            text_blocks.append((f"slide {snum}", joined))
+    except (UnverifiableFileError, zipfile.BadZipFile, KeyError, ET.ParseError, OSError) as exc:
+        return {
+            "file": str(path),
+            "type": "pptx",
+            "ok": False,
+            "status": "UNVERIFIABLE",
+            "error": str(exc),
+            "findings": [],
+        }
 
     findings.extend(analyze_text_blocks(text_blocks))
     return {
@@ -137,7 +335,9 @@ def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
         "min_pt": min(sizes_seen) if sizes_seen else None,
         "max_pt": max(sizes_seen) if sizes_seen else None,
         "inherited_runs_count": inherited_runs,
+        "resolved_inherited_runs_count": resolved_inherited_runs,
         "ok": len(findings) == 0,
+        "status": "PASS" if len(findings) == 0 else "FAIL",
         "findings": findings,
     }
 
@@ -253,9 +453,26 @@ def validate_file(path_str: str) -> dict:
     if ext == ".java":
         return validate_java(path=p)
     if ext == ".docx":
-        blocks = _extract_docx_blocks(p)
+        try:
+            blocks = _extract_docx_blocks(p)
+        except (UnverifiableFileError, zipfile.BadZipFile, KeyError, ET.ParseError, OSError) as exc:
+            return {
+                "file": str(p),
+                "type": "docx",
+                "ok": False,
+                "status": "UNVERIFIABLE",
+                "error": str(exc),
+                "findings": [],
+            }
         f = analyze_text_blocks(blocks)
-        return {"file": str(p), "type": "docx", "blocks": len(blocks), "ok": len(f) == 0, "findings": f}
+        return {
+            "file": str(p),
+            "type": "docx",
+            "blocks": len(blocks),
+            "ok": len(f) == 0,
+            "status": "PASS" if len(f) == 0 else "FAIL",
+            "findings": f,
+        }
     text = p.read_text(encoding="utf-8", errors="replace")
     blocks = [(f"line {i}", l) for i, l in enumerate(text.splitlines(), start=1) if l.strip()]
     f = analyze_text_blocks(blocks)
