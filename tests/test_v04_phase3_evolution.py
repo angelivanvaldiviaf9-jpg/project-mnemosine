@@ -504,6 +504,100 @@ class TestV04Phase3Evolution(unittest.TestCase):
             self.assertLessEqual(len(msg), 340)
             self.assertIn("(run consolidator --batch-queue)", msg)
 
+    def test_cross_phase_batch_queue_l5_promotion_and_per_item_feedback(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            _, cfg = _make_workspace(tmp)
+            engine.index_all(cfg=cfg, use_embeddings=False)
+            q_path = tmp / "rt" / "consolidation_queue.jsonl"
+            q_path.parent.mkdir(parents=True, exist_ok=True)
+            repeated_anti = {
+                "new_facts": [],
+                "dpo_pairs": [],
+                "antibodies": [{"area": "technical", "error": "Forgot timeout=15 on HTTP call", "rule": "Always pass timeout=15."}],
+            }
+            for idx, cid in enumerate(("conv-alpha", "conv-beta")):
+                q_path.write_text(
+                    json.dumps({"hash": f"q{idx}", "conversation_id": cid, "text": "Fix timeout=15 always", "consolidated": False}) + "\n",
+                    encoding="utf-8",
+                )
+                consolidator.process_consolidation_queue(
+                    cfg, analyzer_fn=lambda _p: repeated_anti, queue_path=q_path
+                )
+            dec = consolidator.run_decay_and_promotion(cfg, promote_repeated_l5=True)
+            self.assertEqual(dec["l5_promoted"]["antibodies"], 1)
+            self.assertGreaterEqual(dec["promotion_candidates"][0]["distinct_sessions"], 2)
+
+            # Per-item L5 feedback: technical PASS does not block subsequent style FAIL
+            engine.save_fact("technical", "http", "antibody", "Unique tech err", rule="Tech rule", initial_utility=1.0, cfg=cfg)
+            engine.save_fact("style", "docs", "antibody", "Unique style err", rule="Style rule", initial_utility=1.0, cfg=cfg)
+            conn = engine.connect_db_readonly(cfg["db_path"])
+            try:
+                t_id = conn.execute("SELECT id FROM chunks WHERE compartment='technical' AND text LIKE '%Unique tech err%'").fetchone()["id"]
+                s_id = conn.execute("SELECT id FROM chunks WHERE compartment='style' AND text LIKE '%Unique style err%'").fetchone()["id"]
+            finally:
+                conn.close()
+            sp = tmp / "rt" / "l5_state.json"
+            engine.save_l5_guidance_state(
+                [{"id": t_id, "compartment": "technical"}, {"id": s_id, "compartment": "style"}],
+                state_path=sp,
+                conversation_id="conv-fb",
+            )
+            a1 = engine.apply_recent_l5_feedback(True, state_path=sp, db_path=cfg["db_path"], cfg=cfg, compartments=["technical", "academic"], conversation_id="conv-fb")
+            a2 = engine.apply_recent_l5_feedback(False, state_path=sp, db_path=cfg["db_path"], cfg=cfg, compartments=["style", "academic"], conversation_id="conv-fb")
+            a3 = engine.apply_recent_l5_feedback(False, state_path=sp, db_path=cfg["db_path"], cfg=cfg, compartments=["style", "academic"], conversation_id="conv-fb")
+            self.assertEqual([x["id"] for x in a1], [t_id])
+            self.assertAlmostEqual(a1[0]["utility"], 1.05, places=3)
+            self.assertEqual([x["id"] for x in a2], [s_id])
+            self.assertAlmostEqual(a2[0]["utility"], 0.95, places=3)
+            self.assertEqual(a3, [])
+
+    def test_cross_phase_seen_chunks_validity_and_custom_personal_cfg(self):
+        from mnemosine import mcp_server
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, cfg = _make_workspace(tmp)
+            cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_obj.setdefault("compartments", {})["personal"] = ["personal/", "diario/"]
+            cfg_path.write_text(json.dumps(cfg_obj), encoding="utf-8")
+            custom_cfg = load_config(cfg_path)
+            self.assertFalse(consolidator.is_correction_signal("Corrige diario/notas.md siempre", cfg=custom_cfg))
+
+            proc = subprocess.run(
+                [sys.executable, str(SRC_DIR / "mnemosine" / "consolidator.py"), "--config", str(cfg_path), "--apply-json", '{"error":"bad"}'],
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+
+            doc = tmp / "memory" / "technical" / "validity_swap.md"
+            doc.write_text("# Validity swap\nAlways enforce unique_token_swap_77.\n", encoding="utf-8")
+            engine.index_all(cfg=cfg, use_embeddings=False)
+            mcp_server.reset_session_cache()
+            r1 = mcp_server.handle_request(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_memory", "arguments": {"query": "unique_token_swap_77", "include_history": True}}},
+                cfg=cfg,
+            )
+            txt1 = r1["result"]["content"][0]["text"]
+            self.assertIn("active", txt1)
+            self.assertNotIn("already delivered", txt1)
+
+            conn = engine.connect_db(cfg["db_path"])
+            try:
+                with engine.write_tx(conn):
+                    conn.execute("UPDATE chunks SET validity = 'superseded' WHERE path LIKE '%validity_swap.md'")
+            finally:
+                conn.close()
+            r2 = mcp_server.handle_request(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "search_memory", "arguments": {"query": "unique_token_swap_77", "include_history": True}}},
+                cfg=cfg,
+            )
+            txt2 = r2["result"]["content"][0]["text"]
+            self.assertIn("superseded", txt2)
+            self.assertNotIn("already delivered", txt2)
+
 
 if __name__ == "__main__":
     unittest.main()
