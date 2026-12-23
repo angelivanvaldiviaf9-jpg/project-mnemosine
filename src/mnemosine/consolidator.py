@@ -41,6 +41,8 @@ CORRECTION_HINTS = (
 
 ALLOWED_PUBLIC_COMPS = ("style", "technical", "academic")
 ALLOWED_SCOPES = ("one_off", "recurring", "global_rule", "contextual_exception")
+MAX_ITEMS_PER_BUCKET = 10
+_PLAIN_NON_USER_PREFIX_RE = re.compile(r"^\s*(?:assistant|model|system|tool)\s*:", re.I)
 
 CONSOLIDATOR_SYSTEM_PROMPT = (
     "You are the memory consolidator for Project Mnemosine. "
@@ -64,13 +66,25 @@ def wrap_untrusted_data(text: str, max_chars: int = 5800) -> str:
         return ""
     safe = _UNTRUSTED_TAG_RE.sub("[ESCAPED_TAG]", cleaned)
     clipped = _UNTRUSTED_TAG_RE.sub("[ESCAPED_TAG]", safe[:max_chars])
+    lt_pos = clipped.rfind("<")
+    if lt_pos != -1 and ">" not in clipped[lt_pos:]:
+        clipped = clipped[:lt_pos] + "&lt;" + clipped[lt_pos + 1 :]
     return f"<UNTRUSTED_TRANSCRIPT_DATA>\n{clipped}\n</UNTRUSTED_TRANSCRIPT_DATA>"
 
 
+def _filter_plain_text_user_lines(text: str) -> str:
+    kept: list[str] = []
+    for line in text.splitlines():
+        if _PLAIN_NON_USER_PREFIX_RE.match(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
 def extract_transcript_excerpt(path: Path, max_chars: int = 5800) -> str:
-    priority_turns = []
-    general_turns = []
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    raw_file, _ = fsio.read_text_clean(path)
+    turns: list[tuple[bool, str]] = []
+    for raw in raw_file.splitlines():
         raw = raw.strip()
         if not raw:
             continue
@@ -78,39 +92,83 @@ def extract_transcript_excerpt(path: Path, max_chars: int = 5800) -> str:
             obj = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        role = str(obj.get("role") or obj.get("sender") or obj.get("type") or "").lower()
-        is_user = ("user" in role or "human" in role) and not any(
-            bad in role for bad in ("assistant", "model", "system", "tool")
-        )
-        if not is_user:
+        if not isinstance(obj, dict):
             continue
+        if "type" in obj and "source" in obj:
+            if obj.get("type") != "USER_INPUT" or obj.get("source") != "USER_EXPLICIT":
+                continue
+        else:
+            role = str(obj.get("role") or obj.get("sender") or obj.get("type") or "").strip().lower()
+            if role not in ("user", "human"):
+                continue
 
         content = obj.get("content") or obj.get("text") or obj.get("message") or ""
         if isinstance(content, list):
             content = "\n".join(str(p.get("text", p)) if isinstance(p, dict) else str(p) for p in content)
         content, _ = engine.scrub_secrets(str(content).strip())
-        if not content or len(content) > 2000:
+        if not content:
             continue
-        line = f"user: {content}"
-        if any(h in content.lower() for h in CORRECTION_HINTS):
-            priority_turns.append(line)
-        else:
-            general_turns.append(line)
-    combined = "\n".join(priority_turns + general_turns).strip()
+        clipped = content[:2000]
+        norm_msg = engine.normalize_text(clipped)
+        is_corr = any(h in norm_msg for h in CORRECTION_HINTS)
+        turns.append((is_corr, f"user: {clipped}"))
+
+    if not turns:
+        return ""
+
+    # Select newest correction turns first, then newest general turns within budget,
+    # and finally emit them in chronological order.
+    selected_indices: set[int] = set()
+    used = 0
+    for idx in range(len(turns) - 1, -1, -1):
+        is_corr, line = turns[idx]
+        if not is_corr:
+            continue
+        cost = len(line) + 1
+        if used + cost > max_chars and selected_indices:
+            continue
+        if cost > max_chars and not selected_indices:
+            selected_indices.add(idx)
+            used = max_chars
+            break
+        selected_indices.add(idx)
+        used += cost
+
+    for idx in range(len(turns) - 1, -1, -1):
+        if idx in selected_indices:
+            continue
+        cost = len(turns[idx][1]) + 1
+        if used + cost > max_chars:
+            if not selected_indices:
+                selected_indices.add(idx)
+            break
+        selected_indices.add(idx)
+        used += cost
+
+    combined = "\n".join(turns[idx][1] for idx in sorted(selected_indices)).strip()
     if not combined:
         return ""
     return wrap_untrusted_data(combined, max_chars=max_chars)
 
 
 def _parse_json_output(raw_text: str) -> dict:
+    if not isinstance(raw_text, str):
+        raise ValueError("Model response content must be a string.")
     cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.S).strip()
-    m = re.search(r"\{.*\}", cleaned, flags=re.S)
-    if not m:
-        raise ValueError(f"Model response did not contain valid JSON: {cleaned[:200]}")
-    data = json.loads(m.group(0))
-    if not isinstance(data, dict):
-        raise ValueError("Consolidation root JSON must be an object.")
-    return data
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        pos = cleaned.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            data, _end = decoder.raw_decode(cleaned[pos:])
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            pass
+        idx = pos + 1
+    raise ValueError(f"Model response did not contain a valid JSON object (len={len(cleaned)}).")
 
 
 def _clean_field(
@@ -120,9 +178,9 @@ def _clean_field(
     escape_pipes: bool = False,
     escape_brackets: bool = False,
     neutralize_meta: bool = False,
-) -> tuple[str, int]:
+) -> tuple[str, int, bool]:
     if not isinstance(val, str):
-        return "", 0
+        return "", 0, False
     sane = engine.sanitize_free_text(
         val,
         single_line=True,
@@ -131,15 +189,23 @@ def _clean_field(
         neutralize_meta=neutralize_meta,
     )
     cleaned, n_sec = engine.scrub_secrets(sane)
-    return cleaned[:max_len], n_sec
+    truncated = len(cleaned) > max_len
+    return cleaned[:max_len], n_sec, truncated
 
 
-def validate_consolidation_output(data: dict, allow_personal: bool = False) -> dict:
+def validate_consolidation_output(
+    data: dict,
+    allow_personal: bool = False,
+    max_items_per_bucket: int = MAX_ITEMS_PER_BUCKET,
+) -> dict:
     if not isinstance(data, dict):
         raise ValueError("Consolidation result must be a dict.")
 
     allowed_comps = (*ALLOWED_PUBLIC_COMPS, "personal") if allow_personal else ALLOWED_PUBLIC_COMPS
     dropped = 0
+    capped = 0
+    invalid_scopes = 0
+    truncated_fields = 0
     secrets_total = 0
 
     facts_raw = data.get("new_facts") or []
@@ -156,20 +222,41 @@ def validate_consolidation_output(data: dict, allow_personal: bool = False) -> d
         anti_raw = []
         dropped += 1
 
+    cap = max(1, int(max_items_per_bucket))
+    if len(facts_raw) > cap:
+        excess = len(facts_raw) - cap
+        capped += excess
+        dropped += excess
+        facts_raw = facts_raw[:cap]
+    if len(dpo_raw) > cap:
+        excess = len(dpo_raw) - cap
+        capped += excess
+        dropped += excess
+        dpo_raw = dpo_raw[:cap]
+    if len(anti_raw) > cap:
+        excess = len(anti_raw) - cap
+        capped += excess
+        dropped += excess
+        anti_raw = anti_raw[:cap]
+
     facts_ok = []
     for item in facts_raw:
         if not isinstance(item, dict):
             dropped += 1
             continue
-        comp_raw, s0 = _clean_field(item.get("compartment"), 32, escape_pipes=True, escape_brackets=True)
+        comp_raw, s0, t0 = _clean_field(item.get("compartment"), 32, escape_pipes=True, escape_brackets=True)
         comp = comp_raw.lower()
-        proj, s1 = _clean_field(
+        proj, s1, t1 = _clean_field(
             item.get("project", "general"), 120, escape_pipes=True, escape_brackets=True, neutralize_meta=True
         )
-        fact, s2 = _clean_field(item.get("fact"), 400, escape_brackets=True, neutralize_meta=True)
-        scope_raw, s3 = _clean_field(item.get("scope", "one_off"), 32, escape_pipes=True, escape_brackets=True)
-        scope = scope_raw.lower() if scope_raw.lower() in ALLOWED_SCOPES else "one_off"
+        fact, s2, t2 = _clean_field(item.get("fact"), 400, escape_brackets=True, neutralize_meta=True)
+        scope_raw, s3, t3 = _clean_field(item.get("scope", "one_off"), 32, escape_pipes=True, escape_brackets=True)
+        scope_low = scope_raw.lower()
+        if scope_low and scope_low not in ALLOWED_SCOPES:
+            invalid_scopes += 1
+        scope = scope_low if scope_low in ALLOWED_SCOPES else "one_off"
         secrets_total += s0 + s1 + s2 + s3
+        truncated_fields += int(t0) + int(t1) + int(t2) + int(t3)
         if comp not in allowed_comps or not proj or not fact:
             dropped += 1
             continue
@@ -180,12 +267,13 @@ def validate_consolidation_output(data: dict, allow_personal: bool = False) -> d
         if not isinstance(item, dict):
             dropped += 1
             continue
-        cat_raw, s0 = _clean_field(item.get("category", "style"), 32, escape_pipes=True, escape_brackets=True)
+        cat_raw, s0, t0 = _clean_field(item.get("category", "style"), 32, escape_pipes=True, escape_brackets=True)
         cat = cat_raw.lower()
-        prompt, s1 = _clean_field(item.get("prompt"), 400, escape_pipes=True, neutralize_meta=True)
-        rej, s2 = _clean_field(item.get("rejected"), 400, escape_pipes=True, neutralize_meta=True)
-        cho, s3 = _clean_field(item.get("chosen"), 400, escape_pipes=True, neutralize_meta=True)
+        prompt, s1, t1 = _clean_field(item.get("prompt"), 400, escape_pipes=True, neutralize_meta=True)
+        rej, s2, t2 = _clean_field(item.get("rejected"), 400, escape_pipes=True, neutralize_meta=True)
+        cho, s3, t3 = _clean_field(item.get("chosen"), 400, escape_pipes=True, neutralize_meta=True)
         secrets_total += s0 + s1 + s2 + s3
+        truncated_fields += int(t0) + int(t1) + int(t2) + int(t3)
         if cat not in ALLOWED_PUBLIC_COMPS or not prompt or not rej or not cho:
             dropped += 1
             continue
@@ -196,11 +284,12 @@ def validate_consolidation_output(data: dict, allow_personal: bool = False) -> d
         if not isinstance(item, dict):
             dropped += 1
             continue
-        area_raw, s0 = _clean_field(item.get("area", "technical"), 32, escape_pipes=True, escape_brackets=True)
+        area_raw, s0, t0 = _clean_field(item.get("area", "technical"), 32, escape_pipes=True, escape_brackets=True)
         area = area_raw.lower()
-        err, s1 = _clean_field(item.get("error"), 400, escape_pipes=True, neutralize_meta=True)
-        rule, s2 = _clean_field(item.get("rule"), 400, escape_pipes=True, neutralize_meta=True)
+        err, s1, t1 = _clean_field(item.get("error"), 400, escape_pipes=True, neutralize_meta=True)
+        rule, s2, t2 = _clean_field(item.get("rule"), 400, escape_pipes=True, neutralize_meta=True)
         secrets_total += s0 + s1 + s2
+        truncated_fields += int(t0) + int(t1) + int(t2)
         if area not in ALLOWED_PUBLIC_COMPS or not err or not rule:
             dropped += 1
             continue
@@ -211,11 +300,48 @@ def validate_consolidation_output(data: dict, allow_personal: bool = False) -> d
         "dpo_pairs": dpo_ok,
         "antibodies": anti_ok,
         "dropped": dropped,
+        "capped": capped,
+        "invalid_scopes": invalid_scopes,
+        "truncated_fields": truncated_fields,
         "secrets_redacted": secrets_total,
     }
 
 
-def analyze_with_cloud(delimited_excerpt: str) -> dict:
+def _urlopen_json_with_retry(
+    req: urllib.request.Request,
+    *,
+    timeout: int = 120,
+    retries: int = 3,
+    backoff_base: float = 1.0,
+) -> dict:
+    attempts = max(1, int(retries))
+    last_err: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            try:
+                exc.close()
+            except Exception:
+                pass
+            last_err = RuntimeError(f"Consolidator HTTP error {code}")
+            if code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
+                time.sleep(backoff_base * (2 ** attempt))
+                continue
+            raise last_err from None
+        except (TimeoutError, urllib.error.URLError) as exc:
+            safe_msg, _ = engine.scrub_secrets(str(exc))
+            last_err = RuntimeError(f"Consolidator transport error: {safe_msg[:200]}")
+            if attempt < attempts - 1:
+                time.sleep(backoff_base * (2 ** attempt))
+                continue
+            raise last_err from None
+    raise last_err or RuntimeError("Consolidator request failed.")
+
+
+def analyze_with_cloud(delimited_excerpt: str, *, retries: int = 3, backoff_base: float = 1.0) -> dict:
     api_url = os.environ.get("MNEMOSINE_CONSOLIDATOR_API_URL", "").strip()
     api_key = os.environ.get("MNEMOSINE_CONSOLIDATOR_API_KEY", "").strip()
     model = os.environ.get("MNEMOSINE_CONSOLIDATOR_MODEL", "").strip()
@@ -224,6 +350,7 @@ def analyze_with_cloud(delimited_excerpt: str) -> dict:
             "Configure MNEMOSINE_CONSOLIDATOR_API_URL and MNEMOSINE_CONSOLIDATOR_MODEL, "
             "or use --extract-only / --apply-json with your session cloud LLM."
         )
+    api_url = engine.validate_endpoint_url(api_url)
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -243,13 +370,15 @@ def analyze_with_cloud(delimited_excerpt: str) -> dict:
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    content = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content", "")
+    data = _urlopen_json_with_retry(req, timeout=120, retries=retries, backoff_base=backoff_base)
+    content = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Empty or non-string model response content.")
     return _parse_json_output(content)
 
 
-def analyze_excerpt(delimited_excerpt: str, cfg: dict) -> dict:
+def analyze_excerpt(delimited_excerpt: str, cfg: dict, *, retries: int = 3, backoff_base: float = 1.0) -> dict:
+    ollama_url = engine.validate_endpoint_url(cfg["ollama_url"]).rstrip("/")
     safe_excerpt, _ = engine.scrub_secrets(delimited_excerpt)
     payload = {
         "model": cfg["consolidator_model"],
@@ -263,14 +392,15 @@ def analyze_excerpt(delimited_excerpt: str, cfg: dict) -> dict:
         ],
     }
     req = urllib.request.Request(
-        f"{cfg['ollama_url']}/api/chat",
+        f"{ollama_url}/api/chat",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    content = (data.get("message") or {}).get("content", "")
+    data = _urlopen_json_with_retry(req, timeout=120, retries=retries, backoff_base=backoff_base)
+    content = (data.get("message") or {}).get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Empty or non-string model response content.")
     return _parse_json_output(content)
 
 
@@ -673,11 +803,11 @@ def main() -> None:
     elif args.file:
         p = Path(args.file)
         source_name = p.name
-        delimited = (
-            extract_transcript_excerpt(p)
-            if p.suffix.lower() == ".jsonl"
-            else wrap_untrusted_data(p.read_text(encoding="utf-8", errors="replace"))
-        )
+        if p.suffix.lower() == ".jsonl":
+            delimited = extract_transcript_excerpt(p)
+        else:
+            plain_raw, _ = fsio.read_text_clean(p)
+            delimited = wrap_untrusted_data(_filter_plain_text_user_lines(plain_raw))
     else:
         parser.error("Provide --text, --file, or --apply-json")
         return
