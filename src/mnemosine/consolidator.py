@@ -13,10 +13,11 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -55,14 +56,48 @@ _EXPLICIT_COMPLAINT_RE = re.compile(
 )
 
 
+_PERSONAL_PATH_RE = re.compile(r"(?:^|[\s\"'`(\[/\\])personal[/\\]", re.I)
+_PRIV_UID_RE = re.compile(r"\bpriv:[a-f0-9]{16}(?::\d+)?\b", re.I)
+
+
+def _is_personal_queue_entry(obj: dict | None, text: str, cfg: dict | None = None) -> bool:
+    if isinstance(obj, dict):
+        if str(obj.get("compartment") or "").strip().lower() == "personal":
+            return True
+        if bool(obj.get("is_personal")):
+            return True
+        path_val = str(obj.get("path") or obj.get("file") or "").replace("\\", "/").strip()
+        if path_val:
+            p_low = engine.normalize_text(path_val)
+            if _PERSONAL_PATH_RE.search(p_low) or any(
+                pref in p_low for pref in engine._PERSONAL_STEM_PREFIXES
+            ):
+                return True
+    norm_txt = engine.normalize_text(engine.strip_zero_width(text))
+    if not norm_txt:
+        return False
+    if any(pk in norm_txt for pk in PERSONAL_SKIP_HINTS):
+        return True
+    if _PERSONAL_PATH_RE.search(norm_txt) or _PRIV_UID_RE.search(norm_txt):
+        return True
+    if any(pref in norm_txt for pref in engine._PERSONAL_STEM_PREFIXES):
+        return True
+    if cfg:
+        for raw_pat in (cfg.get("compartments") or {}).get("personal") or ():
+            pat = engine.normalize_text(str(raw_pat).replace("\\", "/").strip())
+            if pat and pat in norm_txt:
+                return True
+    return False
+
+
 def is_correction_signal(msg: str) -> bool:
     """Returns True when a user message carries a correction/preference signal suitable for consolidation."""
-    txt = str(msg or "").strip()
+    txt = engine.strip_zero_width(str(msg or "")).strip()
     if not txt:
         return False
-    low = engine.normalize_text(txt)
-    if any(pk in low for pk in PERSONAL_SKIP_HINTS):
+    if _is_personal_queue_entry(None, txt):
         return False
+    low = engine.normalize_text(txt)
     if "?" in low and len(low) < 120 and not _EXPLICIT_COMPLAINT_RE.search(low):
         return False
     return bool(_CORRECTION_WORD_RE.search(low))
@@ -146,7 +181,9 @@ def build_supersedes_candidates(
             continue
         if uid in allowed_uids:
             continue
-        snippet_raw = str(hit.get("text") or hit.get("snippet") or hit.get("heading") or "")
+        snippet_raw = engine.strip_zero_width(
+            str(hit.get("text") or hit.get("snippet") or hit.get("heading") or "")
+        )
         snippet_clean = engine.sanitize_free_text(
             snippet_raw,
             single_line=True,
@@ -155,8 +192,13 @@ def build_supersedes_candidates(
             neutralize_meta=True,
         )
         snippet_clean, _ = engine.scrub_secrets(snippet_clean)
-        snippet_clean = _CANDIDATES_TAG_RE.sub("[ESCAPED_TAG]", _UNTRUSTED_TAG_RE.sub("[ESCAPED_TAG]", snippet_clean))
+        snippet_clean = _CANDIDATES_TAG_RE.sub(
+            "[ESCAPED_TAG]", _UNTRUSTED_TAG_RE.sub("[ESCAPED_TAG]", snippet_clean)
+        )
         snippet = snippet_clean[:100]
+        lt_pos = snippet.rfind("<")
+        if lt_pos != -1 and ">" not in snippet[lt_pos:]:
+            snippet = snippet[:lt_pos] + "&lt;" + snippet[lt_pos + 1 :]
         allowed_uids.add(uid)
         lines.append(f"{uid} | {comp} | {snippet}")
         if len(lines) >= 8:
@@ -172,8 +214,8 @@ def wrap_untrusted_data(text: str, max_chars: int = 5800) -> str:
     cleaned, _ = engine.scrub_secrets(engine.strip_zero_width(text).strip())
     if not cleaned:
         return ""
-    safe = _UNTRUSTED_TAG_RE.sub("[ESCAPED_TAG]", cleaned)
-    clipped = _UNTRUSTED_TAG_RE.sub("[ESCAPED_TAG]", safe[:max_chars])
+    safe = _CANDIDATES_TAG_RE.sub("[ESCAPED_TAG]", _UNTRUSTED_TAG_RE.sub("[ESCAPED_TAG]", cleaned))
+    clipped = _CANDIDATES_TAG_RE.sub("[ESCAPED_TAG]", _UNTRUSTED_TAG_RE.sub("[ESCAPED_TAG]", safe[:max_chars]))
     lt_pos = clipped.rfind("<")
     if lt_pos != -1 and ">" not in clipped[lt_pos:]:
         clipped = clipped[:lt_pos] + "&lt;" + clipped[lt_pos + 1 :]
@@ -1058,13 +1100,81 @@ def _queue_entry_fingerprint(obj: dict, raw_line: str) -> str:
     return f"l:{hashlib.sha256(raw_line.encode('utf-8', errors='replace')).hexdigest()[:24]}"
 
 
-def _is_personal_queue_entry(obj: dict, text: str) -> bool:
-    if str(obj.get("compartment") or "").strip().lower() == "personal":
-        return True
-    if bool(obj.get("is_personal")):
-        return True
-    low = engine.normalize_text(text)
-    return any(pk in low for pk in PERSONAL_SKIP_HINTS)
+def _load_active_public_uids(cfg: dict) -> set[str]:
+    """Loads active public `pub:...` chunk UIDs from public DB only (fail-soft, never touches personal DB)."""
+    raw_db = cfg.get("db_path")
+    if raw_db is None:
+        return set()
+    db_path = Path(raw_db)
+    if not db_path.exists():
+        return set()
+    try:
+        conn = engine.connect_db_readonly(db_path)
+        try:
+            ph = ",".join("?" for _ in ALLOWED_PUBLIC_COMPS)
+            rows = conn.execute(
+                f"SELECT chunk_uid FROM chunks WHERE compartment IN ({ph}) AND validity = 'active'",
+                list(ALLOWED_PUBLIC_COMPS),
+            ).fetchall()
+            return {
+                str(r["chunk_uid"])
+                for r in rows
+                if engine._PUBLIC_UID_RE.match(str(r["chunk_uid"] or ""))
+            }
+        finally:
+            conn.close()
+    except Exception as exc:
+        sys.stderr.write(f"[consolidator] Active public UID lookup skipped (fail-soft): {type(exc).__name__}: {exc}\n")
+        return set()
+
+
+def _drain_queue_file(q_path: Path, drop_counts: Counter[str]) -> int:
+    """Atomically streams `q_path`, dropping only exact counted occurrences in `drop_counts`."""
+    remaining_drops = Counter(drop_counts)
+    kept = 0
+    with fsio.file_lock(q_path):
+        if not q_path.exists():
+            return 0
+        q_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_str = tempfile.mkstemp(
+            dir=str(q_path.parent),
+            prefix=f".{q_path.name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out_fh:
+                with q_path.open("r", encoding="utf-8-sig", errors="replace") as in_fh:
+                    for cur_line in in_fh:
+                        cur_s = cur_line.strip()
+                        if not cur_s:
+                            continue
+                        try:
+                            cur_obj = json.loads(cur_s)
+                        except json.JSONDecodeError:
+                            out_fh.write(cur_s + "\n")
+                            kept += 1
+                            continue
+                        if not isinstance(cur_obj, dict):
+                            out_fh.write(cur_s + "\n")
+                            kept += 1
+                            continue
+                        cur_fp = _queue_entry_fingerprint(cur_obj, cur_s)
+                        if remaining_drops.get(cur_fp, 0) > 0:
+                            remaining_drops[cur_fp] -= 1
+                            continue
+                        out_fh.write(cur_s + "\n")
+                        kept += 1
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+            fsio._replace_with_retry(Path(tmp_str), q_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_str):
+                    os.unlink(tmp_str)
+            except OSError:
+                pass
+            raise
+    return kept
 
 
 def process_consolidation_queue(
@@ -1079,14 +1189,19 @@ def process_consolidation_queue(
     session_id: str = "",
     queue_path: Path | None = None,
     legacy_ollama: bool = False,
+    max_batch_chars: int = 5400,
+    max_batch_items: int = 20,
 ) -> dict:
-    """Reads pending public queue items, consolidates + writes inbox FIRST, then drains only processed entries atomically."""
+    """Reads a bounded batch of pending public queue items, consolidates + writes inbox FIRST, then drains only processed occurrences."""
     q_path = Path(queue_path) if queue_path is not None else (engine.resolve_runtime_dir(cfg) / "consolidation_queue.jsonl")
     if not q_path.exists():
         return {"status": "empty_queue", "processed": 0, "skipped_corrupt": 0, "skipped_personal": 0, "remaining": 0}
 
-    processed_fps: set[str] = set()
+    processed_counts: Counter[str] = Counter()
+    discard_personal_counts: Counter[str] = Counter()
+    discard_consolidated_counts: Counter[str] = Counter()
     texts: list[str] = []
+    cur_chars = 0
     skipped_corrupt = 0
     skipped_personal = 0
     read_bytes = 0
@@ -1095,7 +1210,10 @@ def process_consolidation_queue(
             line = fh.readline(min(65536, MAX_QUEUE_SCAN_BYTES - read_bytes))
             if not line:
                 break
-            read_bytes += len(line.encode("utf-8", errors="ignore"))
+            line_bytes = len(line.encode("utf-8", errors="ignore"))
+            if read_bytes + line_bytes >= MAX_QUEUE_SCAN_BYTES and not line.endswith("\n"):
+                break
+            read_bytes += line_bytes
             stripped = line.strip()
             if not stripped:
                 continue
@@ -1107,20 +1225,30 @@ def process_consolidation_queue(
             if not isinstance(obj, dict):
                 skipped_corrupt += 1
                 continue
+            fp = _queue_entry_fingerprint(obj, stripped)
             if obj.get("consolidated") is True:
+                discard_consolidated_counts[fp] += 1
                 continue
-            txt = str(obj.get("text") or "").strip()
+            txt = engine.strip_zero_width(str(obj.get("text") or "")).strip()
             if not txt:
                 continue
-            if _is_personal_queue_entry(obj, txt):
+            if _is_personal_queue_entry(obj, txt, cfg=cfg):
                 skipped_personal += 1
+                discard_personal_counts[fp] += 1
                 continue
-            fp = _queue_entry_fingerprint(obj, stripped)
-            if fp not in processed_fps:
-                processed_fps.add(fp)
+            is_new_fp = fp not in processed_counts
+            add_chars = (len(txt) + (1 if texts else 0)) if is_new_fp else 0
+            if texts and (len(texts) >= max(1, int(max_batch_items)) or (is_new_fp and cur_chars + add_chars > max(1, int(max_batch_chars)))):
+                break
+            processed_counts[fp] += 1
+            if is_new_fp:
                 texts.append(txt)
+                cur_chars += add_chars
 
+    discard_total = discard_personal_counts + discard_consolidated_counts
     if not texts:
+        if discard_total and not dry_run and not extract_only:
+            _drain_queue_file(q_path, discard_total)
         return {
             "status": "no_pending_public_items",
             "processed": 0,
@@ -1129,6 +1257,13 @@ def process_consolidation_queue(
         }
 
     delimited = wrap_untrusted_data("\n".join(texts))
+    if not delimited:
+        return {
+            "status": "no_valid_excerpt",
+            "processed": 0,
+            "skipped_corrupt": skipped_corrupt,
+            "skipped_personal": skipped_personal,
+        }
     cand_block, allowed_uids = build_supersedes_candidates(delimited, cfg)
     model_input = f"{delimited}\n\n{cand_block}" if cand_block else delimited
 
@@ -1136,7 +1271,7 @@ def process_consolidation_queue(
         return {
             "mode": "extract_only_batch_queue",
             "source": source,
-            "queue_count": len(processed_fps),
+            "queue_count": len(texts),
             "system_prompt": CONSOLIDATOR_SYSTEM_PROMPT,
             "delimited_excerpt": delimited,
             "supersedes_candidates": sorted(allowed_uids),
@@ -1154,6 +1289,11 @@ def process_consolidation_queue(
     else:
         raw_res = analyze_with_cloud(model_input)
 
+    if not isinstance(raw_res, dict) or not any(
+        k in raw_res for k in ("new_facts", "dpo_pairs", "antibodies")
+    ):
+        raise ValueError("Consolidation JSON missing required schema keys (new_facts, dpo_pairs, antibodies).")
+
     validated = validate_consolidation_output(
         raw_res,
         allow_personal=False,
@@ -1162,7 +1302,7 @@ def process_consolidation_queue(
     if dry_run:
         return {
             "status": "dry_run",
-            "processed": len(processed_fps),
+            "processed": sum(processed_counts.values()),
             "skipped_corrupt": skipped_corrupt,
             "skipped_personal": skipped_personal,
             "result": validated,
@@ -1178,32 +1318,11 @@ def process_consolidation_queue(
         allowed_supersedes_uids=allowed_uids,
     )
 
-    kept_lines: list[str] = []
-    with fsio.file_lock(q_path):
-        if q_path.exists():
-            raw_all, _ = fsio.read_text_clean(q_path)
-            for cur_line in raw_all.splitlines():
-                cur_s = cur_line.strip()
-                if not cur_s:
-                    continue
-                try:
-                    cur_obj = json.loads(cur_s)
-                except json.JSONDecodeError:
-                    kept_lines.append(cur_s)
-                    continue
-                if not isinstance(cur_obj, dict):
-                    kept_lines.append(cur_s)
-                    continue
-                cur_fp = _queue_entry_fingerprint(cur_obj, cur_s)
-                if cur_fp in processed_fps:
-                    continue
-                kept_lines.append(cur_s)
-            fsio.atomic_write_text(q_path, "\n".join(kept_lines) + ("\n" if kept_lines else ""))
-
+    remaining = _drain_queue_file(q_path, processed_counts + discard_total)
     return {
         "status": "drained",
-        "processed": len(processed_fps),
-        "remaining": len(kept_lines),
+        "processed": sum(processed_counts.values()),
+        "remaining": remaining,
         "skipped_corrupt": skipped_corrupt,
         "skipped_personal": skipped_personal,
         "write": write_summary,
@@ -1272,11 +1391,29 @@ def main() -> None:
         is_file = len(raw_arg) < 260 and not raw_arg.lstrip().startswith("{") and Path(raw_arg).is_file()
         raw_json = Path(raw_arg).read_text(encoding="utf-8", errors="replace") if is_file else raw_arg
         parsed = _parse_json_output(raw_json)
-        validated = validate_consolidation_output(parsed, allow_personal=args.allow_personal)
+        allowed_uids: set[str] | None = None
+        if args.text:
+            _, allowed_uids = build_supersedes_candidates(wrap_untrusted_data(args.text), cfg)
+        elif args.file:
+            p = Path(args.file)
+            if p.suffix.lower() == ".jsonl":
+                ctx_delimited = extract_transcript_excerpt(p)
+            else:
+                plain_raw, _ = fsio.read_text_clean(p)
+                ctx_delimited = wrap_untrusted_data(_filter_plain_text_user_lines(plain_raw))
+            _, allowed_uids = build_supersedes_candidates(ctx_delimited, cfg)
+        else:
+            allowed_uids = _load_active_public_uids(cfg)
+        validated = validate_consolidation_output(
+            parsed,
+            allow_personal=args.allow_personal,
+            allowed_supersedes_uids=allowed_uids,
+        )
         write_summary = {
             "items_saved": 0,
             "files": [],
             "dropped": validated["dropped"],
+            "invalid_supersedes": validated["invalid_supersedes"],
             "secrets_redacted": validated["secrets_redacted"],
         }
         if not args.dry_run:
@@ -1287,6 +1424,7 @@ def main() -> None:
                 allow_personal=args.allow_personal,
                 promote_l5=args.promote_l5,
                 session_id=args.session_id,
+                allowed_supersedes_uids=allowed_uids,
             )
         print(json.dumps({"validated": validated, "write": write_summary}, ensure_ascii=False, indent=2))
         return

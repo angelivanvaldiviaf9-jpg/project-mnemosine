@@ -79,6 +79,15 @@ def load_config(config_path: str | Path | None = None) -> dict:
         else:
             inbox_by_compartment[comp] = (memory_dir / comp / "inbox.md").resolve()
 
+    raw_thr = raw.get("consolidation_queue_threshold", 8)
+    try:
+        queue_thr_default = 8 if raw_thr is None else int(raw_thr)
+    except (TypeError, ValueError):
+        sys.stderr.write(
+            f"[mnemosine] Invalid consolidation_queue_threshold {raw_thr!r}; using default 8.\n"
+        )
+        queue_thr_default = 8
+
     return {
         "config_file": chosen,
         "workspace_root": ws_base,
@@ -103,7 +112,7 @@ def load_config(config_path: str | Path | None = None) -> dict:
         "sqlite_synchronous": str(raw.get("sqlite_synchronous", "FULL")).strip().upper() or "FULL",
         "consolidation_queue_threshold": _env_int(
             "MNEMOSINE_QUEUE_THRESHOLD",
-            int(raw.get("consolidation_queue_threshold", 8)),
+            queue_thr_default,
             minimum=1,
         ),
         "compartments": raw.get(
