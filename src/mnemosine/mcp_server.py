@@ -113,8 +113,8 @@ MCP_TOOLS = [
             "properties": {
                 "ids": {
                     "type": "array",
-                    "items": {"type": "integer"},
-                    "description": "List of chunk IDs to retrieve (max 10).",
+                    "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+                    "description": "List of positive integer or namespaced (`pub:<hex>`/`priv:<hex>`) chunk IDs (max 10).",
                 },
                 "max_tokens": {"type": "integer", "default": 2000, "description": "Token cap (clamped 200-4000)."},
                 "include_personal": {"type": "boolean", "default": False},
@@ -295,9 +295,9 @@ def _format_index(items: list[dict]) -> str:
         fname = Path(r["path"]).name
         head = r["heading"][:50]
         prev = r["preview"][:60]
-        uid_part = f" | {r['uid']}" if r.get("uid") else ""
+        uid_part = f"{r['uid']} | " if r.get("uid") else ""
         lines.append(
-            f"[id={r['id']}{uid_part}] ({r['compartment']} | {r['score']} | {fname}:{r['lines']} | {r['scope']}) "
+            f"[id={r['id']}] ({uid_part}{r['compartment']} | {r['score']} | {fname}:{r['lines']} | {r['scope']}) "
             f"{head} :: {prev}"
         )
     return "\n".join(lines)
@@ -424,10 +424,19 @@ def handle_request(
             elif name == "get_details":
                 raw_ids = args.get("ids")
                 if not isinstance(raw_ids, list) or not raw_ids:
-                    raise ValidationError("ids must be a non-empty list of integers")
-                parsed_ids = [_parse_int_clamped(x, 0, 1, 10**9, "id") for x in raw_ids[:10]]
+                    raise ValidationError("ids must be a non-empty list of integers or namespaced UIDs")
+                parsed_ids: list[int | str] = []
+                requests_priv_uid = False
+                for x in raw_ids[:10]:
+                    if isinstance(x, str) and _UID_ID_RE.match(x.strip()):
+                        uid_s = x.strip()
+                        if uid_s.startswith("priv:"):
+                            requests_priv_uid = True
+                        parsed_ids.append(uid_s)
+                    else:
+                        parsed_ids.append(_parse_int_clamped(x, 0, 1, 10**9, "id"))
                 inc_priv = bool(args.get("include_personal", False))
-                if inc_priv and not read_priv:
+                if (inc_priv or requests_priv_uid) and not read_priv:
                     return _tool_error(
                         req_id,
                         "Access denied: personal compartment read is disabled on this MCP server.",

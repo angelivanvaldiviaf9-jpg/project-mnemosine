@@ -75,16 +75,36 @@ _DRIFT_BACKTICK_RE = re.compile(r"`((?:src|templates|examples|docs|scripts|tests
 _DRIFT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/\\])((?:src|templates|examples|docs|scripts|tests|\.agents)/[A-Za-z0-9_.\-/]+)")
 
 _SCRUB_VERSION = b"scrub-v5-s1\0"
+_SCHEMA_VERSION = 2
+_CHUNKER_VERSION = "chunker-v2"
+_UID_REF_RE = re.compile(r"^(pub|priv):([a-f0-9]{16})(?::(\d+))?$")
 
 
-def connect_db(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=15)
-    conn.row_factory = sqlite3.Row
+def _compute_chunk_uid(is_personal: bool, rel: str, heading: str, text_norm: str, occ: int = 0) -> str:
+    prefix = "priv" if is_personal else "pub"
+    digest = hashlib.sha256(f"{rel}\0{heading}\0{text_norm}".encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}:{digest}" if occ == 0 else f"{prefix}:{digest}:{occ}"
+
+
+def _compute_index_signature(cfg: dict, use_embeddings: bool) -> bytes:
+    emb_tag = f"emb:{cfg.get('embed_model', '')}" if use_embeddings else "emb:none"
+    return _SCRUB_VERSION + f"{_CHUNKER_VERSION}\0{emb_tag}\0".encode("utf-8")
+
+
+def _normalize_sync_mode(value: str | None) -> str:
+    mode = str(value or "FULL").strip().upper()
+    return mode if mode in ("OFF", "NORMAL", "FULL", "EXTRA") else "FULL"
+
+
+def _init_db_schema(conn: sqlite3.Connection, sync_mode: str) -> None:
     conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute(f"PRAGMA synchronous={_normalize_sync_mode(sync_mode)};")
     conn.executescript(
         """
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS files (
             path TEXT PRIMARY KEY,
             compartment TEXT NOT NULL,
@@ -95,6 +115,7 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
         );
         CREATE TABLE IF NOT EXISTS chunks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chunk_uid TEXT NOT NULL DEFAULT '',
             path TEXT NOT NULL,
             compartment TEXT NOT NULL,
             heading TEXT NOT NULL,
@@ -107,6 +128,8 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
             last_accessed TEXT NOT NULL DEFAULT '',
             utility REAL NOT NULL DEFAULT 1.0,
             supersedes TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'file',
             text TEXT NOT NULL,
             text_norm TEXT NOT NULL,
             embedding BLOB
@@ -116,21 +139,29 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
 
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
     migrations = (
+        ("chunk_uid", "TEXT NOT NULL DEFAULT ''"),
         ("scope", "TEXT NOT NULL DEFAULT 'global_rule'"),
         ("access_count", "INTEGER NOT NULL DEFAULT 0"),
         ("last_accessed", "TEXT NOT NULL DEFAULT ''"),
         ("utility", "REAL NOT NULL DEFAULT 1.0"),
         ("supersedes", "TEXT NOT NULL DEFAULT ''"),
+        ("created_at", "TEXT NOT NULL DEFAULT ''"),
+        ("source", "TEXT NOT NULL DEFAULT 'file'"),
         ("text_norm", "TEXT NOT NULL DEFAULT ''"),
     )
     for col_name, col_def in migrations:
         if col_name not in cols:
-            conn.execute(f"ALTER TABLE chunks ADD COLUMN {col_name} {col_def}")
+            try:
+                conn.execute(f"ALTER TABLE chunks ADD COLUMN {col_name} {col_def}")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
 
     conn.executescript(
         """
         CREATE INDEX IF NOT EXISTS idx_chunks_comp ON chunks(compartment);
         CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path);
+        CREATE INDEX IF NOT EXISTS idx_chunks_uid ON chunks(chunk_uid);
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
             text_norm,
             heading,
@@ -160,12 +191,88 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
         END;
         """
     )
+
+    missing_uids = conn.execute(
+        "SELECT id, path, compartment, heading, text_norm FROM chunks WHERE chunk_uid = '' OR chunk_uid IS NULL ORDER BY id ASC"
+    ).fetchall()
+    if missing_uids:
+        seen_occ: dict[str, int] = {}
+        for row in conn.execute("SELECT chunk_uid FROM chunks WHERE chunk_uid != ''").fetchall():
+            base_u = str(row["chunk_uid"]).split(":")
+            if len(base_u) >= 2:
+                bk = f"{base_u[0]}:{base_u[1]}"
+                occ_v = int(base_u[2]) + 1 if len(base_u) >= 3 and base_u[2].isdigit() else 1
+                seen_occ[bk] = max(seen_occ.get(bk, 0), occ_v)
+        for row in missing_uids:
+            is_priv = row["compartment"] == "personal"
+            base_uid = _compute_chunk_uid(is_priv, str(row["path"]), str(row["heading"]), str(row["text_norm"]), 0)
+            occ = seen_occ.get(base_uid, 0)
+            seen_occ[base_uid] = occ + 1
+            final_uid = base_uid if occ == 0 else f"{base_uid}:{occ}"
+            conn.execute("UPDATE chunks SET chunk_uid = ? WHERE id = ?", (final_uid, row["id"]))
+
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('chunker_version', ?)",
+        (_CHUNKER_VERSION,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('scrub_version', ?)",
+        (_SCRUB_VERSION.decode("utf-8", errors="ignore").rstrip("\0"),),
+    )
+    conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION};")
     conn.commit()
-    return conn
+
+
+def _is_corruption_error(exc: Exception) -> bool:
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    msg = str(exc).lower()
+    if "locked" in msg or "busy" in msg or "readonly" in msg or "unable to open" in msg:
+        return False
+    return True
+
+
+def connect_db(db_path: Path, *, synchronous: str = "FULL") -> sqlite3.Connection:
+    db_path = Path(db_path)
+    if db_path.is_dir():
+        return sqlite3.connect(str(db_path), timeout=15)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if db_path.is_file() and db_path.stat().st_size == 0:
+        q_dest = fsio.quarantine_file(db_path, suffix="empty")
+        sys.stderr.write(f"[mnemosine] Quarantined empty DB {db_path.name} -> {q_dest.name if q_dest else 'none'}.\n")
+
+    conn = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=15)
+        conn.row_factory = sqlite3.Row
+        check = conn.execute("PRAGMA quick_check(1);").fetchone()
+        if check is None or str(check[0]).lower() != "ok":
+            raise sqlite3.DatabaseError(f"quick_check failed: {check[0] if check else 'none'}")
+        _init_db_schema(conn, synchronous)
+        return conn
+    except sqlite3.DatabaseError as exc:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if not _is_corruption_error(exc):
+            raise
+        q_dest = fsio.quarantine_file(db_path, suffix="corrupt")
+        sys.stderr.write(
+            f"[mnemosine] Quarantined corrupt DB {db_path.name} -> {q_dest.name if q_dest else 'none'} ({exc}); recreating.\n"
+        )
+        conn2 = sqlite3.connect(str(db_path), timeout=15)
+        conn2.row_factory = sqlite3.Row
+        _init_db_schema(conn2, synchronous)
+        return conn2
 
 
 def connect_db_readonly(db_path: Path) -> sqlite3.Connection:
     """Opens an existing SQLite DB in strict read-only mode without running DDL or migrations."""
+    db_path = Path(db_path)
+    if db_path.is_file() and db_path.stat().st_size == 0:
+        raise sqlite3.DatabaseError(f"Empty SQLite database file: {db_path.name}")
     uri = f"{db_path.resolve().as_uri()}?mode=ro"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=15)
@@ -382,19 +489,19 @@ def _extract_structured_metadata(part: str, heading: str) -> tuple[str, str]:
     return meta_text, normalize_text(meta_text)
 
 
-def chunk_markdown(rel_path: str, content: str, doc_date: str) -> list[dict]:
+def chunk_markdown(rel_path: str, content: str, doc_date: str, base_line: int = 1) -> list[dict]:
     lines = content.splitlines()
     sections: list[tuple[str, int, list[str]]] = []
     stack: dict[int, str] = {}
     cur_heading = Path(rel_path).stem
-    cur_start = 1
+    cur_start = base_line
     buf: list[str] = []
 
     def flush() -> None:
         if any(l.strip() for l in buf):
             sections.append((cur_heading, cur_start, list(buf)))
 
-    for num, line in enumerate(lines, start=1):
+    for num, line in enumerate(lines, start=base_line):
         m = re.match(r"^(#{1,3})\s+(.+?)\s*$", line)
         if m:
             flush()
@@ -411,7 +518,7 @@ def chunk_markdown(rel_path: str, content: str, doc_date: str) -> list[dict]:
     flush()
 
     if not sections and content.strip():
-        sections.append((Path(rel_path).stem, 1, lines))
+        sections.append((Path(rel_path).stem, base_line, lines))
 
     is_inbox = "inbox" in Path(rel_path).name.lower()
     chunks = []
@@ -458,11 +565,11 @@ def chunk_markdown(rel_path: str, content: str, doc_date: str) -> list[dict]:
     return chunks
 
 
-def chunk_antibodies(rel_path: str, content: str, doc_date: str) -> list[dict]:
+def chunk_antibodies(rel_path: str, content: str, doc_date: str, base_line: int = 1) -> list[dict]:
     """Splits antibodies.md atomically per ANT-* row to eliminate cross-row noise in L5 guidance."""
     chunks = []
     row_re = re.compile(r"^\|\s*(ANT-[A-Za-z0-9\-]+)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|")
-    for num, raw in enumerate(content.splitlines(), start=1):
+    for num, raw in enumerate(content.splitlines(), start=base_line):
         m = row_re.match(raw.strip())
         if not m:
             continue
@@ -492,19 +599,29 @@ def chunk_antibodies(rel_path: str, content: str, doc_date: str) -> list[dict]:
             }
         )
     if not chunks:
-        return chunk_markdown(rel_path, content, doc_date)
+        return chunk_markdown(rel_path, content, doc_date, base_line=base_line)
     return chunks
 
 
-def chunk_jsonl(content: str) -> list[dict]:
+_JSONL_MAX_CHUNK_CHARS = 1600
+
+
+def _chunk_jsonl_checked(content: str, base_line: int = 1) -> tuple[list[dict], int]:
     chunks = []
-    for num, raw in enumerate(content.splitlines(), start=1):
+    bad_lines = 0
+    for num, raw in enumerate(content.splitlines(), start=base_line):
         raw = raw.strip()
         if not raw:
             continue
         try:
             obj = json.loads(raw)
         except json.JSONDecodeError:
+            bad_lines += 1
+            sys.stderr.write(f"[mnemosine] Skipping corrupt JSONL line {num}.\n")
+            continue
+        if not isinstance(obj, dict):
+            bad_lines += 1
+            sys.stderr.write(f"[mnemosine] Skipping non-object JSONL line {num} ({type(obj).__name__}).\n")
             continue
         cat = str(obj.get("category", "style")).lower()
         comp = cat if cat in COMPARTMENTS_PUBLIC else "style"
@@ -513,21 +630,41 @@ def chunk_jsonl(content: str) -> list[dict]:
         chosen, _ = scrub_secrets(str(obj.get("chosen", "")))
         gen, _ = scrub_secrets(str(obj.get("generation", "gen1")))
         date_str, _ = scrub_secrets(str(obj.get("date", "")))
-        text = f"[{gen} | {cat}] Prompt: {prompt}\nREJECTED: {rejected}\nAPPROVED: {chosen}"
-        chunks.append(
-            {
-                "compartment_override": comp,
-                "heading": f"DPO [{cat}] {prompt[:70]}",
-                "line_start": num,
-                "line_end": num,
-                "doc_date": date_str,
-                "validity": "active",
-                "scope": "global_rule",
-                "supersedes": "",
-                "text": text,
-                "text_norm": normalize_text(text),
-            }
-        )
+        full_text = f"[{gen} | {cat}] Prompt: {prompt}\nREJECTED: {rejected}\nAPPROVED: {chosen}"
+        heading = f"DPO [{cat}] {prompt[:70]}"
+        if len(full_text) <= _JSONL_MAX_CHUNK_CHARS:
+            parts = [full_text]
+        else:
+            step = _JSONL_MAX_CHUNK_CHARS - 120
+            parts = []
+            pos = 0
+            while pos < len(full_text):
+                piece = full_text[pos : pos + _JSONL_MAX_CHUNK_CHARS].strip()
+                if piece:
+                    parts.append(piece)
+                if pos + _JSONL_MAX_CHUNK_CHARS >= len(full_text):
+                    break
+                pos += step
+        for part in parts:
+            chunks.append(
+                {
+                    "compartment_override": comp,
+                    "heading": heading,
+                    "line_start": num,
+                    "line_end": num,
+                    "doc_date": date_str,
+                    "validity": "active",
+                    "scope": "global_rule",
+                    "supersedes": "",
+                    "text": part,
+                    "text_norm": normalize_text(part),
+                }
+            )
+    return chunks, bad_lines
+
+
+def chunk_jsonl(content: str, base_line: int = 1) -> list[dict]:
+    chunks, _ = _chunk_jsonl_checked(content, base_line=base_line)
     return chunks
 
 
@@ -612,14 +749,14 @@ def _is_strictly_older(cand: sqlite3.Row, src: sqlite3.Row) -> bool:
 def _apply_supersedes(conn: sqlite3.Connection) -> int:
     """Marks older chunks referenced by `supersedes` as `superseded` in SQLite."""
     srcs = conn.execute(
-        "SELECT id, path, compartment, line_start, doc_date, supersedes FROM chunks WHERE supersedes != ''"
+        "SELECT id, chunk_uid, path, compartment, line_start, doc_date, supersedes FROM chunks WHERE supersedes != ''"
     ).fetchall()
     if not srcs:
         return 0
     comps = sorted({str(r["compartment"]) for r in srcs})
     ph = ",".join("?" for _ in comps)
     all_cands = conn.execute(
-        f"SELECT id, path, compartment, heading, line_start, doc_date, validity, text_norm FROM chunks WHERE compartment IN ({ph})",
+        f"SELECT id, chunk_uid, path, compartment, heading, line_start, doc_date, validity, text_norm FROM chunks WHERE compartment IN ({ph})",
         comps,
     ).fetchall()
     by_comp: dict[str, list[sqlite3.Row]] = {}
@@ -632,6 +769,11 @@ def _apply_supersedes(conn: sqlite3.Connection) -> int:
         if not sup_raw:
             continue
         pool = by_comp.get(str(src["compartment"]), [])
+        if _UID_REF_RE.match(sup_raw):
+            for cand in pool:
+                if str(cand["chunk_uid"] or "") == sup_raw and _is_strictly_older(cand, src):
+                    to_mark.add(int(cand["id"]))
+            continue
         m_id = re.match(r"^(?:id:|chunk:|#)(\d+)$", sup_raw, re.I)
         if m_id:
             target_id = int(m_id.group(1))
@@ -659,75 +801,52 @@ def _apply_supersedes(conn: sqlite3.Connection) -> int:
     return int(cur.rowcount or 0)
 
 
-def index_file(
+def _insert_chunks_rows(
     conn: sqlite3.Connection,
-    fp: Path,
     rel: str,
     default_comp: str,
-    cfg: dict,
-    force: bool = False,
-    use_embeddings: bool = False,
-) -> tuple[bool, int]:
-    raw_content = fp.read_text(encoding="utf-8", errors="replace")
-    sha = hashlib.sha256(_SCRUB_VERSION + raw_content.encode("utf-8")).hexdigest()
-    mtime = fp.stat().st_mtime
-
-    row = conn.execute("SELECT sha256 FROM files WHERE path = ?", (rel,)).fetchone()
-    if row and row["sha256"] == sha and not force:
-        return False, 0
-
-    content, _ = scrub_secrets(raw_content)
-
-    prev_meta: dict[tuple[str, int], tuple[int, str, float]] = {}
-    for pr in conn.execute(
-        "SELECT heading, line_start, access_count, last_accessed, utility FROM chunks WHERE path = ?",
-        (rel,),
-    ).fetchall():
-        prev_meta[(pr["heading"], pr["line_start"])] = (
-            int(pr["access_count"] or 0),
-            str(pr["last_accessed"] or ""),
-            float(pr["utility"] if pr["utility"] is not None else 1.0),
-        )
-
-    doc_date = _extract_doc_date(rel, content)
-    anti_name = Path(cfg["antibodies_path"]).name.lower() if "antibodies_path" in cfg else "antibodies.md"
-    if fp.suffix.lower() == ".jsonl":
-        new_chunks = chunk_jsonl(content)
-    elif fp.name.lower() == anti_name:
-        new_chunks = chunk_antibodies(rel, content, doc_date)
-    else:
-        new_chunks = chunk_markdown(rel, content, doc_date)
-
-    if use_embeddings and new_chunks:
-        embs = get_embeddings([f"{c['heading']}\n{c['text']}" for c in new_chunks], cfg)
-    else:
-        embs = [None] * len(new_chunks)
-
-    conn.execute("DELETE FROM chunks WHERE path = ?", (rel,))
-    conn.execute("DELETE FROM files WHERE path = ?", (rel,))
-    conn.execute(
-        "INSERT INTO files (path, compartment, sha256, mtime, doc_date, validity) VALUES (?, ?, ?, ?, ?, ?)",
-        (rel, default_comp, sha, mtime, doc_date, "active"),
-    )
-
+    new_chunks: list[dict],
+    embs: list[list[float] | None],
+    *,
+    seen_occ: dict[str, int] | None = None,
+    prev_meta_by_uid: dict[str, tuple[int, str, float, str, str]] | None = None,
+    prev_meta_legacy: dict[tuple[str, int], tuple[int, str, float]] | None = None,
+    default_source: str = "file",
+) -> None:
+    occ_map = seen_occ if seen_occ is not None else {}
+    now_iso = datetime.now().isoformat(timespec="seconds")
     for c, emb in zip(new_chunks, embs):
         comp_final = c.get("compartment_override", default_comp)
         if default_comp == "personal":
             comp_final = "personal"
         elif comp_final == "personal":
             comp_final = default_comp
+        is_priv = comp_final == "personal"
+        base_uid = _compute_chunk_uid(is_priv, rel, c["heading"], c["text_norm"], 0)
+        occ = occ_map.get(base_uid, 0)
+        occ_map[base_uid] = occ + 1
+        chunk_uid = base_uid if occ == 0 else f"{base_uid}:{occ}"
+
         blob = _pack_vec(emb) if emb else None
-        acc_cnt, last_acc, util = prev_meta.get((c["heading"], c["line_start"]), (0, "", 1.0))
+        acc_cnt, last_acc, util, created_at, src_val = 0, "", 1.0, now_iso, default_source
+        if prev_meta_by_uid and chunk_uid in prev_meta_by_uid:
+            acc_cnt, last_acc, util, prev_created, prev_src = prev_meta_by_uid[chunk_uid]
+            created_at = prev_created or now_iso
+            src_val = prev_src or default_source
+        elif prev_meta_legacy and (c["heading"], c["line_start"]) in prev_meta_legacy:
+            acc_cnt, last_acc, util = prev_meta_legacy[(c["heading"], c["line_start"])]
+
         conn.execute(
             """
             INSERT INTO chunks (
-                path, compartment, heading, line_start, line_end, doc_date,
+                chunk_uid, path, compartment, heading, line_start, line_end, doc_date,
                 validity, scope, access_count, last_accessed, utility, supersedes,
-                text, text_norm, embedding
+                created_at, source, text, text_norm, embedding
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                chunk_uid,
                 rel,
                 comp_final,
                 c["heading"],
@@ -740,11 +859,82 @@ def index_file(
                 last_acc,
                 util,
                 c.get("supersedes", ""),
+                created_at,
+                src_val,
                 c["text"],
                 c["text_norm"],
                 blob,
             ),
         )
+
+
+def index_file(
+    conn: sqlite3.Connection,
+    fp: Path,
+    rel: str,
+    default_comp: str,
+    cfg: dict,
+    force: bool = False,
+    use_embeddings: bool = False,
+) -> tuple[bool, int]:
+    raw_content, _replacements = fsio.read_text_clean(fp)
+    sig = _compute_index_signature(cfg, use_embeddings)
+    sha = hashlib.sha256(sig + raw_content.encode("utf-8")).hexdigest()
+    mtime = fp.stat().st_mtime
+
+    row = conn.execute("SELECT sha256 FROM files WHERE path = ?", (rel,)).fetchone()
+    if row and row["sha256"] == sha and not force:
+        return False, 0
+
+    content, _ = scrub_secrets(raw_content)
+
+    prev_meta_by_uid: dict[str, tuple[int, str, float, str, str]] = {}
+    prev_meta_legacy: dict[tuple[str, int], tuple[int, str, float]] = {}
+    for pr in conn.execute(
+        "SELECT chunk_uid, heading, line_start, access_count, last_accessed, utility, created_at, source FROM chunks WHERE path = ?",
+        (rel,),
+    ).fetchall():
+        acc_v = int(pr["access_count"] or 0)
+        last_v = str(pr["last_accessed"] or "")
+        util_v = float(pr["utility"] if pr["utility"] is not None else 1.0)
+        uid_v = str(pr["chunk_uid"] or "")
+        if uid_v:
+            prev_meta_by_uid[uid_v] = (acc_v, last_v, util_v, str(pr["created_at"] or ""), str(pr["source"] or "file"))
+        else:
+            prev_meta_legacy[(pr["heading"], pr["line_start"])] = (acc_v, last_v, util_v)
+
+    doc_date = _extract_doc_date(rel, content)
+    anti_name = Path(cfg["antibodies_path"]).name.lower() if "antibodies_path" in cfg else "antibodies.md"
+    bad_lines = 0
+    if fp.suffix.lower() == ".jsonl":
+        new_chunks, bad_lines = _chunk_jsonl_checked(content)
+    elif fp.name.lower() == anti_name:
+        new_chunks = chunk_antibodies(rel, content, doc_date)
+    else:
+        new_chunks = chunk_markdown(rel, content, doc_date)
+
+    if use_embeddings and new_chunks:
+        embs = get_embeddings([f"{c['heading']}\n{c['text']}" for c in new_chunks], cfg)
+    else:
+        embs = [None] * len(new_chunks)
+
+    stored_sha = f"partial:{sha[:16]}" if bad_lines > 0 else sha
+    conn.execute("DELETE FROM chunks WHERE path = ?", (rel,))
+    conn.execute("DELETE FROM files WHERE path = ?", (rel,))
+    conn.execute(
+        "INSERT INTO files (path, compartment, sha256, mtime, doc_date, validity) VALUES (?, ?, ?, ?, ?, ?)",
+        (rel, default_comp, stored_sha, mtime, doc_date, "active"),
+    )
+
+    _insert_chunks_rows(
+        conn,
+        rel,
+        default_comp,
+        new_chunks,
+        embs,
+        prev_meta_by_uid=prev_meta_by_uid,
+        prev_meta_legacy=prev_meta_legacy,
+    )
     _apply_supersedes(conn)
     conn.commit()
     return True, len(new_chunks)
@@ -846,13 +1036,14 @@ def index_all(
     public_files = [(fp, rel, comp) for fp, rel, comp in candidates if comp != "personal"]
     personal_files = [(fp, rel, comp) for fp, rel, comp in candidates if comp == "personal"]
 
+    sync_mode = str(cfg.get("sqlite_synchronous", "FULL"))
     # Preflight both partitions before mutating either DB
     for part_db, part_files, is_priv in (
         (target_db, public_files, False),
         (target_priv_db, personal_files, True),
     ):
         if part_db.exists():
-            pre_conn = connect_db(part_db)
+            pre_conn = connect_db(part_db, synchronous=sync_mode)
             try:
                 _check_purge_guard(pre_conn, part_files, is_priv, prune)
             finally:
@@ -928,7 +1119,7 @@ def _search_conn(
         max_bm25 = 1.0
 
     sel_cols = (
-        "id, path, compartment, heading, line_start, line_end, doc_date, "
+        "id, chunk_uid, path, compartment, heading, line_start, line_end, doc_date, "
         "validity, scope, access_count, last_accessed, utility, supersedes, text, embedding"
     )
     if q_vec is not None:
@@ -1005,6 +1196,7 @@ def _search_conn(
         results.append(
             {
                 "id": cid,
+                "uid": r["chunk_uid"] or "",
                 "path": r["path"],
                 "compartment": r["compartment"],
                 "heading": r["heading"],
@@ -1098,18 +1290,32 @@ def search(
 
     results: list[dict] = []
     if pub_allowed and target_db.exists():
-        conn_pub = connect_db_readonly(target_db)
-        try:
-            results.extend(_search_conn(conn_pub, pub_allowed, tokens, q_vec))
-        finally:
-            conn_pub.close()
+        for attempt in range(2):
+            try:
+                conn_pub = connect_db_readonly(target_db)
+                try:
+                    results.extend(_search_conn(conn_pub, pub_allowed, tokens, q_vec))
+                finally:
+                    conn_pub.close()
+                break
+            except sqlite3.DatabaseError as exc:
+                if attempt == 0 and _recover_corrupt_db_if_needed(target_db, exc, cfg, target_db, target_priv_db):
+                    continue
+                raise
 
     if priv_requested and target_priv_db.exists():
-        conn_priv = connect_db_readonly(target_priv_db)
-        try:
-            results.extend(_search_conn(conn_priv, ["personal"], tokens, q_vec))
-        finally:
-            conn_priv.close()
+        for attempt in range(2):
+            try:
+                conn_priv = connect_db_readonly(target_priv_db)
+                try:
+                    results.extend(_search_conn(conn_priv, ["personal"], tokens, q_vec))
+                finally:
+                    conn_priv.close()
+                break
+            except sqlite3.DatabaseError as exc:
+                if attempt == 0 and _recover_corrupt_db_if_needed(target_priv_db, exc, cfg, target_db, target_priv_db):
+                    continue
+                raise
 
     if not include_superseded:
         results = [r for r in results if r.get("validity") != "superseded"]
@@ -1182,6 +1388,7 @@ def search_index(
         index_items.append(
             {
                 "id": r["id"],
+                "uid": r.get("uid", ""),
                 "compartment": r["compartment"],
                 "score": r["score"],
                 "path": r["path"],
@@ -1196,25 +1403,39 @@ def search_index(
     return index_items
 
 
-def _fetch_details_from_db(conn: sqlite3.Connection, ids: list[int], allowed: list[str]) -> list[dict]:
-    if not ids or not allowed:
+def _fetch_details_from_db(
+    conn: sqlite3.Connection,
+    int_ids: list[int],
+    uids: list[str],
+    allowed: list[str],
+) -> list[dict]:
+    if (not int_ids and not uids) or not allowed:
         return []
-    id_ph = ",".join("?" for _ in ids)
     c_ph = ",".join("?" for _ in allowed)
+    clauses: list[str] = []
+    params: list[object] = []
+    if int_ids:
+        clauses.append(f"id IN ({','.join('?' for _ in int_ids)})")
+        params.extend(int_ids)
+    if uids:
+        clauses.append(f"chunk_uid IN ({','.join('?' for _ in uids)})")
+        params.extend(uids)
+    params.extend(allowed)
     rows = conn.execute(
         f"""
-        SELECT id, path, compartment, heading, line_start, line_end, doc_date,
+        SELECT id, chunk_uid, path, compartment, heading, line_start, line_end, doc_date,
                validity, scope, access_count, utility, supersedes, text
         FROM chunks
-        WHERE id IN ({id_ph}) AND compartment IN ({c_ph})
+        WHERE ({' OR '.join(clauses)}) AND compartment IN ({c_ph})
         """,
-        [*ids, *allowed],
+        params,
     ).fetchall()
     out = []
     for r in rows:
         out.append(
             {
                 "id": r["id"],
+                "uid": r["chunk_uid"] or "",
                 "path": r["path"],
                 "compartment": r["compartment"],
                 "heading": r["heading"],
@@ -1232,57 +1453,122 @@ def _fetch_details_from_db(conn: sqlite3.Connection, ids: list[int], allowed: li
     return out
 
 
+def _recover_corrupt_db_if_needed(
+    db_file: Path,
+    exc: Exception,
+    cfg: dict,
+    target_db: Path,
+    target_priv_db: Path,
+) -> bool:
+    if not _is_corruption_error(exc):
+        return False
+    if not Path(cfg["memory_dir"]).exists():
+        return False
+    q_dest = fsio.quarantine_file(db_file, suffix="corrupt")
+    sys.stderr.write(
+        f"[mnemosine] Recovered corrupt DB {db_file.name} -> {q_dest.name if q_dest else 'none'} ({exc}).\n"
+    )
+    index_all(cfg=cfg, db_path=target_db, personal_db_path=target_priv_db, force=False)
+    return True
+
+
 def get_details(
-    ids: list[int],
+    ids: list[int | str],
     include_personal: bool = False,
     max_tokens: int = 2000,
     cfg: dict | None = None,
     db_path: Path | None = None,
     personal_db_path: Path | None = None,
 ) -> list[dict]:
-    """Step 2 (Progressive Disclosure): fetches lossless full text for selected chunk IDs."""
+    """Step 2 (Progressive Disclosure): fetches lossless full text for int or namespaced chunk IDs."""
     cfg = cfg or load_config()
-    if include_personal and not bool(cfg.get("allow_personal_read", False)):
+    allow_priv = bool(cfg.get("allow_personal_read", False))
+    if include_personal and not allow_priv:
         raise PermissionError("Personal compartment read is disabled in configuration.")
     target_db = db_path or cfg["db_path"]
     target_priv_db = personal_db_path or cfg["personal_db_path"]
 
-    clean_ids: list[int] = []
-    seen: set[int] = set()
+    parsed_reqs: list[tuple[str, int | str]] = []
+    seen_keys: set[tuple[str, int | str]] = set()
     for raw_id in ids:
-        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+        if isinstance(raw_id, bool):
             continue
-        if raw_id not in seen:
-            seen.add(raw_id)
-            clean_ids.append(raw_id)
-        if len(clean_ids) >= 10:
+        if isinstance(raw_id, int) and raw_id > 0:
+            key = ("int_priv" if include_personal else "int_pub", raw_id)
+        elif isinstance(raw_id, str):
+            m_u = _UID_REF_RE.match(raw_id.strip())
+            if not m_u:
+                continue
+            prefix = m_u.group(1)
+            if prefix == "priv" and not allow_priv:
+                raise PermissionError("Personal compartment read is disabled in configuration.")
+            key = ("uid_priv" if prefix == "priv" else "uid_pub", raw_id.strip())
+        else:
+            continue
+        if key not in seen_keys:
+            seen_keys.add(key)
+            parsed_reqs.append(key)
+        if len(parsed_reqs) >= 10:
             break
-    if not clean_ids:
+    if not parsed_reqs:
         return []
 
-    found_map: dict[int, dict] = {}
-    if include_personal:
-        # Strict domain separation prevents numeric row-ID collision between public and personal DBs
-        if target_priv_db.exists():
-            conn_priv = connect_db_readonly(target_priv_db)
+    pub_ints = [int(v) for k, v in parsed_reqs if k == "int_pub"]
+    pub_uids = [str(v) for k, v in parsed_reqs if k == "uid_pub"]
+    priv_ints = [int(v) for k, v in parsed_reqs if k == "int_priv"]
+    priv_uids = [str(v) for k, v in parsed_reqs if k == "uid_priv"]
+
+    found_pub_int: dict[int, dict] = {}
+    found_pub_uid: dict[str, dict] = {}
+    found_priv_int: dict[int, dict] = {}
+    found_priv_uid: dict[str, dict] = {}
+
+    if (pub_ints or pub_uids) and target_db.exists():
+        for attempt in range(2):
             try:
-                for item in _fetch_details_from_db(conn_priv, clean_ids, ["personal"]):
-                    found_map[item["id"]] = item
-            finally:
-                conn_priv.close()
-    elif target_db.exists():
-        conn_pub = connect_db_readonly(target_db)
-        try:
-            for item in _fetch_details_from_db(conn_pub, clean_ids, list(COMPARTMENTS_PUBLIC)):
-                found_map[item["id"]] = item
-        finally:
-            conn_pub.close()
+                conn_pub = connect_db_readonly(target_db)
+                try:
+                    for item in _fetch_details_from_db(conn_pub, pub_ints, pub_uids, list(COMPARTMENTS_PUBLIC)):
+                        found_pub_int[item["id"]] = item
+                        if item.get("uid"):
+                            found_pub_uid[item["uid"]] = item
+                finally:
+                    conn_pub.close()
+                break
+            except sqlite3.DatabaseError as exc:
+                if attempt == 0 and _recover_corrupt_db_if_needed(target_db, exc, cfg, target_db, target_priv_db):
+                    continue
+                raise
+
+    if (priv_ints or priv_uids) and target_priv_db.exists():
+        for attempt in range(2):
+            try:
+                conn_priv = connect_db_readonly(target_priv_db)
+                try:
+                    for item in _fetch_details_from_db(conn_priv, priv_ints, priv_uids, ["personal"]):
+                        found_priv_int[item["id"]] = item
+                        if item.get("uid"):
+                            found_priv_uid[item["uid"]] = item
+                finally:
+                    conn_priv.close()
+                break
+            except sqlite3.DatabaseError as exc:
+                if attempt == 0 and _recover_corrupt_db_if_needed(target_priv_db, exc, cfg, target_db, target_priv_db):
+                    continue
+                raise
 
     ordered: list[dict] = []
     char_budget = max(200, max_tokens) * 4
     used_chars = 0
-    for cid in clean_ids:
-        item = found_map.get(cid)
+    for kind, val in parsed_reqs:
+        if kind == "int_pub":
+            item = found_pub_int.get(int(val))
+        elif kind == "uid_pub":
+            item = found_pub_uid.get(str(val))
+        elif kind == "int_priv":
+            item = found_priv_int.get(int(val))
+        else:
+            item = found_priv_uid.get(str(val))
         if not item:
             continue
         t_len = len(item["text"])
@@ -1655,6 +1941,7 @@ def log_dpo_pair(
                 idx = max(max_id + 1, len(lines_nonempty) + 1)
             obj = {
                 "id": f"dpo-{idx:03d}",
+                "uid": uuid.uuid4().hex[:8],
                 "generation": generation,
                 "date": datetime.now().strftime("%Y-%m-%d"),
                 "category": category,
