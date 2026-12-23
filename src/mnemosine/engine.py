@@ -83,6 +83,9 @@ _SCRUB_VERSION = b"scrub-v5-s1\0"
 _SCHEMA_VERSION = 3
 _CHUNKER_VERSION = "chunker-v2"
 _UID_REF_RE = re.compile(r"^(pub|priv):([a-f0-9]{16})(?::(\d+))?$")
+_PUBLIC_UID_RE = re.compile(r"^pub:[a-f0-9]{16}(?::\d+)?$")
+_STRICT_ID_RE = re.compile(r"^id:([1-9]\d*)$", re.I)
+_LEGACY_ID_RE = re.compile(r"^(?:id:|chunk:|#)(\d+)$", re.I)
 DIRTY_CHECK_COOLDOWN_SEC = 1.5
 _DIRTY_CHECK_CACHE: dict[tuple[str, bool], float] = {}
 
@@ -615,8 +618,14 @@ def chunk_markdown(rel_path: str, content: str, doc_date: str, base_line: int = 
 
             m_scope = _SCOPE_RE.search(meta_norm)
             scope = m_scope.group(1).lower() if m_scope else ("one_off" if is_inbox else "global_rule")
-            m_sup = _SUPERSEDES_RE.search(meta_text)
-            supersedes = m_sup.group(1).strip()[:120] if m_sup else ""
+            sup_matches = [m.strip() for m in _SUPERSEDES_RE.findall(meta_text) if m.strip()]
+            if len(sup_matches) > 1 and all(
+                _PUBLIC_UID_RE.match(x) or _STRICT_ID_RE.match(x) for x in sup_matches
+            ):
+                dedup_sups = list(dict.fromkeys(sup_matches))
+                supersedes = ",".join(dedup_sups)[:260]
+            else:
+                supersedes = sup_matches[0][:120] if sup_matches else ""
 
             m_date = re.search(r"(\d{4}-\d{2}-\d{2})", meta_text[:200] or part[:200])
             chunk_date = m_date.group(1) if m_date else doc_date
@@ -857,50 +866,120 @@ def _is_strictly_older(cand: sqlite3.Row, src: sqlite3.Row) -> bool:
     return int(cand["id"]) < int(src["id"])
 
 
-def _apply_supersedes(conn: sqlite3.Connection) -> int:
+def _apply_supersedes(
+    conn: sqlite3.Connection,
+    *,
+    strict_uid_only: bool = False,
+    max_affected: int | None = None,
+) -> int:
     """Marks older chunks referenced by `supersedes` as `superseded` in SQLite."""
     srcs = conn.execute(
-        "SELECT id, chunk_uid, path, compartment, line_start, doc_date, supersedes FROM chunks WHERE supersedes != ''"
+        "SELECT id, chunk_uid, path, compartment, line_start, doc_date, supersedes, source "
+        "FROM chunks WHERE supersedes != ''"
     ).fetchall()
     if not srcs:
         return 0
-    comps = sorted({str(r["compartment"]) for r in srcs})
+    comps = sorted({str(r["compartment"]) for r in srcs} | set(COMPARTMENTS_PUBLIC))
     ph = ",".join("?" for _ in comps)
     all_cands = conn.execute(
-        f"SELECT id, chunk_uid, path, compartment, heading, line_start, doc_date, validity, text_norm FROM chunks WHERE compartment IN ({ph})",
+        f"SELECT id, chunk_uid, path, compartment, heading, line_start, doc_date, validity, text_norm "
+        f"FROM chunks WHERE compartment IN ({ph})",
         comps,
     ).fetchall()
     by_comp: dict[str, list[sqlite3.Row]] = {}
+    public_pool: list[sqlite3.Row] = []
     for cand in all_cands:
-        by_comp.setdefault(str(cand["compartment"]), []).append(cand)
+        c_comp = str(cand["compartment"])
+        by_comp.setdefault(c_comp, []).append(cand)
+        if c_comp in COMPARTMENTS_PUBLIC:
+            public_pool.append(cand)
 
     to_mark: set[int] = set()
     for src in srcs:
         sup_raw = str(src["supersedes"] or "").strip()
         if not sup_raw:
             continue
-        pool = by_comp.get(str(src["compartment"]), [])
-        if _UID_REF_RE.match(sup_raw):
-            for cand in pool:
-                if str(cand["chunk_uid"] or "") == sup_raw and _is_strictly_older(cand, src):
-                    to_mark.add(int(cand["id"]))
+        src_comp = str(src["compartment"])
+        is_auto_consol = str(src["source"] or "") == "consolidator"
+        eff_strict = bool(strict_uid_only or is_auto_consol)
+        eff_max = max_affected if max_affected is not None else (3 if is_auto_consol else None)
+
+        if eff_strict and src_comp not in COMPARTMENTS_PUBLIC:
             continue
-        m_id = re.match(r"^(?:id:|chunk:|#)(\d+)$", sup_raw, re.I)
-        if m_id:
-            target_id = int(m_id.group(1))
-            for cand in pool:
-                if int(cand["id"]) == target_id and _is_strictly_older(cand, src):
-                    to_mark.add(target_id)
-            continue
-        sup_norm = normalize_text(sup_raw).strip()
-        if len(sup_norm) < 4:
-            continue
-        for cand in pool:
-            if not _is_strictly_older(cand, src):
+
+        raw_parts = [p.strip() for p in sup_raw.split(",") if p.strip()]
+        if eff_strict or (
+            len(raw_parts) > 1
+            and all(_UID_REF_RE.match(p) or _LEGACY_ID_RE.match(p) for p in raw_parts)
+        ):
+            tokens = raw_parts
+        else:
+            tokens = [sup_raw]
+
+        pool = [c for c in by_comp.get(src_comp, [])]
+        src_matches: set[int] = set()
+        for tok in tokens:
+            if eff_strict:
+                if _PUBLIC_UID_RE.match(tok):
+                    for cand in public_pool:
+                        if (
+                            str(cand["chunk_uid"] or "") == tok
+                            and str(cand["validity"] or "") != "superseded"
+                            and _is_strictly_older(cand, src)
+                        ):
+                            src_matches.add(int(cand["id"]))
+                elif m_sid := _STRICT_ID_RE.match(tok):
+                    target_id = int(m_sid.group(1))
+                    for cand in pool:
+                        if (
+                            int(cand["id"]) == target_id
+                            and str(cand["validity"] or "") != "superseded"
+                            and _is_strictly_older(cand, src)
+                        ):
+                            src_matches.add(target_id)
+                else:
+                    sys.stderr.write(
+                        f"[mnemosine] Rejected non-strict supersedes token {tok!r} on chunk id={src['id']}.\n"
+                    )
                 continue
-            head_norm = normalize_text(str(cand["heading"] or ""))
-            if sup_norm in head_norm or sup_norm in str(cand["text_norm"] or ""):
-                to_mark.add(int(cand["id"]))
+
+            if _UID_REF_RE.match(tok):
+                for cand in pool:
+                    if (
+                        str(cand["chunk_uid"] or "") == tok
+                        and str(cand["validity"] or "") != "superseded"
+                        and _is_strictly_older(cand, src)
+                    ):
+                        src_matches.add(int(cand["id"]))
+                continue
+            m_id = _LEGACY_ID_RE.match(tok)
+            if m_id:
+                target_id = int(m_id.group(1))
+                for cand in pool:
+                    if (
+                        int(cand["id"]) == target_id
+                        and str(cand["validity"] or "") != "superseded"
+                        and _is_strictly_older(cand, src)
+                    ):
+                        src_matches.add(target_id)
+                continue
+            sup_norm = normalize_text(tok).strip()
+            if len(sup_norm) < 4:
+                continue
+            for cand in pool:
+                if str(cand["validity"] or "") == "superseded" or not _is_strictly_older(cand, src):
+                    continue
+                head_norm = normalize_text(str(cand["heading"] or ""))
+                if sup_norm in head_norm or sup_norm in str(cand["text_norm"] or ""):
+                    src_matches.add(int(cand["id"]))
+
+        if eff_max is not None and len(src_matches) > eff_max:
+            sys.stderr.write(
+                f"[mnemosine] Aborted supersedes on chunk id={src['id']}: "
+                f"{len(src_matches)} candidates exceed max_affected={eff_max}.\n"
+            )
+            continue
+        to_mark.update(src_matches)
 
     if not to_mark:
         return 0
@@ -988,6 +1067,8 @@ def index_file(
     cfg: dict,
     force: bool = False,
     use_embeddings: bool = False,
+    strict_supersedes: bool = False,
+    max_supersedes_affected: int | None = None,
 ) -> tuple[bool, int]:
     raw_content, _replacements = fsio.read_text_clean(fp)
     sig = _compute_index_signature(cfg, use_embeddings)
@@ -1061,7 +1142,11 @@ def index_file(
             prev_meta_by_uid=prev_meta_by_uid,
             prev_meta_legacy=prev_meta_legacy,
         )
-        _apply_supersedes(conn)
+        _apply_supersedes(
+            conn,
+            strict_uid_only=strict_supersedes,
+            max_affected=max_supersedes_affected,
+        )
     return True, len(new_chunks)
 
 
@@ -1094,11 +1179,23 @@ def index_appended_block(
     appended_text: str,
     use_embeddings: bool = False,
     source: str = "append",
+    strict_supersedes: bool = False,
+    max_supersedes_affected: int | None = None,
 ) -> int:
     """Incrementally indexes only an appended block when prior file hash matches SQLite."""
     row = conn.execute("SELECT sha256 FROM files WHERE path = ?", (rel,)).fetchone()
     if not prev_sha or not row or row["sha256"] != prev_sha:
-        _, n = index_file(conn, fp, rel, default_comp, cfg, force=True, use_embeddings=use_embeddings)
+        _, n = index_file(
+            conn,
+            fp,
+            rel,
+            default_comp,
+            cfg,
+            force=True,
+            use_embeddings=use_embeddings,
+            strict_supersedes=strict_supersedes,
+            max_supersedes_affected=max_supersedes_affected,
+        )
         return n
 
     raw_full, _ = fsio.read_text_clean(fp)
@@ -1121,7 +1218,17 @@ def index_appended_block(
         new_chunks = chunk_markdown(rel, scrubbed_block, doc_date, base_line=start_line)
 
     if bad_lines > 0:
-        _, n = index_file(conn, fp, rel, default_comp, cfg, force=True, use_embeddings=use_embeddings)
+        _, n = index_file(
+            conn,
+            fp,
+            rel,
+            default_comp,
+            cfg,
+            force=True,
+            use_embeddings=use_embeddings,
+            strict_supersedes=strict_supersedes,
+            max_supersedes_affected=max_supersedes_affected,
+        )
         return n
 
     if use_embeddings and new_chunks:
@@ -1152,7 +1259,11 @@ def index_appended_block(
             (new_sha, mtime, mtime_ns, size, rel),
         )
         if any(c.get("supersedes") for c in new_chunks):
-            _apply_supersedes(conn)
+            _apply_supersedes(
+                conn,
+                strict_uid_only=strict_supersedes,
+                max_affected=max_supersedes_affected,
+            )
     return len(new_chunks)
 
 
