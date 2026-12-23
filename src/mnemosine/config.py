@@ -25,6 +25,21 @@ def _env_bool(name: str, default: bool) -> bool:
     return bool(default)
 
 
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    if name not in os.environ:
+        return max(minimum, int(default))
+    val = os.environ[name].strip()
+    try:
+        parsed = int(val)
+    except ValueError:
+        sys.stderr.write(f"[mnemosine] Invalid integer value for {name}: {val!r}; using default {default}.\n")
+        return max(minimum, int(default))
+    if parsed < minimum:
+        sys.stderr.write(f"[mnemosine] Value for {name} below {minimum}: {parsed}; using default {default}.\n")
+        return max(minimum, int(default))
+    return parsed
+
+
 def load_config(config_path: str | Path | None = None) -> dict:
     """Loads MNEMOSINE_CONFIG, ./mnemosine.config.json, or ./mnemosine.config.example.json."""
     chosen: Path | None = None
@@ -86,6 +101,11 @@ def load_config(config_path: str | Path | None = None) -> dict:
             os.environ.get("MNEMOSINE_RETRIEVAL_LOG", raw.get("retrieval_log_path", "")) or ""
         ).strip(),
         "sqlite_synchronous": str(raw.get("sqlite_synchronous", "FULL")).strip().upper() or "FULL",
+        "consolidation_queue_threshold": _env_int(
+            "MNEMOSINE_QUEUE_THRESHOLD",
+            int(raw.get("consolidation_queue_threshold", 8)),
+            minimum=1,
+        ),
         "compartments": raw.get(
             "compartments",
             {

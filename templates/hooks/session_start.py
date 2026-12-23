@@ -13,6 +13,46 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 MAX_SCAN_BYTES = 2 * 1024 * 1024
+MAX_L1_CHARS = 340
+_PERSONAL_SKIP_HINTS = (
+    "suenos-diario",
+    "character-bible",
+    "psychological profile",
+    "perfil psicologico",
+    "desahogo",
+    "bfi-44",
+    "personal journal",
+)
+
+
+def _count_pending_queue(queue_path: Path | None, normalize_fn=None) -> int:
+    if not queue_path or not queue_path.exists():
+        return 0
+    count = 0
+    try:
+        for raw_line in _iter_bounded_lines(queue_path, MAX_SCAN_BYTES):
+            s = raw_line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict) or obj.get("consolidated") is True:
+                continue
+            if str(obj.get("compartment") or "").strip().lower() == "personal" or bool(obj.get("is_personal")):
+                continue
+            txt = str(obj.get("text") or "").strip()
+            if not txt:
+                continue
+            low = normalize_fn(txt) if normalize_fn else txt.lower()
+            if any(pk in low for pk in _PERSONAL_SKIP_HINTS):
+                continue
+            count += 1
+    except Exception as exc:
+        sys.stderr.write(f"[session_start] Queue scan skipped (fail-soft): {type(exc).__name__}: {exc}\n")
+        return 0
+    return count
 
 
 def _find_repo_root() -> Path:
@@ -50,14 +90,21 @@ def main() -> None:
 
     tasks_file: Path | None = None
     public_inboxes: list[Path] = []
+    queue_file: Path | None = None
+    queue_threshold = 8
+    normalize_fn = None
     config_failed = False
     try:
         from mnemosine.config import load_config
+        from mnemosine import engine as mn_engine
         cfg = load_config()
         tasks_file = Path(cfg["tasks_path"])
         inbox_map = cfg.get("inbox_by_compartment") or {}
         # Never touch `personal` inbox in SessionStart
         public_inboxes = [Path(inbox_map[c]) for c in ("style", "technical", "academic") if c in inbox_map]
+        queue_threshold = max(1, int(cfg.get("consolidation_queue_threshold", 8)))
+        queue_file = mn_engine.resolve_runtime_dir(cfg) / "consolidation_queue.jsonl"
+        normalize_fn = mn_engine.normalize_text
     except Exception as exc:
         config_failed = True
         sys.stderr.write(f"[session_start] Config load error (skipping examples fallback): {type(exc).__name__}: {exc}\n")
@@ -77,6 +124,8 @@ def main() -> None:
                     if "[historical" not in low and "[superseded" not in low:
                         inbox_count += 1
 
+    queue_count = _count_pending_queue(queue_file, normalize_fn=normalize_fn) if not config_failed else 0
+
     parts = [
         "[Project Mnemosine L1] Compartments: search_memory (style, technical, academic) | query_personal_profile (physically isolated).",
     ]
@@ -87,8 +136,23 @@ def main() -> None:
         parts.append(f"Open [HIGH] tasks: {len(high_lines)} (see {tasks_file.name} lines {sample})")
     if inbox_count:
         parts.append(f"Pending public staging observations: {inbox_count}")
+    if queue_count >= queue_threshold:
+        parts.append(f"Consolidation queue: {queue_count} pending (run consolidator --batch-queue)")
 
-    out = {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(parts)}}]}
+    msg = "\n".join(parts)
+    if len(msg) > MAX_L1_CHARS and high_lines and tasks_file:
+        sample = ", ".join(str(n) for n in high_lines[:3])
+        parts = [
+            f"Open [HIGH] tasks: {len(high_lines)} (see {tasks_file.name} lines {sample})"
+            if p.startswith("Open [HIGH] tasks:")
+            else p
+            for p in parts
+        ]
+        msg = "\n".join(parts)
+    if len(msg) > MAX_L1_CHARS:
+        msg = msg[:MAX_L1_CHARS]
+
+    out = {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
     sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 

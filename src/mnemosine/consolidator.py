@@ -8,6 +8,7 @@ inboxes, and runs automatic expiry decay + repeated-pattern promotion checks.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -69,6 +70,7 @@ def is_correction_signal(msg: str) -> bool:
 ALLOWED_PUBLIC_COMPS = ("style", "technical", "academic")
 ALLOWED_SCOPES = ("one_off", "recurring", "global_rule", "contextual_exception")
 MAX_ITEMS_PER_BUCKET = 10
+MAX_QUEUE_SCAN_BYTES = 2 * 1024 * 1024
 _PLAIN_NON_USER_PREFIX_RE = re.compile(r"^\s*(?:assistant|model|system|tool)\s*:", re.I)
 
 CONSOLIDATOR_SYSTEM_PROMPT = (
@@ -1049,11 +1051,172 @@ def run_decay_and_promotion(
     }
 
 
+def _queue_entry_fingerprint(obj: dict, raw_line: str) -> str:
+    h_val = str(obj.get("hash") or "").strip()
+    if h_val:
+        return f"h:{h_val}"
+    return f"l:{hashlib.sha256(raw_line.encode('utf-8', errors='replace')).hexdigest()[:24]}"
+
+
+def _is_personal_queue_entry(obj: dict, text: str) -> bool:
+    if str(obj.get("compartment") or "").strip().lower() == "personal":
+        return True
+    if bool(obj.get("is_personal")):
+        return True
+    low = engine.normalize_text(text)
+    return any(pk in low for pk in PERSONAL_SKIP_HINTS)
+
+
+def process_consolidation_queue(
+    cfg: dict,
+    *,
+    analyzer_fn=None,
+    apply_json_raw: str | None = None,
+    extract_only: bool = False,
+    promote_l5: bool = False,
+    dry_run: bool = False,
+    source: str = "batch-queue",
+    session_id: str = "",
+    queue_path: Path | None = None,
+    legacy_ollama: bool = False,
+) -> dict:
+    """Reads pending public queue items, consolidates + writes inbox FIRST, then drains only processed entries atomically."""
+    q_path = Path(queue_path) if queue_path is not None else (engine.resolve_runtime_dir(cfg) / "consolidation_queue.jsonl")
+    if not q_path.exists():
+        return {"status": "empty_queue", "processed": 0, "skipped_corrupt": 0, "skipped_personal": 0, "remaining": 0}
+
+    processed_fps: set[str] = set()
+    texts: list[str] = []
+    skipped_corrupt = 0
+    skipped_personal = 0
+    read_bytes = 0
+    with q_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+        while read_bytes < MAX_QUEUE_SCAN_BYTES:
+            line = fh.readline(min(65536, MAX_QUEUE_SCAN_BYTES - read_bytes))
+            if not line:
+                break
+            read_bytes += len(line.encode("utf-8", errors="ignore"))
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                skipped_corrupt += 1
+                continue
+            if not isinstance(obj, dict):
+                skipped_corrupt += 1
+                continue
+            if obj.get("consolidated") is True:
+                continue
+            txt = str(obj.get("text") or "").strip()
+            if not txt:
+                continue
+            if _is_personal_queue_entry(obj, txt):
+                skipped_personal += 1
+                continue
+            fp = _queue_entry_fingerprint(obj, stripped)
+            if fp not in processed_fps:
+                processed_fps.add(fp)
+                texts.append(txt)
+
+    if not texts:
+        return {
+            "status": "no_pending_public_items",
+            "processed": 0,
+            "skipped_corrupt": skipped_corrupt,
+            "skipped_personal": skipped_personal,
+        }
+
+    delimited = wrap_untrusted_data("\n".join(texts))
+    cand_block, allowed_uids = build_supersedes_candidates(delimited, cfg)
+    model_input = f"{delimited}\n\n{cand_block}" if cand_block else delimited
+
+    if extract_only:
+        return {
+            "mode": "extract_only_batch_queue",
+            "source": source,
+            "queue_count": len(processed_fps),
+            "system_prompt": CONSOLIDATOR_SYSTEM_PROMPT,
+            "delimited_excerpt": delimited,
+            "supersedes_candidates": sorted(allowed_uids),
+            "supersedes_block": cand_block,
+            "skipped_corrupt": skipped_corrupt,
+            "skipped_personal": skipped_personal,
+        }
+
+    if apply_json_raw is not None:
+        raw_res = _parse_json_output(apply_json_raw)
+    elif analyzer_fn is not None:
+        raw_res = analyzer_fn(model_input)
+    elif legacy_ollama:
+        raw_res = analyze_excerpt(model_input, cfg)
+    else:
+        raw_res = analyze_with_cloud(model_input)
+
+    validated = validate_consolidation_output(
+        raw_res,
+        allow_personal=False,
+        allowed_supersedes_uids=allowed_uids,
+    )
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "processed": len(processed_fps),
+            "skipped_corrupt": skipped_corrupt,
+            "skipped_personal": skipped_personal,
+            "result": validated,
+        }
+
+    write_summary = append_to_inbox(
+        source,
+        validated,
+        cfg,
+        allow_personal=False,
+        promote_l5=promote_l5,
+        session_id=session_id,
+        allowed_supersedes_uids=allowed_uids,
+    )
+
+    kept_lines: list[str] = []
+    with fsio.file_lock(q_path):
+        if q_path.exists():
+            raw_all, _ = fsio.read_text_clean(q_path)
+            for cur_line in raw_all.splitlines():
+                cur_s = cur_line.strip()
+                if not cur_s:
+                    continue
+                try:
+                    cur_obj = json.loads(cur_s)
+                except json.JSONDecodeError:
+                    kept_lines.append(cur_s)
+                    continue
+                if not isinstance(cur_obj, dict):
+                    kept_lines.append(cur_s)
+                    continue
+                cur_fp = _queue_entry_fingerprint(cur_obj, cur_s)
+                if cur_fp in processed_fps:
+                    continue
+                kept_lines.append(cur_s)
+            fsio.atomic_write_text(q_path, "\n".join(kept_lines) + ("\n" if kept_lines else ""))
+
+    return {
+        "status": "drained",
+        "processed": len(processed_fps),
+        "remaining": len(kept_lines),
+        "skipped_corrupt": skipped_corrupt,
+        "skipped_personal": skipped_personal,
+        "write": write_summary,
+        "result": validated,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Project Mnemosine Cloud-First Consolidator (Layer 4, V4.3)")
     parser.add_argument("--config", help="Path to mnemosine config JSON")
     parser.add_argument("--file", help="Path to transcript .jsonl or .txt file")
     parser.add_argument("--text", help="Direct user text excerpt to consolidate")
+    parser.add_argument("--batch-queue", action="store_true", help="Drain pending public entries from consolidation_queue.jsonl atomically")
     parser.add_argument("--extract-only", action="store_true", help="Print system_prompt + delimited excerpt for a cloud LLM")
     parser.add_argument("--apply-json", help="Inline JSON or path to .json file produced by a cloud LLM")
     parser.add_argument("--source", default="cloud-model", help="Source label when using --apply-json")
@@ -1078,6 +1241,30 @@ def main() -> None:
             promote_repeated_l5=args.promote_l5,
         )
         print(json.dumps(res_dec, ensure_ascii=False, indent=2))
+        return
+
+    if args.batch_queue:
+        has_cloud_api = bool(
+            os.environ.get("MNEMOSINE_CONSOLIDATOR_API_URL", "").strip()
+            and os.environ.get("MNEMOSINE_CONSOLIDATOR_MODEL", "").strip()
+        )
+        raw_apply = None
+        if args.apply_json:
+            raw_arg = args.apply_json
+            is_file = len(raw_arg) < 260 and not raw_arg.lstrip().startswith("{") and Path(raw_arg).is_file()
+            raw_apply = Path(raw_arg).read_text(encoding="utf-8", errors="replace") if is_file else raw_arg
+        ext_only = bool(args.extract_only or (raw_apply is None and not has_cloud_api and not args.legacy_ollama))
+        res_q = process_consolidation_queue(
+            cfg,
+            apply_json_raw=raw_apply,
+            extract_only=ext_only,
+            promote_l5=args.promote_l5,
+            dry_run=args.dry_run,
+            source=args.source if args.source != "cloud-model" else "batch-queue",
+            session_id=args.session_id,
+            legacy_ollama=args.legacy_ollama,
+        )
+        print(json.dumps(res_q, ensure_ascii=False, indent=2))
         return
 
     if args.apply_json:
