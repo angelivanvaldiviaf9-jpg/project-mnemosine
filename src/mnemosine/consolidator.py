@@ -36,8 +36,35 @@ from mnemosine.config import load_config
 
 CORRECTION_HINTS = (
     "but", "instead", "don't", "do not", "remove", "looks like ai", "not like that",
-    "pero", "mejor", "asi no", "parece ia", "quitale", "no pongas", "siempre", "nunca",
+    "always", "never", "fix", "change", "remember",
+    "pero", "mejor", "asi no", "parece ia", "no me gusta", "quitale", "no pongas",
+    "siempre", "nunca", "corrige", "arregla", "cambia", "en vez de", "recuerda",
 )
+PERSONAL_SKIP_HINTS = (
+    "suenos-diario", "character-bible", "psychological profile", "perfil psicologico",
+    "desahogo", "bfi-44", "personal journal",
+)
+_CORRECTION_WORD_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(h) for h in CORRECTION_HINTS) + r")\b",
+    re.I,
+)
+_EXPLICIT_COMPLAINT_RE = re.compile(
+    r"\b(?:looks like ai|not like that|instead|don't|do not|parece ia|asi no|en vez de|no me gusta|quitale|no pongas)\b",
+    re.I,
+)
+
+
+def is_correction_signal(msg: str) -> bool:
+    """Returns True when a user message carries a correction/preference signal suitable for consolidation."""
+    txt = str(msg or "").strip()
+    if not txt:
+        return False
+    low = engine.normalize_text(txt)
+    if any(pk in low for pk in PERSONAL_SKIP_HINTS):
+        return False
+    if "?" in low and len(low) < 120 and not _EXPLICIT_COMPLAINT_RE.search(low):
+        return False
+    return bool(_CORRECTION_WORD_RE.search(low))
 
 ALLOWED_PUBLIC_COMPS = ("style", "technical", "academic")
 ALLOWED_SCOPES = ("one_off", "recurring", "global_rule", "contextual_exception")
@@ -125,8 +152,7 @@ def extract_transcript_excerpt(path: Path, max_chars: int = 5800) -> str:
         if not content:
             continue
         clipped = content[:2000]
-        norm_msg = engine.normalize_text(clipped)
-        is_corr = any(h in norm_msg for h in CORRECTION_HINTS)
+        is_corr = is_correction_signal(clipped)
         turns.append((is_corr, f"user: {clipped}"))
 
     if not turns:
@@ -436,6 +462,8 @@ def append_to_inbox(
     cfg: dict,
     allow_personal: bool = False,
     reindex: bool = True,
+    promote_l5: bool = False,
+    initial_utility: float = 0.85,
 ) -> dict:
     validated = validate_consolidation_output(result, allow_personal=allow_personal)
     by_comp: dict[str, list[str]] = {}
@@ -523,13 +551,98 @@ def append_to_inbox(
         written_files.append(str(dest))
         total += count
 
+    dpo_promoted = 0
+    antibodies_promoted = 0
+    if promote_l5 and reindex and cfg.get("db_path") is not None:
+        for d_item in validated["dpo_pairs"]:
+            r_dpo = engine.log_dpo_pair(
+                prompt=d_item["prompt"],
+                rejected=d_item["rejected"],
+                chosen=d_item["chosen"],
+                category=d_item["category"],
+                generation="gen4",
+                initial_utility=initial_utility,
+                cfg=cfg,
+                use_embeddings=use_emb,
+            )
+            if not r_dpo.get("duplicate"):
+                dpo_promoted += 1
+        for a_item in validated["antibodies"]:
+            r_ant = engine.save_fact(
+                compartment=a_item["area"],
+                project="consolidation",
+                fact_type="antibody",
+                content=a_item["error"],
+                rule=a_item["rule"],
+                scope="global_rule",
+                initial_utility=initial_utility,
+                cfg=cfg,
+                use_embeddings=use_emb,
+            )
+            if not r_ant.get("duplicate"):
+                antibodies_promoted += 1
+
     return {
         "items_saved": total,
         "files": written_files,
         "chunks_reindexed": chunks_reindexed,
+        "dpo_promoted": dpo_promoted,
+        "antibodies_promoted": antibodies_promoted,
         "dropped": validated["dropped"],
         "secrets_redacted": validated["secrets_redacted"],
     }
+
+
+def _promote_repeated_l5_bullet(
+    raw_bullet: str,
+    comp: str,
+    cfg: dict,
+    *,
+    initial_utility: float,
+    use_emb: bool,
+) -> str | None:
+    m_dpo = re.match(
+        r"^\[dpo\s*\|\s*([a-z_]+)\]\s*Prompt:\s*(.+?)\s*\|\s*REJECTED:\s*(.+?)\s*->\s*APPROVED:\s*(.+)$",
+        raw_bullet,
+        re.I,
+    )
+    if m_dpo:
+        cat = m_dpo.group(1).strip().lower()
+        if cat not in ALLOWED_PUBLIC_COMPS:
+            cat = comp if comp in ALLOWED_PUBLIC_COMPS else "technical"
+        res = engine.log_dpo_pair(
+            prompt=m_dpo.group(2).strip(),
+            rejected=m_dpo.group(3).strip(),
+            chosen=m_dpo.group(4).strip(),
+            category=cat,
+            generation="gen4",
+            initial_utility=initial_utility,
+            cfg=cfg,
+            use_embeddings=use_emb,
+        )
+        return "dpo" if not res.get("duplicate") else None
+    m_ant = re.match(
+        r"^\[antibody\s*\|\s*([a-z_]+)\]\s*Error:\s*(.+?)\s*\|\s*Rule:\s*(.+)$",
+        raw_bullet,
+        re.I,
+    )
+    if m_ant:
+        area = m_ant.group(1).strip().lower()
+        if area not in ALLOWED_PUBLIC_COMPS:
+            area = comp if comp in ALLOWED_PUBLIC_COMPS else "technical"
+        res = engine.save_fact(
+            compartment=area,
+            project="consolidation",
+            fact_type="antibody",
+            content=m_ant.group(2).strip(),
+            rule=m_ant.group(3).strip(),
+            scope="global_rule",
+            initial_utility=initial_utility,
+            cfg=cfg,
+            use_embeddings=use_emb,
+        )
+        return "antibody" if not res.get("duplicate") else None
+    return None
 
 
 def run_decay_and_promotion(
@@ -538,6 +651,8 @@ def run_decay_and_promotion(
     dry_run: bool = False,
     reindex: bool = True,
     archive: bool = False,
+    promote_repeated_l5: bool = False,
+    initial_utility: float = 0.85,
 ) -> dict:
     """Marks expired one_off inbox entries as [historical] and detects repeated patterns to promote."""
     seen_paths: set[Path] = set()
@@ -554,10 +669,13 @@ def run_decay_and_promotion(
     archived_count = 0
     chunks_reindexed = 0
     skipped_invalid: list[str] = []
-    occurrences: dict[str, dict] = defaultdict(lambda: {"count": 0, "text": "", "file": ""})
+    occurrences: dict[str, dict] = defaultdict(
+        lambda: {"count": 0, "text": "", "file": "", "comp": "technical", "sessions": set()}
+    )
     use_emb = bool(cfg.get("use_embeddings", False))
 
     hdr_re = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?\]")
+    consol_src_re = re.compile(r"Consolidation\s*\(([^|)]+)", re.I)
     for comp, inbox_path in inboxes:
         try:
             engine._validate_write_dest(inbox_path, comp, cfg, public_only=True)
@@ -604,15 +722,25 @@ def run_decay_and_promotion(
                 m_bsc = engine._SCOPE_RE.search(tag_low)
                 return m_bsc.group(1).lower() if m_bsc else default_scope
 
-            def _record_occ(bullet_line: str) -> None:
+            def _session_key_from_header(hdr_line: str, ts_val: str) -> str:
+                m_src = consol_src_re.search(hdr_line)
+                if m_src:
+                    src_tok = engine.normalize_text(m_src.group(1)).strip()
+                    if src_tok:
+                        return f"consol:{src_tok}"
+                return f"{inbox_path.name}:{ts_val or hdr_line.strip()}"
+
+            def _record_occ(bullet_line: str, session_key: str) -> None:
                 raw_bullet = bullet_line.strip()[2:].strip()
                 cleaned_key = re.sub(r"^\[[^\]]+\]\s*", "", raw_bullet)
                 norm_key = engine.normalize_text(cleaned_key)
                 if norm_key:
                     occurrences[norm_key]["count"] += 1
+                    occurrences[norm_key]["sessions"].add(session_key)
                     if not occurrences[norm_key]["text"]:
                         occurrences[norm_key]["text"] = raw_bullet
                         occurrences[norm_key]["file"] = inbox_path.name
+                        occurrences[norm_key]["comp"] = comp
 
             for hdr, body in sections:
                 low_hdr = hdr.lower()
@@ -627,13 +755,14 @@ def run_decay_and_promotion(
                     except ValueError:
                         entry_date = None
 
+                skey = _session_key_from_header(hdr, ts_full)
                 if entry_date is None or is_hist:
                     new_lines.append(hdr)
                     new_lines.extend(body)
                     if not is_hist:
                         for b in body:
                             if b.strip().startswith("- "):
-                                _record_occ(b)
+                                _record_occ(b, skey)
                     continue
 
                 m_hsc = engine._SCOPE_RE.search(low_hdr)
@@ -644,7 +773,7 @@ def run_decay_and_promotion(
                     new_lines.extend(body)
                     for b in body:
                         if b.strip().startswith("- "):
-                            _record_occ(b)
+                            _record_occ(b, skey)
                     continue
 
                 expirable: list[str] = []
@@ -682,7 +811,7 @@ def run_decay_and_promotion(
                     if new_lines and new_lines[-1].strip():
                         new_lines.append("")
                     for r_b in retained:
-                        _record_occ(r_b)
+                        _record_occ(r_b, skey)
                     if not dry_run:
                         changed = True
                         new_lines.append(f"## [{ts_full}] Expired ({comp} | scope: one_off) [historical]")
@@ -692,7 +821,7 @@ def run_decay_and_promotion(
                     new_lines.append(hdr)
                     new_lines.extend(body)
                     for r_b in retained:
-                        _record_occ(r_b)
+                        _record_occ(r_b, skey)
 
             if archive and not dry_run:
                 arch_sections: list[str] = []
@@ -755,12 +884,31 @@ def run_decay_and_promotion(
                 else:
                     fsio.atomic_write_text(inbox_path, "\n".join(new_lines) + "\n")
 
+    dpo_rep_promoted = 0
+    anti_rep_promoted = 0
     candidates = [
-        {"text": v["text"], "occurrences": v["count"], "file": v["file"]}
+        {
+            "text": v["text"],
+            "occurrences": v["count"],
+            "distinct_sessions": len(v["sessions"]),
+            "file": v["file"],
+        }
         for v in occurrences.values()
         if v["count"] >= 2
     ]
-    candidates.sort(key=lambda x: x["occurrences"], reverse=True)
+    candidates.sort(key=lambda x: (x["distinct_sessions"], x["occurrences"]), reverse=True)
+
+    if promote_repeated_l5 and not dry_run and cfg.get("db_path") is not None:
+        for v in occurrences.values():
+            if len(v["sessions"]) < 2:
+                continue
+            kind = _promote_repeated_l5_bullet(
+                v["text"], v["comp"], cfg, initial_utility=initial_utility, use_emb=use_emb
+            )
+            if kind == "dpo":
+                dpo_rep_promoted += 1
+            elif kind == "antibody":
+                anti_rep_promoted += 1
 
     return {
         "inboxes_reviewed": reviewed,
@@ -768,6 +916,7 @@ def run_decay_and_promotion(
         "archived": archived_count,
         "chunks_reindexed": chunks_reindexed,
         "promotion_candidates": candidates,
+        "l5_promoted": {"dpo": dpo_rep_promoted, "antibodies": anti_rep_promoted},
         "skipped_invalid": skipped_invalid,
         "dry_run": dry_run,
     }
@@ -785,6 +934,7 @@ def main() -> None:
     parser.add_argument("--legacy-ollama", action="store_true", help="Explicitly opt into local Ollama chat endpoint")
     parser.add_argument("--decay", action="store_true", help="Run expiry decay and promotion detection on public inboxes")
     parser.add_argument("--archive", action="store_true", help="Move [historical]/[superseded] sections to backups/archive during --decay")
+    parser.add_argument("--promote-l5", action="store_true", help="Explicitly promote approved or cross-session repeated DPO/antibodies to L5 at 0.85 utility")
     parser.add_argument("--days", type=int, default=60, help="Expiry threshold in days for --decay (default: 60)")
     parser.add_argument("--dry-run", action="store_true", help="Validate and print output without writing to disk")
     args = parser.parse_args()
@@ -792,7 +942,13 @@ def main() -> None:
     cfg = load_config(args.config)
 
     if args.decay:
-        res_dec = run_decay_and_promotion(cfg, expiry_days=args.days, dry_run=args.dry_run, archive=args.archive)
+        res_dec = run_decay_and_promotion(
+            cfg,
+            expiry_days=args.days,
+            dry_run=args.dry_run,
+            archive=args.archive,
+            promote_repeated_l5=args.promote_l5,
+        )
         print(json.dumps(res_dec, ensure_ascii=False, indent=2))
         return
 
@@ -809,7 +965,13 @@ def main() -> None:
             "secrets_redacted": validated["secrets_redacted"],
         }
         if not args.dry_run:
-            write_summary = append_to_inbox(args.source, validated, cfg, allow_personal=args.allow_personal)
+            write_summary = append_to_inbox(
+                args.source,
+                validated,
+                cfg,
+                allow_personal=args.allow_personal,
+                promote_l5=args.promote_l5,
+            )
         print(json.dumps({"validated": validated, "write": write_summary}, ensure_ascii=False, indent=2))
         return
 
@@ -855,7 +1017,13 @@ def main() -> None:
     validated = validate_consolidation_output(raw_res, allow_personal=args.allow_personal)
     write_summary = {"items_saved": 0, "files": []}
     if not args.dry_run:
-        write_summary = append_to_inbox(source_name, validated, cfg, allow_personal=args.allow_personal)
+        write_summary = append_to_inbox(
+            source_name,
+            validated,
+            cfg,
+            allow_personal=args.allow_personal,
+            promote_l5=args.promote_l5,
+        )
     print(json.dumps({"source": source_name, "write": write_summary, "result": validated}, ensure_ascii=False, indent=2))
 
 
