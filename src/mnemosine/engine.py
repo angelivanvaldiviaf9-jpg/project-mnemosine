@@ -60,6 +60,8 @@ from mnemosine.security import (
     normalize_text,
     sanitize_free_text,
     scrub_secrets,
+    strip_zero_width,
+    urlopen_safe,
     validate_endpoint_url,
 )
 
@@ -224,13 +226,20 @@ def _init_db_schema(conn: sqlite3.Connection, sync_mode: str) -> None:
     conn.commit()
 
 
+_CORRUPTION_MARKERS = (
+    "not a database",
+    "malformed",
+    "corrupt",
+    "quick_check failed",
+    "empty sqlite database",
+)
+
+
 def _is_corruption_error(exc: Exception) -> bool:
     if not isinstance(exc, sqlite3.DatabaseError):
         return False
     msg = str(exc).lower()
-    if "locked" in msg or "busy" in msg or "readonly" in msg or "unable to open" in msg:
-        return False
-    return True
+    return any(marker in msg for marker in _CORRUPTION_MARKERS)
 
 
 def connect_db(db_path: Path, *, synchronous: str = "FULL") -> sqlite3.Connection:
@@ -331,7 +340,7 @@ def get_embeddings(texts: list[str], cfg: dict) -> list[list[float] | None]:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urlopen_safe(req, timeout=45) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 embs = data.get("embeddings", [])
                 if len(embs) == len(batch):
@@ -354,7 +363,7 @@ def get_embeddings(texts: list[str], cfg: dict) -> list[list[float] | None]:
                             headers={"Content-Type": "application/json"},
                             method="POST",
                         )
-                        with urllib.request.urlopen(r2, timeout=30) as resp2:
+                        with urlopen_safe(r2, timeout=30) as resp2:
                             d2 = json.loads(resp2.read().decode("utf-8"))
                             results.append(d2.get("embedding"))
                     except urllib.error.HTTPError as e2:
@@ -957,7 +966,8 @@ def _snapshot_file_for_append(
     raw_content, _ = fsio.read_text_clean(target)
     sig = _compute_index_signature(cfg, use_embeddings)
     prev_sha = hashlib.sha256(sig + raw_content.encode("utf-8")).hexdigest()
-    next_line = raw_content.count("\n") + (0 if raw_content.endswith("\n") else 1) + 1
+    ends_nl = raw_content.endswith("\n")
+    next_line = raw_content.count("\n") + (1 if ends_nl else 2)
     return prev_sha, next_line
 
 
@@ -1601,12 +1611,37 @@ def _recover_corrupt_db_if_needed(
         return False
     if not Path(cfg["memory_dir"]).exists():
         return False
-    suffix = "empty" if (db_file.is_file() and db_file.stat().st_size == 0) else "corrupt"
-    q_dest = fsio.quarantine_file(db_file, suffix=suffix)
-    sys.stderr.write(
-        f"[mnemosine] Recovered {suffix} DB {db_file.name} -> {q_dest.name if q_dest else 'none'} ({exc}).\n"
-    )
-    index_all(cfg=cfg, db_path=target_db, personal_db_path=target_priv_db, force=False)
+    need_rebuild = False
+    with fsio.file_lock(db_file):
+        if not db_file.exists():
+            need_rebuild = True
+        elif db_file.is_file() and db_file.stat().st_size == 0:
+            q_dest = fsio.quarantine_file(db_file, suffix="empty")
+            sys.stderr.write(
+                f"[mnemosine] Recovered empty DB {db_file.name} -> {q_dest.name if q_dest else 'none'} ({exc}).\n"
+            )
+            need_rebuild = True
+        else:
+            # Re-verify under lock so a concurrent process cannot quarantine an already-rebuilt DB.
+            still_corrupt = False
+            try:
+                chk_conn = sqlite3.connect(str(db_file), timeout=15)
+                try:
+                    chk = chk_conn.execute("PRAGMA quick_check(1);").fetchone()
+                    if chk is None or str(chk[0]).lower() != "ok":
+                        still_corrupt = True
+                finally:
+                    chk_conn.close()
+            except sqlite3.DatabaseError as chk_exc:
+                still_corrupt = _is_corruption_error(chk_exc)
+            if still_corrupt:
+                q_dest = fsio.quarantine_file(db_file, suffix="corrupt")
+                sys.stderr.write(
+                    f"[mnemosine] Recovered corrupt DB {db_file.name} -> {q_dest.name if q_dest else 'none'} ({exc}).\n"
+                )
+                need_rebuild = True
+    if need_rebuild:
+        index_all(cfg=cfg, db_path=target_db, personal_db_path=target_priv_db, force=False)
     return True
 
 
@@ -1638,8 +1673,8 @@ def get_details(
             if not m_u:
                 continue
             prefix = m_u.group(1)
-            if prefix == "priv" and not allow_priv:
-                raise PermissionError("Personal compartment read is disabled in configuration.")
+            if prefix == "priv" and not (include_personal and allow_priv):
+                raise PermissionError("Personal compartment read requires include_personal=True and allow_personal_read.")
             key = ("uid_priv" if prefix == "priv" else "uid_pub", raw_id.strip())
         else:
             continue

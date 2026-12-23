@@ -107,8 +107,13 @@ def _append_unlocked(target_path: Path, block: str, header: str = "") -> None:
     if not target.exists() or target.stat().st_size == 0:
         atomic_write_text(target, (header or "") + block)
         return
+    needs_nl = False
+    with target.open("rb") as rfh:
+        rfh.seek(-1, os.SEEK_END)
+        needs_nl = rfh.read(1) != b"\n"
+    payload = ("\n" + block) if (needs_nl and not block.startswith("\n")) else block
     with target.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(block)
+        fh.write(payload)
         fh.flush()
         os.fsync(fh.fileno())
 
@@ -168,7 +173,7 @@ def _replace_with_retry(src: Path, dst: Path) -> None:
 
 
 def quarantine_file(target_path: Path, suffix: str = "corrupt") -> Path | None:
-    """Moves a corrupt/empty file (and SQLite -wal/-shm sidecars) aside without hard deletion."""
+    """Moves SQLite -wal/-shm sidecars first, then the file itself, without hard deletion."""
     target = Path(target_path)
     if not target.is_file():
         return None
@@ -176,7 +181,6 @@ def quarantine_file(target_path: Path, suffix: str = "corrupt") -> Path | None:
     tag = uuid.uuid4().hex[:4]
     safe_suffix = "".join(ch for ch in str(suffix) if ch.isalnum() or ch in ("_", "-")) or "corrupt"
     dest = target.with_name(f"{target.name}.{safe_suffix}.{stamp}.{tag}")
-    _replace_with_retry(target, dest)
     for side_ext in ("-wal", "-shm"):
         side = target.with_name(f"{target.name}{side_ext}")
         if side.is_file():
@@ -185,4 +189,5 @@ def quarantine_file(target_path: Path, suffix: str = "corrupt") -> Path | None:
                 _replace_with_retry(side, side_dest)
             except OSError:
                 pass
+    _replace_with_retry(target, dest)
     return dest

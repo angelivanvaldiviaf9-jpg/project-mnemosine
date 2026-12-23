@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import re
 import unicodedata
+import urllib.error
+import urllib.request
 from urllib.parse import urlparse
 
 COMPARTMENTS_PUBLIC = ("style", "technical", "academic")
@@ -117,11 +119,18 @@ _SECRET_PATTERNS = (
 )
 
 
+def strip_zero_width(text: str) -> str:
+    """Removes invisible zero-width formatting characters before security/tag checks."""
+    if not text:
+        return ""
+    return _ZERO_WIDTH_RE.sub("", text) if _ZERO_WIDTH_RE.search(text) else text
+
+
 def scrub_secrets(text: str) -> tuple[str, int]:
     """Redacts private key blocks, API tokens, and URL credentials before persistence."""
     if not text:
         return "", 0
-    candidate = _ZERO_WIDTH_RE.sub("", text) if _ZERO_WIDTH_RE.search(text) else text
+    candidate = strip_zero_width(text)
     cleaned = candidate
     total = 0
     for pattern, replacement in _SECRET_PATTERNS:
@@ -246,3 +255,39 @@ def validate_endpoint_url(url: str, *, allow_insecure_remote: bool = False) -> s
             "Use HTTPS or set MNEMOSINE_ALLOW_INSECURE_HTTP=1 explicitly."
         )
     raise ValueError(f"Disallowed URL scheme '{scheme}' in endpoint URL.")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validates redirect targets, blocks HTTPS->HTTP downgrade, and strips auth on host change."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_parsed = urlparse(req.full_url)
+        new_parsed = urlparse(newurl)
+        if old_parsed.scheme.lower() == "https" and new_parsed.scheme.lower() != "https":
+            raise urllib.error.HTTPError(
+                newurl, code, f"Blocked insecure redirect downgrade to {new_parsed.scheme}", headers, fp
+            )
+        try:
+            validate_endpoint_url(newurl)
+        except ValueError as exc:
+            raise urllib.error.HTTPError(newurl, code, f"Blocked redirect target: {exc}", headers, fp) from None
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_origin = (old_parsed.scheme.lower(), (old_parsed.hostname or "").lower(), old_parsed.port)
+        new_origin = (new_parsed.scheme.lower(), (new_parsed.hostname or "").lower(), new_parsed.port)
+        if old_origin != new_origin:
+            for hdr_name in list(new_req.headers.keys()):
+                if hdr_name.lower() == "authorization":
+                    del new_req.headers[hdr_name]
+            for hdr_name in list(new_req.unredirected_hdrs.keys()):
+                if hdr_name.lower() == "authorization":
+                    del new_req.unredirected_hdrs[hdr_name]
+        return new_req
+
+
+def urlopen_safe(req: urllib.request.Request, *, timeout: int = 120):
+    """Opens HTTP(S) requests with redirect re-validation and cross-origin auth stripping."""
+    validate_endpoint_url(req.full_url)
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(req, timeout=timeout)
