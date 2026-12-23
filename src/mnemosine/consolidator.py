@@ -140,13 +140,13 @@ def build_supersedes_candidates(
     allowed_uids: set[str] = set()
     for hit in hits:
         comp = str(hit.get("compartment") or "")
-        uid = str(hit.get("chunk_uid") or "")
+        uid = str(hit.get("uid") or hit.get("chunk_uid") or "")
         validity = str(hit.get("validity") or "active")
         if comp not in ALLOWED_PUBLIC_COMPS or validity != "active" or not engine._PUBLIC_UID_RE.match(uid):
             continue
         if uid in allowed_uids:
             continue
-        snippet_raw = str(hit.get("snippet") or hit.get("heading") or "")
+        snippet_raw = str(hit.get("text") or hit.get("snippet") or hit.get("heading") or "")
         snippet_clean = engine.sanitize_free_text(
             snippet_raw,
             single_line=True,
