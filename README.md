@@ -123,11 +123,11 @@ Project Mnemosine ships as a universal memory engine first. Style and coursework
 
 ## Verified Benchmark & Test Results (`v0.4.1` / `Gen 3`)
 
-Run `python -W default -m unittest discover -s tests` for all **95** unit, security, concurrency, recovery, hook, evolution, telemetry, and `v0.4.1` adoption suites (run in CI on Ubuntu and Windows across Python `3.10`, `3.11`, and `3.13`, plus an out-of-repo `pip install` smoke test). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`):
+Run `python -W default -m unittest discover -s tests` for all **99** unit, security, concurrency, recovery, hook, evolution, telemetry, and `v0.4.1` adoption suites (run in CI on Ubuntu and Windows across Python `3.10`, `3.11`, and `3.13`, plus an out-of-repo `pip install` smoke test). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`):
 
 | Suite | Scope | Result (`v0.4.1`) |
 |---|---|---|
-| **Suite A** | Pure FTS5 retrieval (10 queries + 4 multi-topic), `MRR`, `max_per_file=2`, contradiction/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `7.56 ms` avg) |
+| **Suite A** | Pure FTS5 retrieval (10 queries + 4 multi-topic), `MRR`, `max_per_file=2`, contradiction/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `5.53 ms` avg) |
 | **Suite B** | Physical read + write isolation, secret scrubbing, and `scope` persistence | `0` personal rows in public DB, `0` leaks (`PASS`) |
 | **Suite C** | Style Compliance Validator (`academic` preset: prose, Java `/* ... */`, `.docx` headers, V4.3 fixtures) | `7/7` (`PASS`) |
 | **Suite D** | Progressive Disclosure + `seen_chunks` session cache token reduction | `65.1%` progressive (`193` vs `552`), `76.4%` seen cache (`133` vs `565`, `PASS`) |
@@ -144,9 +144,9 @@ Run `python -W default -m unittest discover -s tests` for all **95** unit, secur
 | `search_index` est. tokens | `214` | `193` (`65.1%` progressive savings) |
 | Repeated `search_memory` turn tokens | `565` (full re-send) | `133` (`76.4%` `seen_chunks` stub savings) |
 | Retrieval `Recall@5` / `MRR` | `1.0` / `0.95` | `1.0` / `0.95` (`multi_topic_recall 1.0`) |
-| Avg latency (pure FTS5) | `3.96 ms` | `7.56 ms` (includes fail-soft dirty-check) |
+| Avg latency (pure FTS5) | `3.96 ms` | `5.53 ms` (includes fail-soft dirty-check) |
 | Physical isolation leaks | `0` | `0` (`personal_in_public_db: 0`) |
-| Automated test count | Baseline CI suite | `95/95` (`0` `ResourceWarning`) |
+| Automated test count | Baseline CI suite | `99/99` (`0` `ResourceWarning`) |
 
 ---
 

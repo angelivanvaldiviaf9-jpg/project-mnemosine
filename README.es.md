@@ -122,11 +122,11 @@ Project Mnemosine funciona primero como motor universal de memoria. Las reglas a
 
 ## Resultados Verificados de Benchmark y Pruebas (`v0.4.1` / `Gen 3`)
 
-Ejecuta `python -W default -m unittest discover -s tests` para las **95** pruebas unitarias, de seguridad, concurrencia, recuperación, hooks, evolución, telemetría y adopción `v0.4.1` (en CI sobre Ubuntu y Windows con Python `3.10`, `3.11` y `3.13`, además de smoke test de `pip install` fuera del repo). Benchmark ejecutado en directorios temporales aislados sobre `examples/` con SQLite FTS5 puro (`9` archivos, `36` chunks entre `academic`, `style`, `technical` y `personal` aislado):
+Ejecuta `python -W default -m unittest discover -s tests` para las **99** pruebas unitarias, de seguridad, concurrencia, recuperación, hooks, evolución, telemetría y adopción `v0.4.1` (en CI sobre Ubuntu y Windows con Python `3.10`, `3.11` y `3.13`, además de smoke test de `pip install` fuera del repo). Benchmark ejecutado en directorios temporales aislados sobre `examples/` con SQLite FTS5 puro (`9` archivos, `36` chunks entre `academic`, `style`, `technical` y `personal` aislado):
 
 | Suite | Qué evalúa | Resultado (`v0.4.1`) |
 |---|---|---|
-| **Suite A** | Recuperación FTS5 (10 queries + 4 multi-tema), `MRR`, `max_per_file=2`, contradicción/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `7.56 ms` media) |
+| **Suite A** | Recuperación FTS5 (10 queries + 4 multi-tema), `MRR`, `max_per_file=2`, contradicción/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `5.53 ms` media) |
 | **Suite B** | Aislamiento físico lectura + escritura, secretos y persistencia de `scope` | `0` filas personal en BD pública, `0` fugas (`PASS`) |
 | **Suite C** | Style Compliance Validator (preset `academic`: prosa, Java `/* ... */`, `.docx` headers, fixtures V4.3) | `7/7` (`PASS`) |
 | **Suite D** | Ahorro de tokens por divulgación progresiva y caché de sesión `seen_chunks` | `65.1%` progresiva (`193` vs `552`), `76.4%` seen cache (`133` vs `565`, `PASS`) |
@@ -143,9 +143,9 @@ Ejecuta `python -W default -m unittest discover -s tests` para las **95** prueba
 | Tokens est. `search_index` | `214` | `193` (`65.1%` ahorro progresivo) |
 | Tokens en turno repetido `search_memory` | `565` (reenvío completo) | `133` (`76.4%` ahorro con stub `seen_chunks`) |
 | Calidad `Recall@5` / `MRR` | `1.0` / `0.95` | `1.0` / `0.95` (`multi_topic_recall 1.0`) |
-| Latencia media (FTS5 puro) | `3.96 ms` | `7.56 ms` (incluye dirty-check fail-soft) |
+| Latencia media (FTS5 puro) | `3.96 ms` | `5.53 ms` (incluye dirty-check fail-soft) |
 | Fugas de aislamiento físico | `0` | `0` (`personal_in_public_db: 0`) |
-| Pruebas automatizadas | Suite base CI | `95/95` (`0` `ResourceWarning`) |
+| Pruebas automatizadas | Suite base CI | `99/99` (`0` `ResourceWarning`) |
 
 ---
 
