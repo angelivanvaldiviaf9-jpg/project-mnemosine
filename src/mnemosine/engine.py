@@ -2919,10 +2919,161 @@ def _stats_single_db(db_path: Path) -> dict:
     }
 
 
+MCP_TELEMETRY_MAX_BYTES = 2 * 1024 * 1024
+_TELEMETRY_READ_TOOLS = frozenset(
+    {"search_memory", "search_index", "get_details", "get_task_guidance", "query_personal_profile"}
+)
+_TELEMETRY_WRITE_TOOLS = frozenset({"save_fact", "log_dpo_pair", "save_episode"})
+
+
+def record_mcp_telemetry(
+    cfg: dict | None,
+    *,
+    tool: str,
+    latency_ms: float,
+    is_error: bool = False,
+    hits: int | None = None,
+    tokens_est: int = 0,
+    seen_cache_hits: int = 0,
+    writes: int = 0,
+    is_personal: bool = False,
+    session_id: str = "",
+    max_bytes: int = MCP_TELEMETRY_MAX_BYTES,
+    telemetry_path: Path | None = None,
+) -> None:
+    """Appends structured, query-free telemetry outside the workspace with size rotation."""
+    if os.environ.get("MNEMOSINE_NO_TELEMETRY") == "1" and telemetry_path is None:
+        return
+    try:
+        tel_path = (
+            Path(telemetry_path)
+            if telemetry_path is not None
+            else (resolve_runtime_dir(cfg) / "mcp_telemetry.jsonl")
+        )
+        rec = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "session_id": str(session_id or "")[:32],
+            "tool": str(tool or "")[:64],
+            "hits": hits,
+            "zero_hit": (hits == 0) if hits is not None else False,
+            "tokens_est": int(max(0, tokens_est)),
+            "seen_cache_hits": int(max(0, seen_cache_hits)),
+            "writes": int(max(0, writes)),
+            "latency_ms": round(float(latency_ms), 2),
+            "is_error": bool(is_error),
+            "redacted_personal": bool(is_personal),
+        }
+        line = json.dumps(rec, ensure_ascii=False) + "\n"
+        tel_path.parent.mkdir(parents=True, exist_ok=True)
+        rotate_at = max(1024, int(max_bytes))
+        with fsio.file_lock(tel_path, timeout=2.0):
+            if tel_path.exists() and tel_path.stat().st_size >= rotate_at:
+                rot_path = tel_path.with_name(tel_path.name + ".1")
+                fsio._replace_with_retry(tel_path, rot_path)
+            fsio._append_unlocked(tel_path, line)
+    except Exception as exc:
+        sys.stderr.write(f"[mnemosine] Telemetry skipped (fail-soft): {type(exc).__name__}: {exc}\n")
+
+
+def _iter_bounded_jsonl(path: Path, max_bytes: int = MCP_TELEMETRY_MAX_BYTES):
+    if not path.exists():
+        return
+    read_bytes = 0
+    with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+        while read_bytes < max_bytes:
+            raw = fh.readline(min(65536, max_bytes - read_bytes))
+            if not raw:
+                break
+            read_bytes += len(raw.encode("utf-8", errors="ignore"))
+            s = raw.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                yield obj
+
+
+def get_telemetry_summary(
+    cfg: dict | None = None,
+    *,
+    telemetry_path: Path | None = None,
+    sessions_path: Path | None = None,
+) -> dict:
+    """Summarizes rotated MCP telemetry and session coverage for `engine.py stats`."""
+    rt_dir = resolve_runtime_dir(cfg)
+    tel_path = Path(telemetry_path) if telemetry_path is not None else (rt_dir / "mcp_telemetry.jsonl")
+    ses_path = Path(sessions_path) if sessions_path is not None else (rt_dir / "sessions.jsonl")
+
+    total_calls = 0
+    error_calls = 0
+    read_calls = 0
+    write_calls = 0
+    zero_hit_calls = 0
+    hit_measured = 0
+    seen_cache_hits = 0
+    total_tokens_est = 0
+    latency_sum = 0.0
+    by_tool: dict[str, int] = {}
+    ses_rw: dict[str, list[int]] = {}
+
+    for rec in _iter_bounded_jsonl(tel_path):
+        total_calls += 1
+        tool = str(rec.get("tool") or "unknown")
+        by_tool[tool] = by_tool.get(tool, 0) + 1
+        if rec.get("is_error"):
+            error_calls += 1
+        is_read = tool in _TELEMETRY_READ_TOOLS
+        is_write = tool in _TELEMETRY_WRITE_TOOLS
+        if is_read:
+            read_calls += 1
+        if is_write:
+            write_calls += int(rec.get("writes") or 0)
+        if rec.get("hits") is not None:
+            hit_measured += 1
+            if rec.get("zero_hit"):
+                zero_hit_calls += 1
+        seen_cache_hits += int(rec.get("seen_cache_hits") or 0)
+        total_tokens_est += int(rec.get("tokens_est") or 0)
+        latency_sum += float(rec.get("latency_ms") or 0.0)
+        sid = str(rec.get("session_id") or "").strip()
+        if sid:
+            entry = ses_rw.setdefault(sid, [0, 0])
+            if is_read:
+                entry[0] += 1
+            if is_write:
+                entry[1] += int(rec.get("writes") or 0)
+
+    for srec in _iter_bounded_jsonl(ses_path):
+        cid = str(srec.get("conversation_id") or "").strip()
+        if cid and cid.lower() != "unknown":
+            ses_rw.setdefault(cid, [0, 0])
+
+    return {
+        "telemetry_path": str(tel_path),
+        "total_calls": total_calls,
+        "error_calls": error_calls,
+        "read_calls": read_calls,
+        "write_calls": write_calls,
+        "zero_hit_calls": zero_hit_calls,
+        "zero_hit_rate": round(zero_hit_calls / hit_measured, 4) if hit_measured else 0.0,
+        "seen_cache_hits": seen_cache_hits,
+        "total_tokens_est": total_tokens_est,
+        "avg_latency_ms": round(latency_sum / total_calls, 2) if total_calls else 0.0,
+        "by_tool": by_tool,
+        "sessions_logged": len(ses_rw),
+        "sessions_zero_reads": sum(1 for r_cnt, _ in ses_rw.values() if r_cnt == 0),
+        "sessions_zero_writes": sum(1 for _, w_cnt in ses_rw.values() if w_cnt == 0),
+    }
+
+
 def get_stats(
     cfg: dict | None = None,
     db_path: Path | None = None,
     personal_db_path: Path | None = None,
+    include_telemetry: bool = False,
 ) -> dict:
     cfg = cfg or load_config()
     target_db = db_path or cfg["db_path"]
@@ -2934,7 +3085,7 @@ def get_stats(
     for k, v in priv["compartments"].items():
         combined[k] = v
 
-    return {
+    out = {
         "db_public": str(target_db),
         "db_personal": str(target_priv_db),
         "personal_in_public_db": pub["personal_chunks"],
@@ -2942,6 +3093,9 @@ def get_stats(
         "total_chunks": pub["chunks"] + priv["chunks"],
         "compartments": combined,
     }
+    if include_telemetry:
+        out["telemetry"] = get_telemetry_summary(cfg)
+    return out
 
 
 def main() -> None:
@@ -3020,7 +3174,7 @@ def main() -> None:
             )
         )
     elif args.cmd == "stats":
-        print(json.dumps(get_stats(cfg=cfg), ensure_ascii=False, indent=2))
+        print(json.dumps(get_stats(cfg=cfg, include_telemetry=True), ensure_ascii=False, indent=2))
     elif args.cmd == "search":
         res = search(
             args.query,

@@ -14,6 +14,7 @@ import json
 import re
 import sys
 import time
+import uuid
 from pathlib import Path
 
 if hasattr(sys.stdin, "reconfigure"):
@@ -50,13 +51,15 @@ _SEEN_MAX_TURNS = 25
 _SEEN_MAX_ENTRIES = 512
 _SEEN_CHUNKS: dict[str, tuple[str, float, int]] = {}
 _SESSION_TURN = 0
+_SESSION_ID = uuid.uuid4().hex[:12]
 
 
 def reset_session_cache() -> None:
     """Clears per-process seen_chunks session cache (used by tests and initialize)."""
-    global _SESSION_TURN
+    global _SESSION_TURN, _SESSION_ID
     _SEEN_CHUNKS.clear()
     _SESSION_TURN = 0
+    _SESSION_ID = uuid.uuid4().hex[:12]
 
 
 def _prune_seen_chunks(now_mono: float) -> None:
@@ -395,7 +398,7 @@ def handle_request(
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "project-mnemosine", "version": "0.3.1"},
+                "serverInfo": {"name": "project-mnemosine", "version": "0.4.0"},
             },
         }
     if method.startswith("notifications/"):
@@ -446,6 +449,12 @@ def handle_request(
             "allow_personal_read": bool(read_priv),
             "allow_personal_write": bool(write_priv),
         }
+        t0 = time.perf_counter()
+        tel_hits: int | None = None
+        tel_seen_hits = 0
+        tel_writes = 0
+        tel_personal = False
+        tel_tokens_est = 0
         try:
             if name == "search_memory":
                 query = _parse_str(args.get("query"), 500, "query")
@@ -492,6 +501,9 @@ def handle_request(
                         _SEEN_CHUNKS[meta[0]] = (meta[1], now_mono, _SESSION_TURN)
                 _prune_seen_chunks(now_mono)
                 text = _wrap_untrusted_recall(formatted_txt)
+                tel_hits = len(res)
+                tel_seen_hits = sum(1 for r in rendered_items if r.get("_already_delivered"))
+                tel_tokens_est = len(text) // 4
             elif name == "search_index":
                 query = _parse_str(args.get("query"), 500, "query")
                 top_k = _parse_int_clamped(args.get("top_k"), 8, 1, 12, "top_k")
@@ -506,6 +518,8 @@ def handle_request(
                     cfg=gated_cfg,
                 )
                 text = _wrap_untrusted_recall(_format_index(res))
+                tel_hits = len(res)
+                tel_tokens_est = len(text) // 4
             elif name == "get_details":
                 raw_ids = args.get("ids")
                 if not isinstance(raw_ids, list) or not raw_ids:
@@ -521,12 +535,21 @@ def handle_request(
                     else:
                         parsed_ids.append(_parse_int_clamped(x, 0, 1, 10**9, "id"))
                 inc_priv = bool(args.get("include_personal", False))
+                tel_personal = bool(inc_priv or requests_priv_uid)
                 if requests_priv_uid and not inc_priv:
+                    engine.record_mcp_telemetry(
+                        active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        is_error=True, is_personal=True, session_id=_SESSION_ID,
+                    )
                     return _tool_error(
                         req_id,
                         "Access denied: include_personal=true is required for personal (`priv:`) chunk IDs.",
                     )
                 if (inc_priv or requests_priv_uid) and not read_priv:
+                    engine.record_mcp_telemetry(
+                        active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        is_error=True, is_personal=True, session_id=_SESSION_ID,
+                    )
                     return _tool_error(
                         req_id,
                         "Access denied: personal compartment read is disabled on this MCP server.",
@@ -539,6 +562,8 @@ def handle_request(
                     cfg=gated_cfg,
                 )
                 text = _wrap_untrusted_recall(_format_results(res, max_tokens=max_tok))
+                tel_hits = len(res)
+                tel_tokens_est = len(text) // 4
             elif name == "get_task_guidance":
                 task = _parse_str(args.get("task"), 500, "task")
                 comps = _parse_comps(args.get("compartments"))
@@ -554,8 +579,15 @@ def handle_request(
                     cfg=gated_cfg,
                 )
                 text = _wrap_untrusted_recall(_format_task_guidance(guidance))
+                tel_hits = len(guidance.get("dpo_pairs", [])) + len(guidance.get("antibodies", []))
+                tel_tokens_est = len(text) // 4
             elif name == "query_personal_profile":
+                tel_personal = True
                 if not read_priv:
+                    engine.record_mcp_telemetry(
+                        active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        is_error=True, is_personal=True, session_id=_SESSION_ID,
+                    )
                     return _tool_error(
                         req_id,
                         "Access denied: personal compartment read is disabled on this MCP server.",
@@ -574,11 +606,18 @@ def handle_request(
                     cfg=gated_cfg,
                 )
                 text = _wrap_untrusted_recall(_format_results(res, max_tokens=max_tok))
+                tel_hits = len(res)
+                tel_tokens_est = len(text) // 4
             elif name == "save_fact":
                 comp = _parse_str(args.get("compartment", "technical"), 32, "compartment")
+                tel_personal = (comp == "personal")
                 if comp not in ALLOWED_ALL_COMPS:
                     raise ValidationError("Disallowed compartment")
                 if comp == "personal" and not write_priv:
+                    engine.record_mcp_telemetry(
+                        active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        is_error=True, is_personal=True, session_id=_SESSION_ID,
+                    )
                     return _tool_error(
                         req_id,
                         "Access denied: personal compartment write is disabled on this MCP server.",
@@ -607,6 +646,7 @@ def handle_request(
                     rule=rule,
                     cfg=gated_cfg,
                 )
+                tel_writes = 0 if res.get("duplicate") else 1
                 text = json.dumps(res, ensure_ascii=False)
             elif name == "log_dpo_pair":
                 prompt = _parse_str(args.get("prompt"), 2000, "prompt")
@@ -622,6 +662,7 @@ def handle_request(
                     category=category,
                     cfg=gated_cfg,
                 )
+                tel_writes = 0 if res.get("duplicate") else 1
                 text = json.dumps(res, ensure_ascii=False)
             elif name == "save_episode":
                 title = _parse_str(args.get("title"), 120, "title")
@@ -641,10 +682,27 @@ def handle_request(
                     status=status,
                     cfg=gated_cfg,
                 )
+                tel_writes = 1
                 text = json.dumps(res, ensure_ascii=False)
             else:
+                engine.record_mcp_telemetry(
+                    active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    is_error=True, session_id=_SESSION_ID,
+                )
                 return _tool_error(req_id, f"Unknown tool: {name}")
 
+            engine.record_mcp_telemetry(
+                active_cfg,
+                tool=name,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                is_error=False,
+                hits=tel_hits,
+                tokens_est=tel_tokens_est,
+                seen_cache_hits=tel_seen_hits,
+                writes=tel_writes,
+                is_personal=tel_personal,
+                session_id=_SESSION_ID,
+            )
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -652,9 +710,17 @@ def handle_request(
             }
         except ValidationError as ve:
             sys.stderr.write(f"[mnemosine-mcp] Validation warning: {ve}\n")
+            engine.record_mcp_telemetry(
+                active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                is_error=True, is_personal=tel_personal, session_id=_SESSION_ID,
+            )
             return _tool_error(req_id, "Invalid parameters for Project Mnemosine.")
         except Exception as e:
             sys.stderr.write(f"[mnemosine-mcp] Internal error: {type(e).__name__}: {e}\n")
+            engine.record_mcp_telemetry(
+                active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                is_error=True, is_personal=tel_personal, session_id=_SESSION_ID,
+            )
             return _tool_error(req_id, "Internal error while processing Mnemosine request.")
         finally:
             sys.stdout = orig_stdout
