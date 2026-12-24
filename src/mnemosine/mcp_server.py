@@ -94,65 +94,51 @@ class ValidationError(ValueError):
 MCP_TOOLS = [
     {
         "name": "search_memory",
-        "description": (
-            "Retrieve lossless chunks from SQLite FTS5 (`style`, `technical`, `academic` only). "
-            "Prefer calling `search_index` first to save tokens, then `get_details`; never opens the isolated `personal` DB."
-        ),
+        "description": "Retrieve FTS5 chunks (public). Prefer search_index->get_details.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Topic or query to retrieve (max 500 chars)."},
+                "query": {"type": "string"},
                 "compartments": {
                     "type": "array",
                     "items": {"type": "string", "enum": ["style", "technical", "academic"]},
-                    "description": "Optional subset of non-personal compartments.",
                 },
-                "top_k": {"type": "integer", "default": 5, "description": "Max results (clamped 1-12)."},
-                "max_tokens": {"type": "integer", "description": "Optional approximate token budget (clamped 200-4000)."},
-                "include_history": {"type": "boolean", "default": False, "description": "Include superseded/historical/pending records."},
-                "force_full": {"type": "boolean", "default": False, "description": "Bypass session seen_chunks stubs and return full text."},
+                "top_k": {"type": "integer", "default": 5},
+                "max_tokens": {"type": "integer"},
+                "include_history": {"type": "boolean", "default": False},
+                "force_full": {"type": "boolean", "default": False},
             },
             "required": ["query"],
         },
     },
     {
         "name": "search_index",
-        "description": (
-            "Call FIRST (Step 1 Progressive Disclosure) before `search_memory`: return compact index entries "
-            "(id, uid, compartment, score, path, lines, scope, preview) for public compartments (`style`, `technical`, `academic`)."
-        ),
+        "description": "Call FIRST before search_memory: TSV index (id,uid,comp,score,ref,scope,head,preview), public only.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Topic or query to scan (max 500 chars)."},
+                "query": {"type": "string"},
                 "compartments": {
                     "type": "array",
                     "items": {"type": "string", "enum": ["style", "technical", "academic"]},
                 },
-                "top_k": {"type": "integer", "default": 8, "description": "Max index items (clamped 1-12)."},
-                "include_history": {"type": "boolean", "default": False, "description": "Include superseded/historical/pending records."},
+                "top_k": {"type": "integer", "default": 8},
+                "include_history": {"type": "boolean", "default": False},
             },
             "required": ["query"],
         },
     },
     {
         "name": "get_details",
-        "description": (
-            "Step 2 (Progressive Disclosure): fetch lossless full chunks for selected IDs returned by `search_index`. "
-            "Setting `include_personal=true` requires MNEMOSINE_ALLOW_PERSONAL_READ=1 or --allow-personal-read."
-        ),
+        "description": "Step 2: lossless chunks by ID/UID (<=10). priv:<hex> needs read gate.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "ids": {
                     "type": "array",
                     "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
-                    "description": (
-                        "List of up to 10 chunk handles from `search_index`/`search_memory`. Bare integers "
-                        "always resolve against the public DB; use `priv:<hex>` UIDs for personal chunks."
-                    ),
                 },
-                "max_tokens": {"type": "integer", "default": 2000, "description": "Token cap (clamped 200-4000)."},
+                "max_tokens": {"type": "integer", "default": 2000},
                 "include_personal": {"type": "boolean", "default": False},
             },
             "required": ["ids"],
@@ -160,14 +146,11 @@ MCP_TOOLS = [
     },
     {
         "name": "get_task_guidance",
-        "description": (
-            "Call BEFORE drafting documents, slides, or code: fetch active [REJECTED -> APPROVED] DPO pairs "
-            "and atomic antibodies for the task within a bounded token budget (records IDs for automatic L5 feedback)."
-        ),
+        "description": "Call BEFORE drafting: active DPO pairs and antibodies (L5).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task": {"type": "string", "description": "Brief description of the upcoming task (max 500 chars)."},
+                "task": {"type": "string"},
                 "compartments": {
                     "type": "array",
                     "items": {"type": "string", "enum": ["style", "technical", "academic"]},
@@ -181,27 +164,20 @@ MCP_TOOLS = [
     },
     {
         "name": "query_personal_profile",
-        "description": (
-            "Explicitly query the physically isolated `personal` DB. Disabled by default; "
-            "requires MNEMOSINE_ALLOW_PERSONAL_READ=1 or --allow-personal-read on the MCP server."
-        ),
+        "description": "Query isolated personal DB (needs read gate).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Personal topic to query (max 500 chars)."},
+                "query": {"type": "string"},
                 "top_k": {"type": "integer", "default": 4},
-                "max_tokens": {"type": "integer", "default": _DEFAULT_PERSONAL_MAX_TOKENS, "description": "Token cap (clamped 200-4000)."},
+                "max_tokens": {"type": "integer", "default": _DEFAULT_PERSONAL_MAX_TOKENS},
             },
             "required": ["query"],
         },
     },
     {
         "name": "save_fact",
-        "description": (
-            "Call AFTER user corrections or verified decisions: append an observation, decision, or antibody "
-            "with secret scrubbing and scope (`one_off`, `recurring`, `global_rule`, `contextual_exception`). "
-            "Writing to `personal` requires MNEMOSINE_ALLOW_PERSONAL_WRITE=1 or --allow-personal-write."
-        ),
+        "description": "Call AFTER user corrections: save scrubbed fact/decision/antibody (personal needs write gate).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -209,7 +185,7 @@ MCP_TOOLS = [
                 "project": {"type": "string"},
                 "type": {"type": "string", "enum": ["fact", "preference", "decision", "antibody", "quote"]},
                 "content": {"type": "string"},
-                "rule": {"type": "string", "description": "Optional verifiable rule when type='antibody' (max 400 chars)."},
+                "rule": {"type": "string", "description": "Antibody rule <=400c."},
                 "validity": {"type": "string", "enum": list(ALLOWED_VALIDITY), "default": "active"},
                 "scope": {
                     "type": "string",
@@ -223,7 +199,7 @@ MCP_TOOLS = [
     },
     {
         "name": "log_dpo_pair",
-        "description": "Append an evolutionary [rejected -> approved] preference pair to the DPO dataset with secret scrubbing.",
+        "description": "Log scrubbed [rejected->approved] DPO pair.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -237,10 +213,7 @@ MCP_TOOLS = [
     },
     {
         "name": "save_episode",
-        "description": (
-            "Call when closing a technical milestone or bugfix: record a 5-field Episodic Card "
-            "(Problem, Discarded and why, Decision, Evidence, Status) into episodes_path and reindex."
-        ),
+        "description": "Call when closing milestone: 5-field episodic card + reindex.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -297,6 +270,46 @@ def _parse_comps(comps_raw: object) -> list[str] | None:
     return list(comps_raw)
 
 
+def _chunk_seen_key_hash(r: dict) -> tuple[str, str]:
+    key = str(r.get("uid") or "").strip() or f"id:{r['id']}"
+    hash_payload = f"{r.get('validity', '')}|{r.get('scope', '')}|{r.get('heading', '')}|{r.get('text', '')}"
+    return key, hashlib.sha256(hash_payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _heading_prefix(heading: str, text: str) -> str:
+    head = (heading or "").strip()
+    if not head:
+        return ""
+    first_line = ""
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if s:
+            first_line = s
+            break
+    m = re.match(r"^#{1,6}\s+(.+?)\s*$", first_line)
+    if m:
+        first_h = m.group(1).strip().casefold()
+        if " > " in head:
+            parent, leaf = head.rsplit(" > ", 1)
+            if leaf.strip().casefold() == first_h:
+                return f"Section: {parent.strip()}\n" if parent.strip() else ""
+        elif head.casefold() == first_h:
+            return ""
+    return f"Section: {head}\n"
+
+
+def _parse_line_range(lines_str: str) -> tuple[int, int] | None:
+    m = re.match(r"^(\d+)-(\d+)$", str(lines_str or "").strip())
+    if not m:
+        return None
+    a, b = int(m.group(1)), int(m.group(2))
+    return (a, b) if a <= b else None
+
+
+def _clean_tsv_cell(val: object, limit: int) -> str:
+    return re.sub(r"[\t\r\n]+", " ", str(val or "")).strip()[:limit]
+
+
 def _format_results_tracked(items: list[dict], max_tokens: int | None = None) -> tuple[str, list[dict], int]:
     if not items:
         return "No matching records in queried compartments.", [], 0
@@ -304,26 +317,46 @@ def _format_results_tracked(items: list[dict], max_tokens: int | None = None) ->
     blocks = []
     fully_delivered: list[dict] = []
     stubs_delivered = 0
+    emitted_by_path: dict[str, list[tuple[int, int, list[str]]]] = {}
     used = 0
     for i, r in enumerate(items, 1):
         is_stub = bool(r.get("_already_delivered"))
+        pending_span: tuple[str, int, int, list[str]] | None = None
         if is_stub:
             uid_s = str(r.get("uid") or "").strip()
             if uid_s:
-                block = (
-                    f'[{i}] (id={r["id"]} | uid={uid_s} | already delivered; '
-                    f'call get_details(["{uid_s}"]) if compacted)'
-                )
+                block = f'[{i}] {uid_s} already delivered; call get_details(["{uid_s}"])'
             else:
-                block = f'[{i}] (id={r["id"]} | already delivered; call get_details([{r["id"]}]) if compacted)'
+                block = f'[{i}] id={r["id"]} already delivered; call get_details([{r["id"]}])'
         else:
-            staging = " | STAGING" if ("inbox" in r["path"].lower() or r["validity"] == "pending") else ""
-            uid_part = f" | uid={r['uid']}" if r.get("uid") else ""
+            path_key = str(r.get("path") or "")
+            disp_lines = str(r.get("lines") or "")
+            disp_text = str(r.get("text") or "")
+            orig_rng = _parse_line_range(disp_lines)
+            orig_lines = disp_text.splitlines()
+            if orig_rng is not None:
+                a, b = orig_rng
+                if len(orig_lines) == (b - a + 1):
+                    for prev_a, prev_b, prev_lines in emitted_by_path.get(path_key, []):
+                        if prev_a <= a <= prev_b < b:
+                            ov = prev_b - a + 1
+                            if (
+                                0 < ov < len(orig_lines)
+                                and ov <= len(prev_lines)
+                                and len(prev_lines) == (prev_b - prev_a + 1)
+                                and orig_lines[:ov] == prev_lines[-ov:]
+                            ):
+                                disp_text = "\n".join(orig_lines[ov:])
+                                disp_lines = f"{a + ov}-{b}"
+                                break
+                    pending_span = (path_key, a, b, orig_lines)
+            staging = " | STAGING" if ("inbox" in path_key.lower() or r["validity"] == "pending") else ""
+            uid_part = f" {r['uid']}" if r.get("uid") else ""
             block = (
-                f"[{i}] (id={r['id']}{uid_part} | {r['compartment']} | score={r['score']} | "
-                f"{r['path']}:{r['lines']} | {r['validity']} | {r.get('scope', 'global_rule')}{staging})\n"
-                f"Section: {r['heading']}\n"
-                f"{r['text']}"
+                f"[{i}] id={r['id']}{uid_part} | {r['compartment']} | {r['score']} | "
+                f"{path_key}:{disp_lines} | {r['validity']}/{r.get('scope', 'global_rule')}{staging}\n"
+                f"{_heading_prefix(r['heading'], disp_text)}"
+                f"{disp_text}"
             )
         if max_chars is not None:
             if not blocks and len(block) > max_chars:
@@ -340,8 +373,12 @@ def _format_results_tracked(items: list[dict], max_tokens: int | None = None) ->
             stubs_delivered += 1
         else:
             fully_delivered.append(r)
-        used += len(block) + 7
-    return "\n\n---\n\n".join(blocks), fully_delivered, stubs_delivered
+            if pending_span is not None:
+                emitted_by_path.setdefault(pending_span[0], []).append(
+                    (pending_span[1], pending_span[2], pending_span[3])
+                )
+        used += len(block) + 5
+    return "\n---\n".join(blocks), fully_delivered, stubs_delivered
 
 
 def _format_results(items: list[dict], max_tokens: int | None = None) -> str:
@@ -349,18 +386,38 @@ def _format_results(items: list[dict], max_tokens: int | None = None) -> str:
     return text
 
 
+def _strip_preview_heading(heading: str, preview: str) -> str:
+    prev = re.sub(r"[\t\r\n]+", " ", str(preview or "")).strip()
+    head = (heading or "").strip()
+    if not prev or not head:
+        return prev
+    leaf = head.rsplit(" > ", 1)[-1].strip()
+    if not leaf:
+        return prev
+    m = re.match(r"^#{1,6}\s+", prev)
+    if m:
+        rest = prev[m.end() :]
+        if rest.casefold().startswith(leaf.casefold()):
+            tail = rest[len(leaf) :].lstrip(" :-|")
+            if tail:
+                return tail
+    return prev
+
+
 def _format_index(items: list[dict]) -> str:
     if not items:
         return "No matching records in queried compartments."
-    lines = []
+    lines = ["id\tuid\tcomp\tscore\tref\tscope\thead\tpreview"]
     for r in items:
-        fname = Path(r["path"]).name
-        head = r["heading"][:50]
-        prev = r["preview"][:60]
-        uid_part = f"{r['uid']} | " if r.get("uid") else ""
+        fname = _clean_tsv_cell(Path(r["path"]).name, 80)
+        head = _clean_tsv_cell(r["heading"], 42)
+        prev = _strip_preview_heading(r["heading"], r["preview"])[:52]
+        uid_s = _clean_tsv_cell(r.get("uid", ""), 40)
+        comp_s = _clean_tsv_cell(r["compartment"], 24)
+        scope_s = _clean_tsv_cell(r["scope"], 24)
+        lines_s = _clean_tsv_cell(r["lines"], 24)
         lines.append(
-            f"[id={r['id']}] ({uid_part}{r['compartment']} | {r['score']} | {fname}:{r['lines']} | {r['scope']}) "
-            f"{head} :: {prev}"
+            f"{r['id']}\t{uid_s}\t{comp_s}\t{float(r['score']):.2f}\t{fname}:{lines_s}\t{scope_s}\t{head}\t{prev}"
         )
     return "\n".join(lines)
 
@@ -501,9 +558,7 @@ def handle_request(
                 rendered_items: list[dict] = []
                 pending_seen: dict[int, tuple[str, str]] = {}
                 for r in res:
-                    key = str(r.get("uid") or "").strip() or f"id:{r['id']}"
-                    hash_payload = f"{r.get('validity', '')}|{r.get('scope', '')}|{r.get('heading', '')}|{r.get('text', '')}"
-                    c_hash = hashlib.sha256(hash_payload.encode("utf-8")).hexdigest()[:16]
+                    key, c_hash = _chunk_seen_key_hash(r)
                     prev = _SEEN_CHUNKS.get(key)
                     if (
                         not force_full
@@ -583,7 +638,19 @@ def handle_request(
                     max_tokens=max_tok,
                     cfg=gated_cfg,
                 )
-                text = _wrap_untrusted_recall(_format_results(res, max_tokens=max_tok))
+                formatted_txt, fully_delivered, _ = _format_results_tracked(res, max_tokens=max_tok)
+                now_mono = time.monotonic()
+                saw_public = False
+                for r in fully_delivered:
+                    uid_s = str(r.get("uid") or "").strip()
+                    if r.get("compartment") == "personal" or uid_s.startswith("priv:"):
+                        continue
+                    key, c_hash = _chunk_seen_key_hash(r)
+                    _SEEN_CHUNKS[key] = (c_hash, now_mono, _SESSION_TURN)
+                    saw_public = True
+                if saw_public:
+                    _prune_seen_chunks(now_mono)
+                text = _wrap_untrusted_recall(formatted_txt)
                 tel_hits = len(res)
                 tel_tokens_est = len(text) // 4
             elif name == "get_task_guidance":
@@ -627,7 +694,19 @@ def handle_request(
                     max_tokens=max_tok,
                     cfg=gated_cfg,
                 )
-                text = _wrap_untrusted_recall(_format_results(res, max_tokens=max_tok))
+                formatted_txt, fully_delivered, _ = _format_results_tracked(res, max_tokens=max_tok)
+                now_mono = time.monotonic()
+                saw_public = False
+                for r in fully_delivered:
+                    uid_s = str(r.get("uid") or "").strip()
+                    if r.get("compartment") == "personal" or uid_s.startswith("priv:"):
+                        continue
+                    key, c_hash = _chunk_seen_key_hash(r)
+                    _SEEN_CHUNKS[key] = (c_hash, now_mono, _SESSION_TURN)
+                    saw_public = True
+                if saw_public:
+                    _prune_seen_chunks(now_mono)
+                text = _wrap_untrusted_recall(formatted_txt)
                 tel_hits = len(res)
                 tel_tokens_est = len(text) // 4
             elif name == "save_fact":

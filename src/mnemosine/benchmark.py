@@ -221,6 +221,26 @@ def suite_a_retrieval(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
         and dedup_ok
         and contradiction_ok
     )
+    # Real-world search latency with record_usage=True on an isolated copy
+    usage_times_ms = []
+    with tempfile.TemporaryDirectory() as tmp_usage:
+        u_db = Path(tmp_usage) / "pub_usage.db"
+        shutil.copy2(db_path, u_db)
+        for q, _ in cases[:3]:
+            t0 = time.perf_counter()
+            engine.search(
+                q,
+                include_personal=False,
+                top_k=5,
+                use_embeddings=False,
+                record_usage=True,
+                dirty_cooldown=5.0,
+                cfg=cfg,
+                db_path=u_db,
+                personal_db_path=priv_db_path,
+            )
+            usage_times_ms.append((time.perf_counter() - t0) * 1000.0)
+
     return {
         "name": "Suite A - Retrieval Quality (10 Queries, Multi-Topic, Recall@5, MRR, Dedup, Contradiction)",
         "total_queries": n,
@@ -230,6 +250,7 @@ def suite_a_retrieval(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
         "multi_topic_recall": round(multi_topic_recall, 4),
         "multi_topic_details": multi_details,
         "avg_latency_ms": round(sum(times_ms) / len(times_ms), 2),
+        "avg_latency_with_usage_ms": round(sum(usage_times_ms) / len(usage_times_ms), 2),
         "dedup_ok": dedup_ok,
         "contradiction_decay_ok": contradiction_ok,
         "pass": passed,
@@ -504,8 +525,10 @@ def suite_d_progressive_disclosure(cfg: dict, db_path: Path, priv_db_path: Path)
     seen_savings_pct = round((1.0 - (len(t2) / max(1, len(t1)))) * 100.0, 1)
     mcp_server.reset_session_cache()
 
+    mcp_tools_tokens_est = len(json.dumps(mcp_server.MCP_TOOLS, ensure_ascii=False)) // 4
     return {
         "name": "Suite D - Progressive Disclosure & Seen Cache Token Reduction",
+        "mcp_tools_tokens_est": mcp_tools_tokens_est,
         "top5_full_tokens_est": full_chars // 4,
         "top5_index_tokens_est": idx_chars // 4,
         "progressive_savings_pct": savings_pct,
@@ -566,10 +589,10 @@ def suite_e_mcp_consolidator_and_hooks(cfg: dict, db_path: Path, priv_db_path: P
     }
     res_fc = _run_mcp_batch(reqs_fc, [], env_fc)
     idx_txt = ((res_fc[2].get("result") or {}).get("content") or [{}])[0].get("text", "") if len(res_fc) > 2 else ""
-    m_id = re.search(r"\[id=(\d+)\]", idx_txt)
+    m_id = re.search(r"\[id=(\d+)\]|^(\d+)\t", idx_txt, re.M)
     step2_ok = False
     if m_id:
-        cid = int(m_id.group(1))
+        cid = int(m_id.group(1) or m_id.group(2))
         res_det = _run_mcp_batch(
             [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_details", "arguments": {"ids": [cid], "max_tokens": 800}}}],
             [],
