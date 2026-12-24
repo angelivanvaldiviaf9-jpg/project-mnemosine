@@ -2,7 +2,7 @@
 
 [Read in English](./README.md)
 
-**Harness evolutivo de memoria en 5 capas para agentes de código IA (`v0.3.1`): Python stdlib puro, bases SQLite FTS5 aisladas físicamente (`user_version=2`) con namespaces estables `chunk_uid`, curva de olvido, indexación incremental en appends, divulgación progresiva en 2 pasos, guía L5 atómica, cartas episódicas, detector de drift, servidor MCP de 8 herramientas fail-closed y Style Compliance Validator.**
+**Harness evolutivo de memoria en 5 capas para agentes de código IA (`v0.4.0`): Python stdlib puro, bases SQLite FTS5 aisladas físicamente (`user_version=3`, `BEGIN IMMEDIATE`) con namespaces estables `chunk_uid`, dirty-check fail-soft, recuperación active-first con corte score-gap, caché `seen_chunks` de sesión, curva de olvido, indexación incremental en appends, divulgación progresiva en 2 pasos, bucle L5 seguro con opt-in, destilación atómica con `supersedes` estricto por UID y `--batch-queue`, telemetría MCP rotada fuera del workspace, servidor MCP de 8 herramientas fail-closed y Style Compliance Validator.**
 
 Nombrado en honor a *57 Mnemosyne* (asteroide y titanide de la memoria), **Project Mnemosine** funciona como una estrella central dentro de una **Constelacion** modular de herramientas para agentes. En lugar de inflar prompts en cada sesion o dejar que los modelos mezclen datos sensibles, Mnemosine conserva la memoria integra sin perdida, recupera solo los fragmentos exactos que ocupa el turno actual y evita regresiones entre generaciones.
 
@@ -30,11 +30,11 @@ flowchart TD
     L5["L5: Ciclo Evolutivo (Anticuerpos + dataset DPO + Benchmark)"] --> L2
 ```
 
-- **L1 (Router Ligero):** Mantiene el arranque liviano mientras dirige al agente hacia los compartimentos, perfil cognitivo operativo (`cognitive-profile.md`) y skills adecuadas.
-- **L2 (Motor Hibrido):** Indexa Markdown (con particion atomica fila por fila en `antibodies.md`) y JSONL por encabezados con SHA-256 incremental, rangos exactos de linea y 4 alcances (`one_off`, `recurring`, `global_rule`, `contextual_exception`). Usa `SQLite FTS5` con prefijo `*` (`len >= 4`), curva de olvido para notas `one_off`, refuerzo por uso, deduplicacion `max_per_file=2` y divulgacion progresiva `search_index` -> `get_details`, separando fisicamente `personal` en `mnemosine_personal.db` con redaccion de secretos al escribir.
-- **L3 (Style Compliance Validator y Hooks):** Valida entregables sin dependencias externas (`.docx` cuerpo + encabezados/pies, `.pptx` con cuerpo `>= 16 pt` y resolución de herencia en layout/master, `.java` Allman estricto ignorando comentarios multilínea `/* ... */`, límites anti zip-bomb y XML seguro con estado `UNVERIFIABLE`) junto con hooks de ciclo de vida (`SessionStart`, `PreToolUse`, `PostToolUse` con retroalimentación visible).
-- **L4 (Consolidador Cloud-First y Decay):** Filtra unicamente turnos del usuario (`user`/`human`, nunca asistente o tools), envuelve los datos en `<UNTRUSTED_TRANSCRIPT_DATA>`, valida esquema JSON estricto, enruta hacia el inbox de cada compartimento mediante `--extract-only` / `--apply-json` y ejecuta `--decay` / `--days 60` para marcar entradas vencidas como `[historical]` y detectar patrones repetidos.
-- **L5 (Evolucion Generacional y Cartas Episodicas):** Convierte fallos reales en **anticuerpos** atomicos por fila, acumula pares `[rechazado -> aprobado]` en `dpo_dataset.jsonl`, inyecta guias activas con `get_task_guidance` ponderadas por utilidad (`[0.3, 2.0]`), registra **Episodic Cards** de 5 campos, detecta rutas rotas con `drift_scan` y valida cada cambio con `benchmark.py` (`Gen 3`).
+- **L1 (Router Ligero):** Mantiene el arranque debajo de 85 tokens (`<= 340` caracteres) mientras dirige al agente hacia los compartimentos, perfil cognitivo operativo (`cognitive-profile.md`), skills adecuadas y un aviso de 1 línea para `--batch-queue` cuando la cola alcanza su umbral (`8`).
+- **L2 (Motor Híbrido):** Indexa Markdown (con partición atómica fila por fila en `antibodies.md`) y JSONL por encabezados con dirty-check fail-soft por `mtime_ns` + `size` (`user_version=3`), `write_tx` (`BEGIN IMMEDIATE`), SHA-256 incremental, rangos exactos de línea y 4 alcances (`one_off`, `recurring`, `global_rule`, `contextual_exception`). Usa `SQLite FTS5` con prefijo `*` (`len >= 4`), fallback LIKE sobre `text_norm`, filtrado active-first (conservando `pending` con `supersedes`), corte dinámico score-gap (`0.42` / piso `0.28`), stubs `seen_chunks` en `search_memory` (invalidados ante cambios de `validity`/`scope`/`heading`/`text`, nunca en `get_details`), curva de olvido para notas `one_off`, refuerzo por uso, deduplicación `max_per_file=2` y divulgación progresiva `search_index` -> `get_details`, separando físicamente `personal` en `mnemosine_personal.db` con redacción de secretos al escribir.
+- **L3 (Style Compliance Validator y Hooks):** Valida entregables sin dependencias externas (`.docx` cuerpo + encabezados/pies, `.pptx` con cuerpo `>= 16 pt` y resolución de herencia en layout/master, `.java` Allman estricto ignorando comentarios multilínea `/* ... */`, límites anti zip-bomb y XML seguro con estado `UNVERIFIABLE`) junto con hooks de ciclo de vida (`SessionStart`, `PreToolUse`, `PostToolUse` y `Stop` que encola señales de corrección redactadas fuera del workspace).
+- **L4 (Consolidador Cloud-First y Decay):** Filtra únicamente turnos del usuario (`user`/`human`, nunca asistente o tools), envuelve los datos en `<UNTRUSTED_TRANSCRIPT_DATA>` y `<ACTIVE_SUPERSEDES_CANDIDATES>` (limpiando caracteres zero-width), exige hechos atómicos telegráficos preservando literales técnicos, valida esquema JSON estricto y lista blanca de `supersedes` por UID público `pub:...` (tope de radio de impacto `3`), drena `consolidation_queue.jsonl` en lotes streaming acotados con multiset (`--batch-queue`), y ejecuta `--decay` / `--days 60` para archivar entradas vencidas y promover patrones entre sesiones distintas (`distinct_sessions >= 2`) solo con opt-in (`--promote-l5`).
+- **L5 (Evolución Generacional y Telemetría):** Convierte fallos reales en **anticuerpos** atómicos por fila, acumula pares `[rechazado -> aprobado]` en `dpo_dataset.jsonl` (deduplicados, iniciando promovidos en utilidad `0.85`), inyecta guías activas con `get_task_guidance` envueltas en `<untrusted_memory_recall>`, aplica feedback por ítem (`+0.05` / `-0.05`) desde `PostToolUse`/`Stop`, registra **Episodic Cards** de 5 campos, detecta rutas rotas con `drift_scan`, registra telemetría MCP rotada sin consultas crudas (`mcp_telemetry.jsonl`) consultable con `engine.py stats` y valida cada cambio con `benchmark.py` (`Gen 3`).
 
 ---
 
@@ -80,15 +80,17 @@ python src/mnemosine/engine.py search "SQLite WAL FTS5"
 python src/mnemosine/engine.py search-index "writing style typography" --top-k 5
 python src/mnemosine/engine.py details 1 2 --max-tokens 1200
 
-# Guia activa L5 por tarea y auditoria de rutas rotas (drift)
+# Guía activa L5 por tarea, auditoría de rutas rotas (drift) y estadísticas de telemetría
 python src/mnemosine/engine.py guidance "pptx slide typography 16 pt"
 python src/mnemosine/engine.py drift
+python src/mnemosine/engine.py stats
 
 # Validar entregables (.docx cuerpo + headers, .pptx >= 16 pt, .java Allman)
 python src/mnemosine/validator.py ruta/al/archivo.pptx
 
-# Extraer paquete delimitado, aplicar JSON validado o revisar caducidad en inboxes
+# Extraer paquete delimitado, drenar cola, aplicar JSON validado o revisar caducidad en inboxes
 python src/mnemosine/consolidator.py --text "quedo bien, pero quitale los guiones largos" --extract-only
+python src/mnemosine/consolidator.py --batch-queue --extract-only
 python src/mnemosine/consolidator.py --apply-json '{"new_facts":[{"compartment":"style","project":"docs","fact":"evitar guiones largos","scope":"global_rule"}],"dpo_pairs":[],"antibodies":[]}' --dry-run
 python src/mnemosine/consolidator.py --decay --days 60 --dry-run
 ```
@@ -112,18 +114,31 @@ Herramientas expuestas (`8`): `search_memory`, `search_index`, `get_details`, `g
 
 ---
 
-## Resultados Verificados de Benchmark y Pruebas (`v0.3.1` / `Gen 3`)
+## Resultados Verificados de Benchmark y Pruebas (`v0.4.0` / `Gen 3`)
 
-Ejecuta `python -m unittest discover -s tests -v` para las pruebas unitarias, de seguridad, concurrencia, recuperación y hooks (también en CI en Ubuntu y Windows mediante `.github/workflows/ci.yml`). Benchmark ejecutado en directorios temporales aislados sobre `examples/` con SQLite FTS5 puro (`9` archivos, `36` chunks entre `academic`, `style`, `technical` y `personal` aislado):
+Ejecuta `python -W default -m unittest discover -s tests` para las **88** pruebas unitarias, de seguridad, concurrencia, recuperación, hooks, evolución y telemetría (también en CI en Ubuntu y Windows mediante `.github/workflows/ci.yml`). Benchmark ejecutado en directorios temporales aislados sobre `examples/` con SQLite FTS5 puro (`9` archivos, `36` chunks entre `academic`, `style`, `technical` y `personal` aislado):
 
-| Suite | Que evalua | Resultado |
+| Suite | Qué evalúa | Resultado (`v0.4.0`) |
 |---|---|---|
-| **Suite A** | Recuperacion FTS5 (10 queries), `MRR`, `max_per_file=2`, contradiccion/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `3.96 ms` media) |
-| **Suite B** | Aislamiento fisico lectura + escritura, secretos y persistencia de `scope` | `0` filas personal en BD publica, `0` fugas (`PASS`) |
+| **Suite A** | Recuperación FTS5 (10 queries + 4 multi-tema), `MRR`, `max_per_file=2`, contradicción/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `5.07 ms` media) |
+| **Suite B** | Aislamiento físico lectura + escritura, secretos y persistencia de `scope` | `0` filas personal en BD pública, `0` fugas (`PASS`) |
 | **Suite C** | Style Compliance Validator (prosa, Java `/* ... */`, `.docx` headers, fixtures V4.3) | `7/7` (`PASS`) |
-| **Suite D** | Ahorro de tokens por divulgacion progresiva (`search_index` vs `search_memory` top-5) | `66.3%` de ahorro (`214` vs `636` tokens est., `PASS`) |
-| **Suite E** | MCP 8 herramientas fail-closed, cero colision de IDs, `--decay` y hooks | `8/8` (`PASS`) |
-| **Suite F** | Auditoria `drift_scan`, guia L5 atomica (`ANT-003`) y clamp de utilidad | `4/4` (`7` escaneados, `0` rotas, L5 `96` tokens, `PASS`) |
+| **Suite D** | Ahorro de tokens por divulgación progresiva y caché de sesión `seen_chunks` | `65.1%` progresiva (`193` vs `552`), `76.4%` seen cache (`133` vs `565`, `PASS`) |
+| **Suite E** | MCP 8 herramientas fail-closed, cero colisión de IDs, `--decay` y hooks incl. `Stop` | `9/9` (`PASS`) |
+| **Suite F** | Auditoría `drift_scan`, guía L5 atómica (`ANT-003`) y clamp de utilidad | `4/4` (`7` escaneados, `0` rotas, L5 `96` tokens, `PASS`) |
+
+### Comparativa `v0.3.1` vs `v0.4.0`
+
+| Métrica | `v0.3.1` | `v0.4.0` |
+|---|---|---|
+| Esquema / Transacción escritura | `user_version=2` (`DEFERRED`) | `user_version=3` (`mtime_ns`, `size`, `BEGIN IMMEDIATE`) |
+| Tokens est. `search_memory` top-5 | `636` | `552` (`-13.2%` active-first + score-gap) |
+| Tokens est. `search_index` | `214` | `193` (`65.1%` ahorro progresivo) |
+| Tokens en turno repetido `search_memory` | `565` (reenvío completo) | `133` (`76.4%` ahorro con stub `seen_chunks`) |
+| Calidad `Recall@5` / `MRR` | `1.0` / `0.95` | `1.0` / `0.95` (`multi_topic_recall 1.0`) |
+| Latencia media (FTS5 puro) | `3.96 ms` | `5.07 ms` (incluye dirty-check fail-soft) |
+| Fugas de aislamiento físico | `0` | `0` (`personal_in_public_db: 0`) |
+| Pruebas automatizadas | Suite base CI | `88/88` (`0` `ResourceWarning`) |
 
 ---
 
