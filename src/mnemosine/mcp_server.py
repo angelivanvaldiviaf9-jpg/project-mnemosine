@@ -294,12 +294,13 @@ def _parse_comps(comps_raw: object) -> list[str] | None:
     return list(comps_raw)
 
 
-def _format_results_tracked(items: list[dict], max_tokens: int | None = None) -> tuple[str, list[dict]]:
+def _format_results_tracked(items: list[dict], max_tokens: int | None = None) -> tuple[str, list[dict], int]:
     if not items:
-        return "No matching records in queried compartments.", []
+        return "No matching records in queried compartments.", [], 0
     max_chars = (max_tokens * 4) if max_tokens is not None else None
     blocks = []
     fully_delivered: list[dict] = []
+    stubs_delivered = 0
     used = 0
     for i, r in enumerate(items, 1):
         is_stub = bool(r.get("_already_delivered"))
@@ -326,18 +327,22 @@ def _format_results_tracked(items: list[dict], max_tokens: int | None = None) ->
                 suffix = "\n...[truncated to max_tokens]"
                 keep = max(0, max_chars - len(suffix))
                 blocks.append(block[:keep] + suffix if keep > 0 else block[:max_chars])
+                if is_stub:
+                    stubs_delivered += 1
                 break
             if blocks and (used + len(block) > max_chars):
                 break
         blocks.append(block)
-        if not is_stub:
+        if is_stub:
+            stubs_delivered += 1
+        else:
             fully_delivered.append(r)
         used += len(block) + 7
-    return "\n\n---\n\n".join(blocks), fully_delivered
+    return "\n\n---\n\n".join(blocks), fully_delivered, stubs_delivered
 
 
 def _format_results(items: list[dict], max_tokens: int | None = None) -> str:
-    text, _ = _format_results_tracked(items, max_tokens=max_tokens)
+    text, _, _ = _format_results_tracked(items, max_tokens=max_tokens)
     return text
 
 
@@ -494,7 +499,7 @@ def handle_request(
                     else:
                         pending_seen[id(r)] = (key, c_hash)
                         rendered_items.append(r)
-                formatted_txt, fully_delivered = _format_results_tracked(rendered_items, max_tokens=max_tok)
+                formatted_txt, fully_delivered, stubs_delivered = _format_results_tracked(rendered_items, max_tokens=max_tok)
                 for r in fully_delivered:
                     meta = pending_seen.get(id(r))
                     if meta is not None:
@@ -502,7 +507,7 @@ def handle_request(
                 _prune_seen_chunks(now_mono)
                 text = _wrap_untrusted_recall(formatted_txt)
                 tel_hits = len(res)
-                tel_seen_hits = sum(1 for r in rendered_items if r.get("_already_delivered"))
+                tel_seen_hits = stubs_delivered
                 tel_tokens_est = len(text) // 4
             elif name == "search_index":
                 query = _parse_str(args.get("query"), 500, "query")

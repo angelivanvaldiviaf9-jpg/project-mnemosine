@@ -3017,7 +3017,9 @@ def get_telemetry_summary(
     total_tokens_est = 0
     latency_sum = 0.0
     by_tool: dict[str, int] = {}
-    ses_rw: dict[str, list[int]] = {}
+    mcp_ses_rw: dict[str, list[int]] = {}
+    hook_cids: set[str] = set()
+    hook_signal_cids: set[str] = set()
 
     for rec in _iter_bounded_jsonl(tel_path):
         total_calls += 1
@@ -3040,7 +3042,7 @@ def get_telemetry_summary(
         latency_sum += float(rec.get("latency_ms") or 0.0)
         sid = str(rec.get("session_id") or "").strip()
         if sid:
-            entry = ses_rw.setdefault(sid, [0, 0])
+            entry = mcp_ses_rw.setdefault(sid, [0, 0])
             if is_read:
                 entry[0] += 1
             if is_write:
@@ -3049,7 +3051,12 @@ def get_telemetry_summary(
     for srec in _iter_bounded_jsonl(ses_path):
         cid = str(srec.get("conversation_id") or "").strip()
         if cid and cid.lower() != "unknown":
-            ses_rw.setdefault(cid, [0, 0])
+            hook_cids.add(cid)
+            if srec.get("signal_queued"):
+                hook_signal_cids.add(cid)
+
+    mcp_zero_reads = sum(1 for r_cnt, _ in mcp_ses_rw.values() if r_cnt == 0)
+    mcp_zero_writes = sum(1 for _, w_cnt in mcp_ses_rw.values() if w_cnt == 0)
 
     return {
         "telemetry_path": str(tel_path),
@@ -3063,9 +3070,14 @@ def get_telemetry_summary(
         "total_tokens_est": total_tokens_est,
         "avg_latency_ms": round(latency_sum / total_calls, 2) if total_calls else 0.0,
         "by_tool": by_tool,
-        "sessions_logged": len(ses_rw),
-        "sessions_zero_reads": sum(1 for r_cnt, _ in ses_rw.values() if r_cnt == 0),
-        "sessions_zero_writes": sum(1 for _, w_cnt in ses_rw.values() if w_cnt == 0),
+        "mcp_sessions": len(mcp_ses_rw),
+        "mcp_sessions_zero_reads": mcp_zero_reads,
+        "mcp_sessions_zero_writes": mcp_zero_writes,
+        "hook_sessions_logged": len(hook_cids),
+        "hook_sessions_with_signal": len(hook_signal_cids),
+        "sessions_logged": len(mcp_ses_rw),
+        "sessions_zero_reads": mcp_zero_reads,
+        "sessions_zero_writes": mcp_zero_writes,
     }
 
 

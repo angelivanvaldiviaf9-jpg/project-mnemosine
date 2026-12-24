@@ -141,9 +141,9 @@ class TestV04Phase4Telemetry(unittest.TestCase):
             self.assertTrue(any(r["tool"] == "query_personal_profile" and r["redacted_personal"] for r in recs))
             self.assertTrue(any(r["tool"] == "query_personal_profile" and r["is_error"] and r["redacted_personal"] for r in recs))
 
-            # Add an idle session with zero MCP reads/writes
+            # Add a hook-closed session in sessions.jsonl (distinct ID namespace from MCP session_id)
             (state_dir / "sessions.jsonl").write_text(
-                json.dumps({"conversation_id": "idle-session-99", "termination_reason": "done"}) + "\n",
+                json.dumps({"conversation_id": "idle-session-99", "termination_reason": "done", "signal_queued": True}) + "\n",
                 encoding="utf-8",
             )
             proc = subprocess.run(
@@ -161,9 +161,50 @@ class TestV04Phase4Telemetry(unittest.TestCase):
             self.assertEqual(tel["zero_hit_calls"], 1)
             self.assertEqual(tel["seen_cache_hits"], 1)
             self.assertEqual(tel["write_calls"], 1)
-            self.assertEqual(tel["sessions_logged"], 2)
-            self.assertEqual(tel["sessions_zero_reads"], 1)
-            self.assertEqual(tel["sessions_zero_writes"], 1)
+            self.assertEqual(tel["mcp_sessions"], 1)
+            self.assertEqual(tel["mcp_sessions_zero_reads"], 0)
+            self.assertEqual(tel["mcp_sessions_zero_writes"], 0)
+            self.assertEqual(tel["sessions_logged"], 1)
+            self.assertEqual(tel["sessions_zero_reads"], 0)
+            self.assertEqual(tel["sessions_zero_writes"], 0)
+            self.assertEqual(tel["hook_sessions_logged"], 1)
+            self.assertEqual(tel["hook_sessions_with_signal"], 1)
+
+    def test_seen_cache_hits_not_overcounted_when_truncated(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            _, cfg, state_dir = _make_workspace(tmp)
+            # Chunk A (small, delivered first and cached as seen_chunks)
+            (cfg["memory_dir"] / "technical" / "small.md").write_text(
+                "# Small\nshared_trunc_tok alpha_small.\n", encoding="utf-8"
+            )
+            # Chunk B (new large chunk whose block exceeds max_tokens=200 on second call)
+            big_body = "shared_trunc_tok big_filler " * 45
+            (cfg["memory_dir"] / "technical" / "big.md").write_text(
+                f"# Big\n{big_body}\n", encoding="utf-8"
+            )
+            engine.index_all(cfg=cfg, use_embeddings=False)
+            with patch.dict(os.environ, {"MNEMOSINE_STATE_DIR": str(state_dir)}, clear=False):
+                os.environ.pop("MNEMOSINE_NO_TELEMETRY", None)
+                mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, cfg=cfg)
+                # First call caches small.md (unique query)
+                r1 = mcp_server.handle_request(
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "search_memory", "arguments": {"query": "alpha_small", "max_tokens": 500}}},
+                    cfg=cfg,
+                )
+                self.assertIn("alpha_small", r1["result"]["content"][0]["text"])
+                # Second call ranks big.md first (fits alone? no, truncated at max_tokens=200)
+                # so the stub for small.md is NOT included in the response text.
+                r2 = mcp_server.handle_request(
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "search_memory", "arguments": {"query": "shared_trunc_tok", "max_tokens": 200}}},
+                    cfg=cfg,
+                )
+                txt2 = r2["result"]["content"][0]["text"]
+                self.assertNotIn("already delivered", txt2)
+
+            recs = [json.loads(ln) for ln in (state_dir / "mcp_telemetry.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(recs), 2)
+            self.assertEqual(recs[1]["seen_cache_hits"], 0)
 
 
 if __name__ == "__main__":
