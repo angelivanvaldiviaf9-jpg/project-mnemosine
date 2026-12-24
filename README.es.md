@@ -51,6 +51,7 @@ El aislamiento se cumple tanto al leer como al escribir:
 - `search_memory` nunca abre `mnemosine_personal.db` y descarta `personal` aunque se solicite.
 - `save_fact` enruta cada compartimento a su propio inbox (`inbox_by_compartment`), bloquea anticuerpos en `personal`, redacta llaves/tokens (`sk-`, `ghp_`, `AIza`, `Bearer`, bloques PEM, credenciales en URLs) y valida que `classify_compartment()` coincida antes de escribir.
 - `query_personal_profile` y la escritura `personal` en `save_fact` estan **bloqueadas por defecto (`fail-closed`)** salvo que se habiliten de forma explicita con `MNEMOSINE_ALLOW_PERSONAL_READ=1` / `--allow-personal-read` y `MNEMOSINE_ALLOW_PERSONAL_WRITE=1` / `--allow-personal-write`.
+- Los identificadores de chunk van con namespace (`pub:<hex>` / `priv:<hex>`). Los enteros sin prefijo siempre resuelven contra la base pública, así que un handle público nunca devuelve contenido personal; solo caen en la base personal cuando ningún chunk público tiene ese id y la lectura personal está habilitada (con aviso). Prefiere los UIDs al llamar a `get_details`.
 
 ---
 
@@ -64,6 +65,8 @@ pip install .
 # O directo desde GitHub:
 # pip install git+https://github.com/angelivanvaldiviaf9-jpg/project-mnemosine.git
 ```
+> Todavía no hay release en PyPI: `pip install mnemosine` instala un paquete **distinto** de terceros.
+> Instala desde este repositorio hasta que exista un release.
 
 ### 2. Inicializar y Verificar
 ```bash
@@ -101,6 +104,9 @@ mnemosine drift --config .mnemosine/mnemosine.config.json
 mnemosine stats --config .mnemosine/mnemosine.config.json
 mnemosine consolidate --batch-queue --extract-only
 ```
+Todos los comandos también funcionan como `python -m mnemosine <comando>`.
+
+Referencia: [`docs/configuration.md`](./docs/configuration.md) documenta cada clave de configuración, variable de entorno, el directorio de estado y las reglas de aislamiento; [`CHANGELOG.md`](./CHANGELOG.md) registra los cambios de comportamiento.
 
 ---
 
@@ -114,7 +120,7 @@ Project Mnemosine funciona primero como motor universal de memoria. Las reglas a
 | `minimal` | Default en `mnemosine init`. Revisa únicamente integridad y seguridad estructural (límites OOXML/ZIP bomb, XXE, archivos corruptos o cifrados -> `UNVERIFIABLE`). |
 | `academic` | Preset completo opt-in: lista negra anti-IA (guiones largos, comillas angulares, disclaimers defensivos), `.docx` cuerpo + encabezados/pies, `.pptx` cuerpo `>= 16 pt` con herencia de layout/master y llaves Java Allman. |
 
-- **Hooks de ciclo de vida (`templates/hooks/`):** Copia `hooks.example.json` y `*.py` a `.agents/` para habilitar `SessionStart`, `PreToolUse`, `PostToolUse` (payloads de Antigravity y Claude Code, respetando `validator_profile`) y `Stop`. Los hooks importan primero el paquete instalado `mnemosine`.
+- **Hooks de ciclo de vida (`templates/hooks/`):** Copia los `*.py` junto a la configuración de tu harness y fusiona los comandos `SessionStart`/`PreToolUse`/`PostToolUse`/`Stop` de `hooks.example.json` (payloads de Antigravity y Claude Code, respetando `validator_profile`). Los hooks importan primero el paquete instalado `mnemosine` y verifican que sea este proyecto. `guard_destructive.py` es una denylist **orientativa** que pide confirmación ante comandos destructivos comunes, no un sandbox.
 - **Skills progresivas (`templates/skills/`):** Skills opcionales (redacción académica, TOC en Word, legibilidad PPTX, Java Allman) desacopladas del servidor base.
 - **Endpoint opcional de consolidación/embeddings:** Configura `MNEMOSINE_CONSOLIDATOR_API_URL` y `MNEMOSINE_CONSOLIDATOR_MODEL` para API HTTPS compatible con OpenAI, o usa `--legacy-ollama` en loopback (`http://127.0.0.1:11434`).
 
@@ -122,11 +128,11 @@ Project Mnemosine funciona primero como motor universal de memoria. Las reglas a
 
 ## Resultados Verificados de Benchmark y Pruebas (`v0.4.1` / `Gen 3`)
 
-Ejecuta `python -W default -m unittest discover -s tests` para las **99** pruebas unitarias, de seguridad, concurrencia, recuperación, hooks, evolución, telemetría y adopción `v0.4.1` (en CI sobre Ubuntu y Windows con Python `3.10`, `3.11` y `3.13`, además de smoke test de `pip install` fuera del repo). Benchmark ejecutado en directorios temporales aislados sobre `examples/` con SQLite FTS5 puro (`9` archivos, `36` chunks entre `academic`, `style`, `technical` y `personal` aislado):
+Ejecuta `python -W default -m unittest discover -s tests` para las **111** pruebas unitarias, de seguridad, concurrencia, recuperación, hooks, evolución, telemetría y adopción (en CI sobre Ubuntu y Windows con Python `3.10`-`3.13`, además de build de wheel y smoke tests de `pip install` + MCP fuera del repo). Benchmark ejecutado en directorios temporales aislados sobre `examples/` con SQLite FTS5 puro (`9` archivos, `36` chunks entre `academic`, `style`, `technical` y `personal` aislado):
 
 | Suite | Qué evalúa | Resultado (`v0.4.1`) |
 |---|---|---|
-| **Suite A** | Recuperación FTS5 (10 queries + 4 multi-tema), `MRR`, `max_per_file=2`, contradicción/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `5.53 ms` media) |
+| **Suite A** | Recuperación FTS5 (10 queries + 4 multi-tema), `MRR`, `max_per_file=2`, contradicción/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `1.29 ms` media) |
 | **Suite B** | Aislamiento físico lectura + escritura, secretos y persistencia de `scope` | `0` filas personal en BD pública, `0` fugas (`PASS`) |
 | **Suite C** | Style Compliance Validator (preset `academic`: prosa, Java `/* ... */`, `.docx` headers, fixtures V4.3) | `7/7` (`PASS`) |
 | **Suite D** | Ahorro de tokens por divulgación progresiva y caché de sesión `seen_chunks` | `65.1%` progresiva (`193` vs `552`), `76.4%` seen cache (`133` vs `565`, `PASS`) |
@@ -143,9 +149,9 @@ Ejecuta `python -W default -m unittest discover -s tests` para las **99** prueba
 | Tokens est. `search_index` | `214` | `193` (`65.1%` ahorro progresivo) |
 | Tokens en turno repetido `search_memory` | `565` (reenvío completo) | `133` (`76.4%` ahorro con stub `seen_chunks`) |
 | Calidad `Recall@5` / `MRR` | `1.0` / `0.95` | `1.0` / `0.95` (`multi_topic_recall 1.0`) |
-| Latencia media (FTS5 puro) | `3.96 ms` | `5.53 ms` (incluye dirty-check fail-soft) |
+| Latencia media (FTS5 puro) | `3.96 ms` | `1.29 ms` (incluye dirty-check fail-soft) |
 | Fugas de aislamiento físico | `0` | `0` (`personal_in_public_db: 0`) |
-| Pruebas automatizadas | Suite base CI | `99/99` (`0` `ResourceWarning`) |
+| Pruebas automatizadas | Suite base CI | `111/111` (`0` `ResourceWarning`) |
 
 ---
 

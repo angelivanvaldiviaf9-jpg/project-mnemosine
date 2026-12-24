@@ -52,6 +52,7 @@ Both read and write paths enforce physical separation:
 - `search_memory` never opens `mnemosine_personal.db` and rejects `personal` even if requested.
 - `save_fact` routes each compartment to its own inbox (`inbox_by_compartment`), blocks antibodies in `personal`, redacts keys/tokens (`sk-`, `ghp_`, `AIza`, `Bearer`, PEM blocks, URL credentials), and verifies `classify_compartment()` matches before writing.
 - `query_personal_profile` and personal `save_fact` calls are **fail-closed by default** at the MCP server level unless explicitly enabled with `MNEMOSINE_ALLOW_PERSONAL_READ=1` / `--allow-personal-read` and `MNEMOSINE_ALLOW_PERSONAL_WRITE=1` / `--allow-personal-write`.
+- Chunk handles are namespaced (`pub:<hex>` / `priv:<hex>`). Bare integer ids always resolve against the public DB, so a public handle can never return personal content; a bare id only reaches the personal DB when no public chunk holds it and personal reads are enabled (with a warning). Prefer UIDs when passing ids to `get_details`.
 
 ---
 
@@ -65,6 +66,8 @@ pip install .
 # Or directly from GitHub:
 # pip install git+https://github.com/angelivanvaldiviaf9-jpg/project-mnemosine.git
 ```
+> There is no PyPI release yet: `pip install mnemosine` installs an **unrelated** third-party package.
+> Install from this repository until a release is published.
 
 ### 2. Initialize and Verify
 ```bash
@@ -102,6 +105,9 @@ mnemosine drift --config .mnemosine/mnemosine.config.json
 mnemosine stats --config .mnemosine/mnemosine.config.json
 mnemosine consolidate --batch-queue --extract-only
 ```
+Every command is also reachable as `python -m mnemosine <command>`.
+
+Reference: [`docs/configuration.md`](./docs/configuration.md) covers every config key, environment variable, the runtime state directory, and the isolation rules; [`CHANGELOG.md`](./CHANGELOG.md) tracks behaviour changes.
 
 ---
 
@@ -115,7 +121,7 @@ Project Mnemosine ships as a universal memory engine first. Style and coursework
 | `minimal` | Default for `mnemosine init`. Checks structural/security integrity only (OOXML/ZIP bomb limits, XXE, corrupted/encrypted archives -> `UNVERIFIABLE`). |
 | `academic` | Opt-in full style preset: prose anti-AI blacklist (em-dashes, guillemets, defensive disclaimers), `.docx` body + headers/footers, `.pptx` body `>= 16 pt` with layout/master inheritance, and Java Allman braces. |
 
-- **Lifecycle Hooks (`templates/hooks/`):** Copy `hooks.example.json` and `*.py` into `.agents/` for `SessionStart`, `PreToolUse`, `PostToolUse` (Antigravity + Claude Code payload formats, honoring `validator_profile`), and `Stop`. Hooks import the installed `mnemosine` package first.
+- **Lifecycle Hooks (`templates/hooks/`):** Copy `*.py` next to your harness settings and merge the `SessionStart`/`PreToolUse`/`PostToolUse`/`Stop` commands from `hooks.example.json` (Antigravity + Claude Code payload formats, honoring `validator_profile`). Hooks import the installed `mnemosine` package first and verify it is this project. `guard_destructive.py` is an **advisory** denylist that prompts for confirmation on common destructive shell patterns, not a sandbox.
 - **Progressive Skills (`templates/skills/`):** Optional domain skills (`academic`, Word TOC, PPTX legibility, Java Allman) kept decoupled from the core memory server.
 - **Optional Consolidation/Embeddings Endpoint:** Set `MNEMOSINE_CONSOLIDATOR_API_URL` and `MNEMOSINE_CONSOLIDATOR_MODEL` for cloud OpenAI-compatible HTTPS consolidation, or use `--legacy-ollama` against loopback (`http://127.0.0.1:11434`).
 
@@ -123,11 +129,11 @@ Project Mnemosine ships as a universal memory engine first. Style and coursework
 
 ## Verified Benchmark & Test Results (`v0.4.1` / `Gen 3`)
 
-Run `python -W default -m unittest discover -s tests` for all **99** unit, security, concurrency, recovery, hook, evolution, telemetry, and `v0.4.1` adoption suites (run in CI on Ubuntu and Windows across Python `3.10`, `3.11`, and `3.13`, plus an out-of-repo `pip install` smoke test). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`):
+Run `python -W default -m unittest discover -s tests` for all **111** unit, security, concurrency, recovery, hook, evolution, telemetry, and adoption suites (run in CI on Ubuntu and Windows across Python `3.10`-`3.13`, plus wheel builds and out-of-repo `pip install` + MCP smoke tests). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`):
 
 | Suite | Scope | Result (`v0.4.1`) |
 |---|---|---|
-| **Suite A** | Pure FTS5 retrieval (10 queries + 4 multi-topic), `MRR`, `max_per_file=2`, contradiction/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `5.53 ms` avg) |
+| **Suite A** | Pure FTS5 retrieval (10 queries + 4 multi-topic), `MRR`, `max_per_file=2`, contradiction/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `1.29 ms` avg) |
 | **Suite B** | Physical read + write isolation, secret scrubbing, and `scope` persistence | `0` personal rows in public DB, `0` leaks (`PASS`) |
 | **Suite C** | Style Compliance Validator (`academic` preset: prose, Java `/* ... */`, `.docx` headers, V4.3 fixtures) | `7/7` (`PASS`) |
 | **Suite D** | Progressive Disclosure + `seen_chunks` session cache token reduction | `65.1%` progressive (`193` vs `552`), `76.4%` seen cache (`133` vs `565`, `PASS`) |
@@ -144,9 +150,9 @@ Run `python -W default -m unittest discover -s tests` for all **99** unit, secur
 | `search_index` est. tokens | `214` | `193` (`65.1%` progressive savings) |
 | Repeated `search_memory` turn tokens | `565` (full re-send) | `133` (`76.4%` `seen_chunks` stub savings) |
 | Retrieval `Recall@5` / `MRR` | `1.0` / `0.95` | `1.0` / `0.95` (`multi_topic_recall 1.0`) |
-| Avg latency (pure FTS5) | `3.96 ms` | `5.53 ms` (includes fail-soft dirty-check) |
+| Avg latency (pure FTS5) | `3.96 ms` | `1.29 ms` (includes fail-soft dirty-check) |
 | Physical isolation leaks | `0` | `0` (`personal_in_public_db: 0`) |
-| Automated test count | Baseline CI suite | `99/99` (`0` `ResourceWarning`) |
+| Automated test count | Baseline CI suite | `111/111` (`0` `ResourceWarning`) |
 
 ---
 
