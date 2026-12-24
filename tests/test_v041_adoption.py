@@ -35,11 +35,11 @@ class TestV041Adoption(unittest.TestCase):
         pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_txt, flags=re.M)
         self.assertIsNotNone(m)
-        self.assertEqual(m.group(1), "0.4.1")
-        self.assertEqual(mnemosine.__version__, "0.4.1")
+        self.assertEqual(m.group(1), "0.4.2")
+        self.assertEqual(mnemosine.__version__, "0.4.2")
 
         init_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.4.1")
+        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.4.2")
         ping_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "ping"})
         self.assertEqual(ping_resp, {"jsonrpc": "2.0", "id": 2, "result": {}})
 

@@ -6,6 +6,8 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-23
+
 ### Fixed
 
 - `get_details()` no longer routes bare integer ids into the personal DB when

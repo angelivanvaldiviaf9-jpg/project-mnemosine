@@ -2,7 +2,7 @@
 
 [Leer en Español](./README.es.md)
 
-**A 5-layer evolving memory harness for AI coding agents (`v0.4.1`): pure Python 3.10+ stdlib, one-command `mnemosine init` / `mnemosine doctor` setup, physically isolated SQLite FTS5 databases (`user_version=3`, `BEGIN IMMEDIATE`) with stable `chunk_uid` namespaces, fail-soft dirty-checking, active-first retrieval with score-gap cutoff, `seen_chunks` session cache, forgetting-curve decay, incremental append indexing, 2-step progressive disclosure, safe opt-in L5 feedback loop, atomic distillation with strict UID `supersedes` and `--batch-queue`, rotated out-of-workspace MCP telemetry, fail-closed 8-tool MCP server (`mnemosine-mcp`), and optional validator profiles (`none`, `minimal`, `academic`).**
+**A 5-layer evolving memory harness for AI coding agents (`v0.4.2`): pure Python 3.10+ stdlib, one-command `mnemosine init` / `mnemosine doctor` setup, physically isolated SQLite FTS5 databases (`user_version=3`, `BEGIN IMMEDIATE`) with stable `chunk_uid` namespaces, fail-soft dirty-checking, active-first retrieval with score-gap cutoff, `seen_chunks` session cache, forgetting-curve decay, incremental append indexing, 2-step progressive disclosure, safe opt-in L5 feedback loop, atomic distillation with strict UID `supersedes` and `--batch-queue`, rotated out-of-workspace MCP telemetry, fail-closed 8-tool MCP server (`mnemosine-mcp`), and optional validator profiles (`none`, `minimal`, `academic`).**
 
 Named after *57 Mnemosyne* (asteroid and Titaness of memory), **Project Mnemosine** is designed as a core star inside a modular **Constellation** of developer agent tools. Instead of stuffing bloated prompts into every chat or letting models overwrite sensitive context, Mnemosine keeps raw knowledge lossless, retrieves only what the current turn needs, and prevents regressions across generations.
 
@@ -127,11 +127,11 @@ Project Mnemosine ships as a universal memory engine first. Style and coursework
 
 ---
 
-## Verified Benchmark & Test Results (`v0.4.1` / `Gen 3`)
+## Verified Benchmark & Test Results (`v0.4.2` / `Gen 3`)
 
-Run `python -W default -m unittest discover -s tests` for all **111** unit, security, concurrency, recovery, hook, evolution, telemetry, and adoption suites (run in CI on Ubuntu and Windows across Python `3.10`-`3.13`, plus wheel builds and out-of-repo `pip install` + MCP smoke tests). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`):
+Run `python -W default -m unittest discover -s tests` for all **116** unit, security, concurrency, recovery, hook, evolution, telemetry, and adoption suites (run in CI on Ubuntu and Windows across Python `3.10`-`3.13`, plus wheel builds and out-of-repo `pip install` + MCP smoke tests). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`):
 
-| Suite | Scope | Result (`v0.4.1`) |
+| Suite | Scope | Result (`v0.4.2`) |
 |---|---|---|
 | **Suite A** | Pure FTS5 retrieval (10 queries + 4 multi-topic), `MRR`, `max_per_file=2`, contradiction/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `1.29 ms` avg) |
 | **Suite B** | Physical read + write isolation, secret scrubbing, and `scope` persistence | `0` personal rows in public DB, `0` leaks (`PASS`) |
@@ -140,9 +140,9 @@ Run `python -W default -m unittest discover -s tests` for all **111** unit, secu
 | **Suite E** | 8-tool fail-closed MCP, zero ID collision, consolidator `--decay`, and hooks incl. `Stop` | `9/9` (`PASS`) |
 | **Suite F** | Synthetic + repo `drift_scan`, atomic L5 task guidance (`ANT-003`), utility clamp | `4/4` (`7` scanned, `0` broken, L5 `96` tokens, `PASS`) |
 
-### `v0.3.1` vs `v0.4.1` Comparison
+### `v0.3.1` vs `v0.4.2` Comparison
 
-| Metric | `v0.3.1` | `v0.4.1` |
+| Metric | `v0.3.1` | `v0.4.2` |
 |---|---|---|
 | Setup & Packaging | Manual JSON + script paths | `pip install .`, `mnemosine init`, `mnemosine doctor`, `mnemosine-mcp` |
 | Schema / Write TX | `user_version=2` (`DEFERRED`) | `user_version=3` (`mtime_ns`, `size`, `BEGIN IMMEDIATE`) |
@@ -152,7 +152,7 @@ Run `python -W default -m unittest discover -s tests` for all **111** unit, secu
 | Retrieval `Recall@5` / `MRR` | `1.0` / `0.95` | `1.0` / `0.95` (`multi_topic_recall 1.0`) |
 | Avg latency (pure FTS5) | `3.96 ms` | `1.29 ms` (includes fail-soft dirty-check) |
 | Physical isolation leaks | `0` | `0` (`personal_in_public_db: 0`) |
-| Automated test count | Baseline CI suite | `111/111` (`0` `ResourceWarning`) |
+| Automated test count | Baseline CI suite | `116/116` (`0` `ResourceWarning`) |
 
 ---
 

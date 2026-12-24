@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "project-mnemosine"
-version = "0.4.1"
+version = "0.4.2"
 description = "Hybrid compartmentalized persistent memory harness for AI coding agents (SQLite FTS5 + L1-L5)."
 readme = "README.md"
 requires-python = ">=3.10"

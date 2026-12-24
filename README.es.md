@@ -2,7 +2,7 @@
 
 [Read in English](./README.md)
 
-**Harness evolutivo de memoria en 5 capas para agentes de código IA (`v0.4.1`): Python 3.10+ stdlib puro, arranque con `mnemosine init` / `mnemosine doctor`, bases SQLite FTS5 aisladas físicamente (`user_version=3`, `BEGIN IMMEDIATE`) con namespaces estables `chunk_uid`, dirty-check fail-soft, recuperación active-first con corte score-gap, caché `seen_chunks` de sesión, curva de olvido, indexación incremental en appends, divulgación progresiva en 2 pasos, bucle L5 seguro con opt-in, destilación atómica con `supersedes` estricto por UID y `--batch-queue`, telemetría MCP rotada fuera del workspace, servidor MCP de 8 herramientas fail-closed (`mnemosine-mcp`) y perfiles opcionales de validación (`none`, `minimal`, `academic`).**
+**Harness evolutivo de memoria en 5 capas para agentes de código IA (`v0.4.2`): Python 3.10+ stdlib puro, arranque con `mnemosine init` / `mnemosine doctor`, bases SQLite FTS5 aisladas físicamente (`user_version=3`, `BEGIN IMMEDIATE`) con namespaces estables `chunk_uid`, dirty-check fail-soft, recuperación active-first con corte score-gap, caché `seen_chunks` de sesión, curva de olvido, indexación incremental en appends, divulgación progresiva en 2 pasos, bucle L5 seguro con opt-in, destilación atómica con `supersedes` estricto por UID y `--batch-queue`, telemetría MCP rotada fuera del workspace, servidor MCP de 8 herramientas fail-closed (`mnemosine-mcp`) y perfiles opcionales de validación (`none`, `minimal`, `academic`).**
 
 Nombrado en honor a *57 Mnemosyne* (asteroide y titanide de la memoria), **Project Mnemosine** funciona como una estrella central dentro de una **Constelacion** modular de herramientas para agentes. En lugar de inflar prompts en cada sesion o dejar que los modelos mezclen datos sensibles, Mnemosine conserva la memoria integra sin perdida, recupera solo los fragmentos exactos que ocupa el turno actual y evita regresiones entre generaciones.
 
@@ -126,11 +126,11 @@ Project Mnemosine funciona primero como motor universal de memoria. Las reglas a
 
 ---
 
-## Resultados Verificados de Benchmark y Pruebas (`v0.4.1` / `Gen 3`)
+## Resultados Verificados de Benchmark y Pruebas (`v0.4.2` / `Gen 3`)
 
-Ejecuta `python -W default -m unittest discover -s tests` para las **111** pruebas unitarias, de seguridad, concurrencia, recuperación, hooks, evolución, telemetría y adopción (en CI sobre Ubuntu y Windows con Python `3.10`-`3.13`, además de build de wheel y smoke tests de `pip install` + MCP fuera del repo). Benchmark ejecutado en directorios temporales aislados sobre `examples/` con SQLite FTS5 puro (`9` archivos, `36` chunks entre `academic`, `style`, `technical` y `personal` aislado):
+Ejecuta `python -W default -m unittest discover -s tests` para las **116** pruebas unitarias, de seguridad, concurrencia, recuperación, hooks, evolución, telemetría y adopción (en CI sobre Ubuntu y Windows con Python `3.10`-`3.13`, además de build de wheel y smoke tests de `pip install` + MCP fuera del repo). Benchmark ejecutado en directorios temporales aislados sobre `examples/` con SQLite FTS5 puro (`9` archivos, `36` chunks entre `academic`, `style`, `technical` y `personal` aislado):
 
-| Suite | Qué evalúa | Resultado (`v0.4.1`) |
+| Suite | Qué evalúa | Resultado (`v0.4.2`) |
 |---|---|---|
 | **Suite A** | Recuperación FTS5 (10 queries + 4 multi-tema), `MRR`, `max_per_file=2`, contradicción/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `1.29 ms` media) |
 | **Suite B** | Aislamiento físico lectura + escritura, secretos y persistencia de `scope` | `0` filas personal en BD pública, `0` fugas (`PASS`) |
@@ -139,9 +139,9 @@ Ejecuta `python -W default -m unittest discover -s tests` para las **111** prueb
 | **Suite E** | MCP 8 herramientas fail-closed, cero colisión de IDs, `--decay` y hooks incl. `Stop` | `9/9` (`PASS`) |
 | **Suite F** | Auditoría `drift_scan`, guía L5 atómica (`ANT-003`) y clamp de utilidad | `4/4` (`7` escaneados, `0` rotas, L5 `96` tokens, `PASS`) |
 
-### Comparativa `v0.3.1` vs `v0.4.1`
+### Comparativa `v0.3.1` vs `v0.4.2`
 
-| Métrica | `v0.3.1` | `v0.4.1` |
+| Métrica | `v0.3.1` | `v0.4.2` |
 |---|---|---|
 | Instalación y empaquetado | JSON manual + rutas a scripts | `pip install .`, `mnemosine init`, `mnemosine doctor`, `mnemosine-mcp` |
 | Esquema / Transacción escritura | `user_version=2` (`DEFERRED`) | `user_version=3` (`mtime_ns`, `size`, `BEGIN IMMEDIATE`) |
@@ -151,7 +151,7 @@ Ejecuta `python -W default -m unittest discover -s tests` para las **111** prueb
 | Calidad `Recall@5` / `MRR` | `1.0` / `0.95` | `1.0` / `0.95` (`multi_topic_recall 1.0`) |
 | Latencia media (FTS5 puro) | `3.96 ms` | `1.29 ms` (incluye dirty-check fail-soft) |
 | Fugas de aislamiento físico | `0` | `0` (`personal_in_public_db: 0`) |
-| Pruebas automatizadas | Suite base CI | `111/111` (`0` `ResourceWarning`) |
+| Pruebas automatizadas | Suite base CI | `116/116` (`0` `ResourceWarning`) |
 
 ---
 
