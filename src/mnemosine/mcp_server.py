@@ -147,7 +147,10 @@ MCP_TOOLS = [
                 "ids": {
                     "type": "array",
                     "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
-                    "description": "List of positive integer or namespaced (`pub:<hex>`/`priv:<hex>`) chunk IDs (max 10).",
+                    "description": (
+                        "List of up to 10 chunk handles from `search_index`/`search_memory`. Bare integers "
+                        "always resolve against the public DB; use `priv:<hex>` UIDs for personal chunks."
+                    ),
                 },
                 "max_tokens": {"type": "integer", "default": 2000, "description": "Token cap (clamped 200-4000)."},
                 "include_personal": {"type": "boolean", "default": False},
@@ -254,7 +257,7 @@ MCP_TOOLS = [
 ]
 
 
-def send_response(resp_obj: dict) -> None:
+def send_response(resp_obj: dict | list) -> None:
     sys.stdout.write(json.dumps(resp_obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
@@ -385,15 +388,27 @@ def _tool_error(req_id: object, message: str) -> dict:
     }
 
 
+def _rpc_error(req_id: object, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
 def handle_request(
     req: dict,
     allow_personal_read: bool | None = None,
     allow_personal_write: bool | None = None,
     cfg: dict | None = None,
 ) -> dict | None:
+    # Never stay silent: a malformed payload must still produce a JSON-RPC error,
+    # otherwise a client waiting on that id hangs until its own timeout.
+    if not isinstance(req, dict):
+        return _rpc_error(None, -32600, "Invalid Request: payload must be a JSON object")
     method = req.get("method", "")
     req_id = req.get("id")
     params = req.get("params", {}) or {}
+    if not isinstance(params, dict):
+        return _rpc_error(req_id, -32602, "Invalid params: `params` must be a JSON object")
+    if not isinstance(method, str):
+        return _rpc_error(req_id, -32600, "Invalid Request: `method` must be a string")
 
     if method == "ping":
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
@@ -640,7 +655,14 @@ def handle_request(
                 scope = _parse_str(args.get("scope", "one_off"), 32, "scope")
                 if scope not in ALLOWED_SCOPES:
                     raise ValidationError("Disallowed scope")
-                supersedes = _parse_str(args.get("supersedes"), 120, "supersedes", required=False)
+                supersedes = engine.clip_supersedes(
+                    _parse_str(
+                        args.get("supersedes"),
+                        engine._SUPERSEDES_MAX_CHARS,
+                        "supersedes",
+                        required=False,
+                    )
+                )
                 rule = _parse_str(args.get("rule"), 400, "rule", required=False)
                 res = engine.save_fact(
                     compartment=comp,
@@ -755,11 +777,37 @@ def main() -> None:
             continue
         try:
             req = json.loads(line)
+        except json.JSONDecodeError as e:
+            sys.stderr.write(f"[mnemosine-mcp] Parse error: {e}\n")
+            send_response(_rpc_error(None, -32700, "Parse error: invalid JSON"))
+            continue
+
+        if isinstance(req, list):
+            # JSON-RPC 2.0 batch: answer every element, including non-object ones.
+            if not req:
+                send_response(_rpc_error(None, -32600, "Invalid Request: empty batch"))
+                continue
+            responses = []
+            for item in req:
+                try:
+                    resp = handle_request(item)
+                except Exception as e:  # pragma: no cover - defensive
+                    sys.stderr.write(f"[mnemosine-mcp] Internal error: {type(e).__name__}: {e}\n")
+                    resp = _rpc_error(item.get("id") if isinstance(item, dict) else None, -32603, "Internal error")
+                if resp is not None:
+                    responses.append(resp)
+            if responses:
+                send_response(responses)
+            continue
+
+        try:
             resp = handle_request(req)
             if resp is not None:
                 send_response(resp)
         except Exception as e:
-            sys.stderr.write(f"[mnemosine-mcp] Parse error: {e}\n")
+            sys.stderr.write(f"[mnemosine-mcp] Internal error: {type(e).__name__}: {e}\n")
+            req_id = req.get("id") if isinstance(req, dict) else None
+            send_response(_rpc_error(req_id, -32603, "Internal server error"))
 
 
 if __name__ == "__main__":

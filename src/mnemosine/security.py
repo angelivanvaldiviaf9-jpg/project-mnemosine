@@ -127,7 +127,12 @@ def strip_zero_width(text: str) -> str:
 
 
 def scrub_secrets(text: str) -> tuple[str, int]:
-    """Redacts private key blocks, API tokens, and URL credentials before persistence."""
+    """Redacts private key blocks, API tokens, and URL credentials before persistence.
+
+    Zero-width formatting characters are always removed, even when no secret
+    pattern matches, so stored `text`/`text_norm` never carry invisible
+    characters that would break FTS matching or tag/delimiter checks.
+    """
     if not text:
         return "", 0
     candidate = strip_zero_width(text)
@@ -137,7 +142,7 @@ def scrub_secrets(text: str) -> tuple[str, int]:
         cleaned, n = pattern.subn(replacement, cleaned)
         total += n
     if total == 0:
-        return text, 0
+        return candidate, 0
     return cleaned, total
 
 

@@ -69,8 +69,29 @@ def file_lock(target_path: Path, timeout: float = 15.0) -> Iterator[None]:
         os.close(fd)
 
 
+def _fsync_dir(directory: Path) -> None:
+    """Flushes a directory entry so a rename survives power loss (POSIX only)."""
+    if os.name == "nt":
+        return
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def atomic_write_text(target_path: Path, content: str) -> None:
-    """Atomically writes UTF-8 text via temp file + fsync + os.replace."""
+    """Atomically writes UTF-8 text via temp file + fsync + os.replace + dir fsync.
+
+    The parent-directory fsync is what makes the rename durable across a crash or
+    power loss on POSIX filesystems; without it the temp file can be flushed while
+    the directory entry still points at the old inode.
+    """
     target = Path(target_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_str = tempfile.mkstemp(
@@ -86,6 +107,7 @@ def atomic_write_text(target_path: Path, content: str) -> None:
         for attempt in range(8):
             try:
                 os.replace(tmp_str, target)
+                _fsync_dir(target.parent)
                 return
             except PermissionError:
                 if attempt == 7:

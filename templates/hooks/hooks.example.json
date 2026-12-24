@@ -1,14 +1,16 @@
 {
-  "mnemosine-session-start": {
+  "hooks": {
     "SessionStart": [
       {
-        "type": "command",
-        "command": "python ./hooks/session_start.py",
-        "timeout": 10
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/session_start.py",
+            "timeout": 10
+          }
+        ]
       }
-    ]
-  },
-  "mnemosine-guard-destructive": {
+    ],
     "PreToolUse": [
       {
         "matcher": "run_command",
@@ -20,9 +22,7 @@
           }
         ]
       }
-    ]
-  },
-  "mnemosine-post-write-check": {
+    ],
     "PostToolUse": [
       {
         "matcher": "write_file|edit_file",
@@ -34,14 +34,16 @@
           }
         ]
       }
-    ]
-  },
-  "mnemosine-stop-capture": {
+    ],
     "Stop": [
       {
-        "type": "command",
-        "command": "python ./hooks/stop_session_capture.py",
-        "timeout": 10
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/stop_session_capture.py",
+            "timeout": 10
+          }
+        ]
       }
     ]
   }

@@ -12,19 +12,27 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.10", "3.11", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Byte-compile all sources (fast syntax gate)
+        run: python -m compileall -q src templates tests
       - name: Run unit and regression tests
         run: python -m unittest discover -s tests -v
       - name: Run Gen 3 benchmark
         run: python src/mnemosine/benchmark.py
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip setuptools wheel build
+          python -m build --outdir dist-ci
       - name: Smoke test pip install and CLI outside repo
         run: |
-          python -m pip install --upgrade pip setuptools
           python -m pip install --no-build-isolation --no-deps .
           python -c "import subprocess, tempfile; d=tempfile.TemporaryDirectory(); p=d.name; assert subprocess.call(['mnemosine','--version'],cwd=p)==0; assert subprocess.call(['mnemosine','init','--dir','.mnemosine'],cwd=p)==0; assert subprocess.call(['mnemosine','doctor','--config','.mnemosine/mnemosine.config.json'],cwd=p)==0; d.cleanup()"
+      - name: Smoke test installed MCP server (initialize + tools/list)
+        run: |
+          python -c "import json, subprocess, sys; reqs='\n'.join([json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize'}), json.dumps({'jsonrpc':'2.0','id':2,'method':'tools/list'}), json.dumps({'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':'get_details','arguments':{'ids':[-1]}}})])+'\n'; p=subprocess.run([sys.executable,'-c','from mnemosine.mcp_server import main; main()'], input=reqs, text=True, capture_output=True, timeout=120); out=[json.loads(l) for l in p.stdout.splitlines() if l.strip()]; assert len(out)==3, (p.stdout, p.stderr); assert out[1]['result']['tools'] and len(out[1]['result']['tools'])==8, out[1]; assert out[2]['result']['isError'] is True, out[2]; print('mcp smoke OK')"

@@ -48,10 +48,28 @@ def _l5_compartments_for_deliverable(p: Path, cfg: dict) -> list[str] | None:
     return None
 
 
+_INSTALL_HINT = (
+    "[post_write_check] project-mnemosine is not installed. Run `pip install .` from the repository root. "
+    "There is no PyPI release yet: `pip install mnemosine` installs an unrelated project."
+)
+
+
+def _is_this_project(mod: object) -> bool:
+    """Rejects an unrelated `mnemosine` distribution that shadows our import name."""
+    mod_file = Path(getattr(mod, "__file__", "") or "")
+    return mod_file.name == "__init__.py" and (mod_file.parent / "validator.py").exists()
+
+
 def _ensure_mnemosine_importable() -> bool:
     try:
-        import mnemosine  # noqa: F401
-        return True
+        import mnemosine
+
+        if _is_this_project(mnemosine):
+            return True
+        sys.stderr.write(
+            "[post_write_check] found a different 'mnemosine' package on sys.path "
+            f"({getattr(mnemosine, '__file__', '?')}); refusing to use it.\n"
+        )
     except ImportError:
         pass
     here = Path(__file__).resolve()
@@ -61,11 +79,13 @@ def _ensure_mnemosine_importable() -> bool:
             if str(src_dir) not in sys.path:
                 sys.path.insert(0, str(src_dir))
             try:
-                import mnemosine  # noqa: F401
-                return True
+                import mnemosine
+
+                if _is_this_project(mnemosine):
+                    return True
             except ImportError:
                 break
-    sys.stderr.write("[post_write_check] project-mnemosine not installed; run `pip install project-mnemosine` or `pip install .`.\n")
+    sys.stderr.write(_INSTALL_HINT + "\n")
     return False
 
 
