@@ -86,7 +86,7 @@ _UID_REF_RE = re.compile(r"^(pub|priv):([a-f0-9]{16})(?::(\d+))?$")
 _PUBLIC_UID_RE = re.compile(r"^pub:[a-f0-9]{16}(?::\d+)?$")
 _STRICT_ID_RE = re.compile(r"^id:([1-9]\d*)$", re.I)
 _LEGACY_ID_RE = re.compile(r"^(?:id:|chunk:|#)(\d+)$", re.I)
-DIRTY_CHECK_COOLDOWN_SEC = 1.5
+DIRTY_CHECK_COOLDOWN_SEC = 5.0
 _DIRTY_CHECK_CACHE: dict[tuple[str, bool], float] = {}
 
 # Blast-radius caps for `supersedes` resolution. Any single memory line can retire
@@ -243,6 +243,7 @@ def _init_db_schema(conn: sqlite3.Connection, sync_mode: str) -> None:
         CREATE INDEX IF NOT EXISTS idx_chunks_comp ON chunks(compartment);
         CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path);
         CREATE INDEX IF NOT EXISTS idx_chunks_uid ON chunks(chunk_uid);
+        CREATE INDEX IF NOT EXISTS idx_chunks_supersedes ON chunks(supersedes) WHERE supersedes != '';
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
             text_norm,
             heading,
@@ -1039,22 +1040,12 @@ def _apply_supersedes(
     ).fetchall()
     if not srcs:
         return 0
-    comps = sorted({str(r["compartment"]) for r in srcs} | set(COMPARTMENTS_PUBLIC))
-    ph = ",".join("?" for _ in comps)
-    all_cands = conn.execute(
-        f"SELECT id, chunk_uid, path, compartment, heading, line_start, doc_date, validity, text_norm, supersedes "
-        f"FROM chunks WHERE compartment IN ({ph})",
-        comps,
-    ).fetchall()
-    by_comp: dict[str, list[sqlite3.Row]] = {}
-    public_pool: list[sqlite3.Row] = []
-    for cand in all_cands:
-        c_comp = str(cand["compartment"])
-        by_comp.setdefault(c_comp, []).append(cand)
-        if c_comp in COMPARTMENTS_PUBLIC:
-            public_pool.append(cand)
 
-    to_mark: set[int] = set()
+    parsed_srcs: list[tuple[sqlite3.Row, str, bool, int, list[str]]] = []
+    wanted_uids: set[str] = set()
+    wanted_ids: set[int] = set()
+    fuzzy_comps: set[str] = set()
+
     for src in srcs:
         sup_raw = str(src["supersedes"] or "").strip()
         if not sup_raw:
@@ -1063,42 +1054,92 @@ def _apply_supersedes(
         is_auto_consol = str(src["source"] or "") == "consolidator"
         eff_strict = bool(strict_uid_only or is_auto_consol)
         if max_affected is not None:
-            eff_max: int | None = max_affected
+            eff_max = max_affected
         elif is_auto_consol:
             eff_max = _SUPERSEDES_MAX_CONSOLIDATOR
         else:
             eff_max = _SUPERSEDES_MAX_DEFAULT
-
         if eff_strict and src_comp not in COMPARTMENTS_PUBLIC:
             continue
-
-        # Classify every comma-separated token on its own: a mixed list such as
-        # "pub:<uid>, old policy note" used to be treated as one long fuzzy string
-        # (matching nothing), so the UID half was silently ignored.
         tokens = [p.strip() for p in sup_raw.split(",") if p.strip()] or [sup_raw]
+        for tok in tokens:
+            if eff_strict:
+                if _PUBLIC_UID_RE.match(tok):
+                    wanted_uids.add(tok)
+                elif m_sid := _STRICT_ID_RE.match(tok):
+                    wanted_ids.add(int(m_sid.group(1)))
+                continue
+            if _UID_REF_RE.match(tok):
+                wanted_uids.add(tok)
+            elif m_id := _LEGACY_ID_RE.match(tok):
+                wanted_ids.add(int(m_id.group(1)))
+            elif len(normalize_text(tok).strip()) >= 4:
+                fuzzy_comps.add(src_comp)
+        parsed_srcs.append((src, src_comp, eff_strict, eff_max, tokens))
 
-        pool = [c for c in by_comp.get(src_comp, [])]
+    if not parsed_srcs:
+        return 0
+
+    cand_cols = (
+        "id, chunk_uid, path, compartment, heading, line_start, doc_date, validity, text_norm, supersedes"
+    )
+    by_uid: dict[str, list[sqlite3.Row]] = {}
+    by_id: dict[int, sqlite3.Row] = {}
+    by_comp_fuzzy: dict[str, list[sqlite3.Row]] = {}
+
+    if wanted_uids:
+        u_sorted = sorted(wanted_uids)
+        for i in range(0, len(u_sorted), 400):
+            batch = u_sorted[i : i + 400]
+            u_ph = ",".join("?" for _ in batch)
+            for cand in conn.execute(
+                f"SELECT {cand_cols} FROM chunks WHERE chunk_uid IN ({u_ph})", batch
+            ).fetchall():
+                by_uid.setdefault(str(cand["chunk_uid"] or ""), []).append(cand)
+                by_id[int(cand["id"])] = cand
+
+    if wanted_ids:
+        missing_ids = [i for i in sorted(wanted_ids) if i not in by_id]
+        for i in range(0, len(missing_ids), 400):
+            batch = missing_ids[i : i + 400]
+            i_ph = ",".join("?" for _ in batch)
+            for cand in conn.execute(
+                f"SELECT {cand_cols} FROM chunks WHERE id IN ({i_ph})", batch
+            ).fetchall():
+                by_id[int(cand["id"])] = cand
+
+    if fuzzy_comps:
+        f_list = sorted(fuzzy_comps)
+        f_ph = ",".join("?" for _ in f_list)
+        for cand in conn.execute(
+            f"SELECT {cand_cols} FROM chunks WHERE compartment IN ({f_ph})", f_list
+        ).fetchall():
+            by_comp_fuzzy.setdefault(str(cand["compartment"]), []).append(cand)
+
+    to_mark: set[int] = set()
+    for src, src_comp, eff_strict, eff_max, tokens in parsed_srcs:
         explicit_matches: set[int] = set()
         fuzzy_matches: set[int] = set()
         for tok in tokens:
             if eff_strict:
                 if _PUBLIC_UID_RE.match(tok):
-                    for cand in public_pool:
+                    for cand in by_uid.get(tok, []):
                         if (
-                            str(cand["chunk_uid"] or "") == tok
+                            str(cand["compartment"]) in COMPARTMENTS_PUBLIC
                             and str(cand["validity"] or "") != "superseded"
                             and _is_valid_uid_target(cand, src)
                         ):
                             explicit_matches.add(int(cand["id"]))
                 elif m_sid := _STRICT_ID_RE.match(tok):
                     target_id = int(m_sid.group(1))
-                    for cand in pool:
-                        if (
-                            int(cand["id"]) == target_id
-                            and str(cand["validity"] or "") != "superseded"
-                            and _is_strictly_older(cand, src)
-                        ):
-                            explicit_matches.add(target_id)
+                    cand = by_id.get(target_id)
+                    if (
+                        cand is not None
+                        and str(cand["compartment"]) == src_comp
+                        and str(cand["validity"] or "") != "superseded"
+                        and _is_strictly_older(cand, src)
+                    ):
+                        explicit_matches.add(target_id)
                 else:
                     sys.stderr.write(
                         f"[mnemosine] Rejected non-strict supersedes token {tok!r} on chunk id={src['id']}.\n"
@@ -1106,9 +1147,9 @@ def _apply_supersedes(
                 continue
 
             if _UID_REF_RE.match(tok):
-                for cand in pool:
+                for cand in by_uid.get(tok, []):
                     if (
-                        str(cand["chunk_uid"] or "") == tok
+                        str(cand["compartment"]) == src_comp
                         and str(cand["validity"] or "") != "superseded"
                         and _is_valid_uid_target(cand, src)
                     ):
@@ -1117,18 +1158,19 @@ def _apply_supersedes(
             m_id = _LEGACY_ID_RE.match(tok)
             if m_id:
                 target_id = int(m_id.group(1))
-                for cand in pool:
-                    if (
-                        int(cand["id"]) == target_id
-                        and str(cand["validity"] or "") != "superseded"
-                        and _is_strictly_older(cand, src)
-                    ):
-                        explicit_matches.add(target_id)
+                cand = by_id.get(target_id)
+                if (
+                    cand is not None
+                    and str(cand["compartment"]) == src_comp
+                    and str(cand["validity"] or "") != "superseded"
+                    and _is_strictly_older(cand, src)
+                ):
+                    explicit_matches.add(target_id)
                 continue
             sup_norm = normalize_text(tok).strip()
             if len(sup_norm) < 4:
                 continue
-            for cand in pool:
+            for cand in by_comp_fuzzy.get(src_comp, []):
                 if str(cand["validity"] or "") == "superseded" or not _is_strictly_older(cand, src):
                     continue
                 head_norm = normalize_text(str(cand["heading"] or ""))
@@ -1639,64 +1681,80 @@ def _search_conn(
     allowed_db: list[str],
     tokens: list[str],
     q_vec: list[float] | None,
+    preview_only: bool = False,
 ) -> list[dict]:
     if not allowed_db:
         return []
     placeholders = ",".join("?" for _ in allowed_db)
+    text_col = "substr(text, 1, 240) AS text" if preview_only else "text"
+    text_col_c = "substr(c.text, 1, 240) AS text" if preview_only else "c.text"
+    emb_col = ", embedding" if q_vec is not None else ""
+    sel_cols = (
+        "id, chunk_uid, path, compartment, heading, line_start, line_end, doc_date, "
+        f"validity, scope, access_count, last_accessed, utility, supersedes, {text_col}, text_norm{emb_col}"
+    )
+    sel_cols_c = (
+        "c.id, c.chunk_uid, c.path, c.compartment, c.heading, c.line_start, c.line_end, c.doc_date, "
+        f"c.validity, c.scope, c.access_count, c.last_accessed, c.utility, c.supersedes, {text_col_c}, c.text_norm"
+    )
     bm25_scores: dict[int, float] = {}
-    if tokens:
+    used_like_fallback = False
+    rows: list[sqlite3.Row] = []
+
+    if q_vec is not None:
+        if tokens:
+            fts_expr = _fts_expr(tokens)
+            try:
+                sql_fts = f"""
+                    SELECT c.id, bm25(chunks_fts) AS bscore
+                    FROM chunks_fts
+                    JOIN chunks c ON chunks_fts.rowid = c.id
+                    WHERE chunks_fts MATCH ? AND c.compartment IN ({placeholders})
+                    ORDER BY bscore ASC
+                    LIMIT 60
+                """
+                for r in conn.execute(sql_fts, [fts_expr, *allowed_db]).fetchall():
+                    bm25_scores[r["id"]] = max(0.0, -float(r["bscore"]))
+            except sqlite3.OperationalError as e:
+                sys.stderr.write(f"[mnemosine] FTS warning: {e}\n")
+        rows = conn.execute(
+            f"SELECT {sel_cols} FROM chunks WHERE compartment IN ({placeholders})",
+            allowed_db,
+        ).fetchall()
+    elif tokens:
         fts_expr = _fts_expr(tokens)
         try:
             sql_fts = f"""
-                SELECT c.id, bm25(chunks_fts) AS bscore
+                SELECT {sel_cols_c}, bm25(chunks_fts) AS bscore
                 FROM chunks_fts
                 JOIN chunks c ON chunks_fts.rowid = c.id
                 WHERE chunks_fts MATCH ? AND c.compartment IN ({placeholders})
                 ORDER BY bscore ASC
                 LIMIT 60
             """
-            for r in conn.execute(sql_fts, [fts_expr, *allowed_db]).fetchall():
+            rows = conn.execute(sql_fts, [fts_expr, *allowed_db]).fetchall()
+            for r in rows:
                 bm25_scores[r["id"]] = max(0.0, -float(r["bscore"]))
         except sqlite3.OperationalError as e:
             sys.stderr.write(f"[mnemosine] FTS warning: {e}\n")
+        if not rows:
+            used_like_fallback = True
+            like_tokens = tokens[:6]
+            like_clauses = " OR ".join(
+                "(LOWER(heading) LIKE ? OR LOWER(path) LIKE ? OR text_norm LIKE ?)" for _ in like_tokens
+            )
+            like_args = []
+            for t in like_tokens:
+                pat = f"%{t}%"
+                like_args.extend([pat, pat, pat])
+            rows = conn.execute(
+                f"SELECT {sel_cols} FROM chunks WHERE compartment IN ({placeholders}) AND ({like_clauses}) LIMIT 30",
+                [*allowed_db, *like_args],
+            ).fetchall()
 
     max_bm25 = max(bm25_scores.values()) if bm25_scores else 1.0
     if max_bm25 <= 1e-9:
         max_bm25 = 1.0
-
-    sel_cols = (
-        "id, chunk_uid, path, compartment, heading, line_start, line_end, doc_date, "
-        "validity, scope, access_count, last_accessed, utility, supersedes, text, embedding"
-    )
-    used_like_fallback = False
-    if q_vec is not None:
-        rows = conn.execute(
-            f"SELECT {sel_cols} FROM chunks WHERE compartment IN ({placeholders})",
-            allowed_db,
-        ).fetchall()
-    elif bm25_scores:
-        id_list = list(bm25_scores.keys())
-        id_ph = ",".join("?" for _ in id_list)
-        rows = conn.execute(
-            f"SELECT {sel_cols} FROM chunks WHERE id IN ({id_ph}) AND compartment IN ({placeholders})",
-            [*id_list, *allowed_db],
-        ).fetchall()
-    elif tokens:
-        used_like_fallback = True
-        like_tokens = tokens[:6]
-        like_clauses = " OR ".join(
-            "(LOWER(heading) LIKE ? OR LOWER(path) LIKE ? OR text_norm LIKE ?)" for _ in like_tokens
-        )
-        like_args = []
-        for t in like_tokens:
-            pat = f"%{t}%"
-            like_args.extend([pat, pat, pat])
-        rows = conn.execute(
-            f"SELECT {sel_cols} FROM chunks WHERE compartment IN ({placeholders}) AND ({like_clauses}) LIMIT 30",
-            [*allowed_db, *like_args],
-        ).fetchall()
-    else:
-        rows = []
 
     results = []
     tok_set = set(tokens)
@@ -1711,12 +1769,13 @@ def _search_conn(
         bm_rel = (raw_bm / max_bm25) if raw_bm > 0.0 else 0.0
         bm_sat = (raw_bm / (raw_bm + 1.5)) if raw_bm > 0.0 else 0.0
         bm_norm = (0.55 * bm_rel + 0.45 * bm_sat) if raw_bm > 0.0 else 0.0
+        emb_blob = r["embedding"] if q_vec is not None else None
         sem = 0.0
-        if q_vec is not None and r["embedding"] is not None:
-            sem = max(0.0, _cosine_dot(q_vec, r["embedding"]))
+        if q_vec is not None and emb_blob is not None:
+            sem = max(0.0, _cosine_dot(q_vec, emb_blob))
 
         head_norm = normalize_text(r["heading"] + " " + r["path"])
-        body_norm = normalize_text(r["text"])
+        body_norm = str(r["text_norm"] or "") or normalize_text(r["text"])
         haystack = f"{head_norm} {body_norm}"
         header_hits = sum(1 for t in tok_set if t in head_norm)
         matched_tokens = sum(1 for pat in tok_patterns if pat.search(haystack)) if tok_patterns else 0
@@ -1730,7 +1789,7 @@ def _search_conn(
         cov_factor = 0.40 + 0.60 * cov
         header_boost = min(0.15, 0.04 * header_hits)
 
-        if q_vec is not None and r["embedding"] is not None:
+        if q_vec is not None and emb_blob is not None:
             score = 0.55 * sem + 0.35 * bm_norm + header_boost
         else:
             score = (0.85 * bm_norm + header_boost) * cov_factor
@@ -1809,7 +1868,14 @@ def _sync_dirty_files_if_needed(
     if not db_path.exists() or not mem_dir.exists():
         return {"synced": 0, "removed": 0}
 
-    eff_cd = DIRTY_CHECK_COOLDOWN_SEC if cooldown_sec is None else float(cooldown_sec)
+    if cooldown_sec is None:
+        raw_cd = cfg.get("dirty_check_cooldown_sec", DIRTY_CHECK_COOLDOWN_SEC)
+        try:
+            eff_cd = max(0.0, float(raw_cd))
+        except (TypeError, ValueError):
+            eff_cd = DIRTY_CHECK_COOLDOWN_SEC
+    else:
+        eff_cd = max(0.0, float(cooldown_sec))
     cache_key = (str(db_path.resolve()), bool(is_personal))
     now_mono = time.monotonic()
     last_check = _DIRTY_CHECK_CACHE.get(cache_key)
@@ -1923,10 +1989,10 @@ def _record_usage(items: list[dict], db_path: Path, personal_db_path: Path) -> N
         if not id_list or not target_db.exists():
             continue
         try:
-            # verify=False: usage accounting runs on every retrieval, and a full
-            # quick_check per call dominates latency on large stores.
-            conn = connect_db(target_db, verify=False)
+            conn = sqlite3.connect(str(target_db), timeout=5.0, isolation_level=None)
             try:
+                conn.execute("PRAGMA busy_timeout=5000;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
                 ph = ",".join("?" for _ in id_list)
                 with write_tx(conn):
                     conn.execute(
@@ -1960,6 +2026,7 @@ def search(
     cfg: dict | None = None,
     db_path: Path | None = None,
     personal_db_path: Path | None = None,
+    _preview_only: bool = False,
 ) -> list[dict]:
     cfg = cfg or load_config()
     if include_personal and not bool(cfg.get("allow_personal_read", False)):
@@ -2007,7 +2074,7 @@ def search(
             try:
                 conn_pub = connect_db_readonly(target_db)
                 try:
-                    results.extend(_search_conn(conn_pub, pub_allowed, tokens, q_vec))
+                    results.extend(_search_conn(conn_pub, pub_allowed, tokens, q_vec, preview_only=_preview_only))
                 finally:
                     conn_pub.close()
                 break
@@ -2021,7 +2088,7 @@ def search(
             try:
                 conn_priv = connect_db_readonly(target_priv_db)
                 try:
-                    results.extend(_search_conn(conn_priv, ["personal"], tokens, q_vec))
+                    results.extend(_search_conn(conn_priv, ["personal"], tokens, q_vec, preview_only=_preview_only))
                 finally:
                     conn_priv.close()
                 break
@@ -2120,6 +2187,7 @@ def search_index(
         cfg=cfg,
         db_path=db_path,
         personal_db_path=personal_db_path,
+        _preview_only=True,
     )
     index_items = []
     for r in raw:
