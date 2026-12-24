@@ -28,7 +28,7 @@ SRC_DIR = Path(__file__).resolve().parents[1]
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from mnemosine import engine
+from mnemosine import __version__, engine
 from mnemosine.config import load_config
 from mnemosine.security import (
     ALLOWED_EPISODE_STATES,
@@ -395,6 +395,8 @@ def handle_request(
     req_id = req.get("id")
     params = req.get("params", {}) or {}
 
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "initialize":
         reset_session_cache()
         return {
@@ -403,7 +405,7 @@ def handle_request(
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "project-mnemosine", "version": "0.4.0"},
+                "serverInfo": {"name": "project-mnemosine", "version": __version__},
             },
         }
     if method.startswith("notifications/"):

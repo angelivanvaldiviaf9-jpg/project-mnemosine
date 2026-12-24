@@ -13,6 +13,7 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import mnemosine
 from mnemosine import engine, mcp_server
 from mnemosine.config import load_config
 
@@ -89,7 +90,7 @@ class TestV04Phase4Telemetry(unittest.TestCase):
             with patch.dict(os.environ, env_patch):
                 os.environ.pop("MNEMOSINE_NO_TELEMETRY", None)
                 init_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, cfg=cfg)
-                self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.4.0")
+                self.assertEqual(init_resp["result"]["serverInfo"]["version"], mnemosine.__version__)
 
                 # Miss -> zero_hit=True
                 mcp_server.handle_request(

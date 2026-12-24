@@ -6,6 +6,31 @@ from pathlib import Path
 import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+VALIDATOR_PROFILES = ("none", "minimal", "academic")
+
+DEFAULT_CONFIG: dict = {
+    "workspace_root": ".",
+    "memory_dir": ".mnemosine/memory",
+    "db_path": ".mnemosine/mnemosine.db",
+    "personal_db_path": ".mnemosine/mnemosine_personal.db",
+    "tasks_path": "tasks.md",
+    "validator_profile": "academic",
+    "use_embeddings": False,
+    "allow_personal_read": False,
+    "allow_personal_write": False,
+    "ollama_url": "http://127.0.0.1:11434",
+    "embed_model": "nomic-embed-text:latest",
+    "consolidator_model": "qwen2.5:7b",
+    "retrieval_log_path": "",
+    "sqlite_synchronous": "FULL",
+    "consolidation_queue_threshold": 8,
+    "compartments": {
+        "style": ["style/"],
+        "academic": ["academic/"],
+        "personal": ["personal/"],
+        "technical": ["technical/"],
+    },
+}
 
 
 def _resolve_path(base: Path, value: str) -> Path:
@@ -13,16 +38,40 @@ def _resolve_path(base: Path, value: str) -> Path:
     return p if p.is_absolute() else (base / p).resolve()
 
 
+def _parse_bool(val: object, default: bool = False, name: str = "value") -> bool:
+    if val is None:
+        return bool(default)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", ""):
+            return False
+    sys.stderr.write(f"[mnemosine] Invalid boolean value for {name}: {val!r}; using default {bool(default)}.\n")
+    return bool(default)
+
+
 def _env_bool(name: str, default: bool) -> bool:
     if name not in os.environ:
         return bool(default)
-    val = os.environ[name].strip().lower()
-    if val in ("1", "true", "yes", "on"):
-        return True
-    if val in ("0", "false", "no", "off", ""):
-        return False
-    sys.stderr.write(f"[mnemosine] Invalid boolean value for {name}: {val!r}; using default {bool(default)}.\n")
-    return bool(default)
+    return _parse_bool(os.environ[name], default=default, name=name)
+
+
+def _parse_validator_profile(val: object, default: str = "academic") -> str:
+    if val is None:
+        return default
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in VALIDATOR_PROFILES:
+            return low
+    sys.stderr.write(
+        f"[mnemosine] Invalid validator_profile {val!r}; expected one of {VALIDATOR_PROFILES}, using {default!r}.\n"
+    )
+    return default
 
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -41,27 +90,40 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
 
 
 def load_config(config_path: str | Path | None = None) -> dict:
-    """Loads MNEMOSINE_CONFIG, ./mnemosine.config.json, or ./mnemosine.config.example.json."""
+    """Loads config from arg, MNEMOSINE_CONFIG, cwd, repo root, or embedded DEFAULT_CONFIG."""
     chosen: Path | None = None
     if config_path is not None:
         chosen = Path(config_path).resolve()
     elif os.environ.get("MNEMOSINE_CONFIG"):
         chosen = Path(os.environ["MNEMOSINE_CONFIG"]).resolve()
-    elif (REPO_ROOT / "mnemosine.config.json").exists():
-        chosen = (REPO_ROOT / "mnemosine.config.json").resolve()
     else:
-        chosen = (REPO_ROOT / "mnemosine.config.example.json").resolve()
+        cwd = Path.cwd().resolve()
+        for cand in (
+            cwd / "mnemosine.config.json",
+            cwd / ".mnemosine" / "mnemosine.config.json",
+            REPO_ROOT / "mnemosine.config.json",
+            REPO_ROOT / "mnemosine.config.example.json",
+        ):
+            if cand.exists():
+                chosen = cand.resolve()
+                break
 
-    raw = json.loads(chosen.read_text(encoding="utf-8-sig"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"Configuration root must be a JSON object: {chosen.name}")
+    if chosen is not None:
+        raw = json.loads(chosen.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Configuration root must be a JSON object: {chosen.name}")
+        base_dir = chosen.parent
+    else:
+        raw = dict(DEFAULT_CONFIG)
+        base_dir = Path.cwd().resolve()
+
     ws_raw = raw.get("workspace_root", ".")
     ws_base = Path(ws_raw)
     if not ws_base.is_absolute():
-        ws_base = (chosen.parent / ws_base).resolve()
+        ws_base = (base_dir / ws_base).resolve()
 
-    memory_dir = _resolve_path(ws_base, raw.get("memory_dir", "examples/memory"))
-    db_path = _resolve_path(ws_base, raw.get("db_path", "examples/mnemosine.db"))
+    memory_dir = _resolve_path(ws_base, raw.get("memory_dir", ".mnemosine/memory"))
+    db_path = _resolve_path(ws_base, raw.get("db_path", ".mnemosine/mnemosine.db"))
     default_priv_db = db_path.with_name(f"{db_path.stem}_personal{db_path.suffix}")
     personal_db_path = (
         _resolve_path(ws_base, raw["personal_db_path"])
@@ -79,6 +141,27 @@ def load_config(config_path: str | Path | None = None) -> dict:
         else:
             inbox_by_compartment[comp] = (memory_dir / comp / "inbox.md").resolve()
 
+    antibodies_path = (
+        _resolve_path(ws_base, raw["antibodies_path"])
+        if raw.get("antibodies_path")
+        else (memory_dir / "technical" / "antibodies.md").resolve()
+    )
+    dpo_dataset_path = (
+        _resolve_path(ws_base, raw["dpo_dataset_path"])
+        if raw.get("dpo_dataset_path")
+        else (memory_dir / "technical" / "dpo_dataset.jsonl").resolve()
+    )
+    episodes_path = (
+        _resolve_path(ws_base, raw["episodes_path"])
+        if raw.get("episodes_path")
+        else (memory_dir / "technical" / "episodes.md").resolve()
+    )
+    tasks_path = (
+        _resolve_path(ws_base, raw["tasks_path"])
+        if raw.get("tasks_path")
+        else (ws_base / "tasks.md").resolve()
+    )
+
     raw_thr = raw.get("consolidation_queue_threshold", 8)
     try:
         queue_thr_default = 8 if raw_thr is None else int(raw_thr)
@@ -88,6 +171,8 @@ def load_config(config_path: str | Path | None = None) -> dict:
         )
         queue_thr_default = 8
 
+    val_prof_raw = os.environ.get("MNEMOSINE_VALIDATOR_PROFILE", raw.get("validator_profile", "academic"))
+
     return {
         "config_file": chosen,
         "workspace_root": ws_base,
@@ -96,13 +181,23 @@ def load_config(config_path: str | Path | None = None) -> dict:
         "personal_db_path": personal_db_path,
         "inbox_path": inbox_by_compartment["technical"],
         "inbox_by_compartment": inbox_by_compartment,
-        "antibodies_path": _resolve_path(ws_base, raw.get("antibodies_path", "examples/memory/technical/antibodies.md")),
-        "dpo_dataset_path": _resolve_path(ws_base, raw.get("dpo_dataset_path", "examples/memory/technical/dpo_dataset.jsonl")),
-        "episodes_path": _resolve_path(ws_base, raw.get("episodes_path", "examples/memory/technical/episodes.md")),
-        "tasks_path": _resolve_path(ws_base, raw.get("tasks_path", "examples/tasks.md")),
-        "use_embeddings": _env_bool("MNEMOSINE_USE_EMBEDDINGS", bool(raw.get("use_embeddings", False))),
-        "allow_personal_read": _env_bool("MNEMOSINE_ALLOW_PERSONAL_READ", bool(raw.get("allow_personal_read", False))),
-        "allow_personal_write": _env_bool("MNEMOSINE_ALLOW_PERSONAL_WRITE", bool(raw.get("allow_personal_write", False))),
+        "antibodies_path": antibodies_path,
+        "dpo_dataset_path": dpo_dataset_path,
+        "episodes_path": episodes_path,
+        "tasks_path": tasks_path,
+        "validator_profile": _parse_validator_profile(val_prof_raw, default="academic"),
+        "use_embeddings": _env_bool(
+            "MNEMOSINE_USE_EMBEDDINGS",
+            _parse_bool(raw.get("use_embeddings"), default=False, name="use_embeddings"),
+        ),
+        "allow_personal_read": _env_bool(
+            "MNEMOSINE_ALLOW_PERSONAL_READ",
+            _parse_bool(raw.get("allow_personal_read"), default=False, name="allow_personal_read"),
+        ),
+        "allow_personal_write": _env_bool(
+            "MNEMOSINE_ALLOW_PERSONAL_WRITE",
+            _parse_bool(raw.get("allow_personal_write"), default=False, name="allow_personal_write"),
+        ),
         "ollama_url": str(raw.get("ollama_url", "http://127.0.0.1:11434")).rstrip("/"),
         "embed_model": str(raw.get("embed_model", "nomic-embed-text:latest")),
         "consolidator_model": str(raw.get("consolidator_model", "qwen2.5:7b")),

@@ -3,17 +3,8 @@
   "memory_dir": "examples/memory",
   "db_path": "examples/mnemosine.db",
   "personal_db_path": "examples/mnemosine_personal.db",
-  "inbox_path": "examples/memory/technical/inbox.md",
-  "inbox_by_compartment": {
-    "style": "examples/memory/style/inbox.md",
-    "technical": "examples/memory/technical/inbox.md",
-    "academic": "examples/memory/academic/inbox.md",
-    "personal": "examples/memory/personal/inbox.md"
-  },
-  "antibodies_path": "examples/memory/technical/antibodies.md",
-  "dpo_dataset_path": "examples/memory/technical/dpo_dataset.jsonl",
-  "episodes_path": "examples/memory/technical/episodes.md",
   "tasks_path": "examples/tasks.md",
+  "validator_profile": "academic",
   "use_embeddings": false,
   "allow_personal_read": false,
   "allow_personal_write": false,

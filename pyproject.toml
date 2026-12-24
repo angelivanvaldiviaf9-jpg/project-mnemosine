@@ -4,12 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "project-mnemosine"
-version = "0.3.1"
+version = "0.4.1"
 description = "Hybrid compartmentalized persistent memory harness for AI coding agents (SQLite FTS5 + L1-L5)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 dependencies = []
+
+[project.scripts]
+mnemosine = "mnemosine.cli:main"
+mnemosine-mcp = "mnemosine.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

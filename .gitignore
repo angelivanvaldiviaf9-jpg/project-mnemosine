@@ -3,6 +3,9 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+*.db.corrupt.*
+*.db.empty.*
+examples/memory/personal/inbox.md
 .venv/
 venv/
 mnemosine.config.json
