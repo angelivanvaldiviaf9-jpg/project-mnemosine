@@ -90,7 +90,12 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
 
 
 def load_config(config_path: str | Path | None = None) -> dict:
-    """Loads config from arg, MNEMOSINE_CONFIG, cwd, repo root, or embedded DEFAULT_CONFIG."""
+    """Loads config from arg, MNEMOSINE_CONFIG, cwd, repo root, or embedded DEFAULT_CONFIG.
+
+    `mnemosine.config.example.json` is intentionally NOT part of the discovery
+    chain: it points at the demo `examples/` store, so picking it up silently
+    made a dev checkout index and write into the repository.
+    """
     chosen: Path | None = None
     if config_path is not None:
         chosen = Path(config_path).resolve()
@@ -102,7 +107,6 @@ def load_config(config_path: str | Path | None = None) -> dict:
             cwd / "mnemosine.config.json",
             cwd / ".mnemosine" / "mnemosine.config.json",
             REPO_ROOT / "mnemosine.config.json",
-            REPO_ROOT / "mnemosine.config.example.json",
         ):
             if cand.exists():
                 chosen = cand.resolve()

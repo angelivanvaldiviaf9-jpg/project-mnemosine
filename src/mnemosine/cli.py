@@ -180,10 +180,11 @@ def _cmd_doctor(argv: list[str]) -> int:
     cfg: dict | None = None
     try:
         cfg = load_config(args.config)
+        cfg_source = cfg.get("config_file") or "<embedded defaults>"
         add(
             "config_load",
             True,
-            f"memory_dir={cfg['memory_dir']} validator_profile={cfg['validator_profile']}",
+            f"source={cfg_source} memory_dir={cfg['memory_dir']} validator_profile={cfg['validator_profile']}",
             "",
         )
     except Exception as exc:
@@ -278,7 +279,47 @@ def _delegate(prog: str, fn, argv: list[str]) -> int:
         sys.argv = prev
 
 
+_PERSONAL_HINT = (
+    "personal access is opt-in: pass --allow-personal-read / --allow-personal-write "
+    "or set allow_personal_read / allow_personal_write in mnemosine.config.json."
+)
+
+
+def _report_cli_error(exc: BaseException) -> None:
+    """Renders expected failure modes as one-line diagnostics instead of tracebacks."""
+    if isinstance(exc, PermissionError):
+        sys.stderr.write(f"[mnemosine] {exc}\n[mnemosine] {_PERSONAL_HINT}\n")
+    elif isinstance(exc, json.JSONDecodeError):
+        sys.stderr.write(
+            f"[mnemosine] Invalid JSON in configuration file: {exc.msg} "
+            f"(line {exc.lineno}, column {exc.colno}).\n"
+            f"[mnemosine] Fix the file or run `mnemosine init --force` to regenerate it.\n"
+        )
+    elif isinstance(exc, ValueError):
+        sys.stderr.write(f"[mnemosine] {exc}\n")
+    elif isinstance(exc, sqlite3.Error):
+        sys.stderr.write(
+            f"[mnemosine] SQLite error: {exc}\n"
+            "[mnemosine] Run `mnemosine doctor` to check the store; corrupt databases are quarantined "
+            "and rebuilt automatically.\n"
+        )
+    elif isinstance(exc, OSError):
+        sys.stderr.write(f"[mnemosine] Filesystem error: {exc}\n")
+    else:
+        sys.stderr.write(f"[mnemosine] {exc}\n")
+
+
 def main(argv: list[str] | None = None) -> None:
+    try:
+        _main_impl(argv)
+    except SystemExit:
+        raise
+    except (PermissionError, json.JSONDecodeError, ValueError, RuntimeError, sqlite3.Error, OSError) as exc:
+        _report_cli_error(exc)
+        sys.exit(2)
+
+
+def _main_impl(argv: list[str] | None = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
         print(

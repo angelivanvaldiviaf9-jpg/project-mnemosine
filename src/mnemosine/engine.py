@@ -89,6 +89,12 @@ _LEGACY_ID_RE = re.compile(r"^(?:id:|chunk:|#)(\d+)$", re.I)
 DIRTY_CHECK_COOLDOWN_SEC = 1.5
 _DIRTY_CHECK_CACHE: dict[tuple[str, bool], float] = {}
 
+# Blast-radius caps for `supersedes` resolution. Any single memory line can retire
+# at most this many older chunks; without a cap a fuzzy free-text match can hide
+# dozens of valid chunks from default search with no audit trail.
+_SUPERSEDES_MAX_CONSOLIDATOR = 3
+_SUPERSEDES_MAX_DEFAULT = 8
+
 
 def reset_dirty_check_cache() -> None:
     """Clears in-memory dirty-check cooldown entries (used by tests)."""
@@ -185,6 +191,7 @@ def _init_db_schema(conn: sqlite3.Connection, sync_mode: str) -> None:
         ("created_at", "TEXT NOT NULL DEFAULT ''"),
         ("source", "TEXT NOT NULL DEFAULT 'file'"),
         ("text_norm", "TEXT NOT NULL DEFAULT ''"),
+        ("embedding", "BLOB"),
     )
     for col_name, col_def in migrations:
         if col_name not in cols:
@@ -273,6 +280,41 @@ def _init_db_schema(conn: sqlite3.Connection, sync_mode: str) -> None:
         conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION};")
 
 
+_CHUNKS_REQUIRED_COLS = frozenset(
+    {
+        "id", "chunk_uid", "path", "compartment", "heading", "line_start", "line_end",
+        "doc_date", "validity", "scope", "access_count", "last_accessed", "utility",
+        "supersedes", "created_at", "source", "text", "text_norm", "embedding",
+    }
+)
+_FILES_REQUIRED_COLS = frozenset({"path", "compartment", "sha256", "mtime", "mtime_ns", "size", "doc_date", "validity"})
+
+
+def _schema_is_current(conn: sqlite3.Connection) -> bool:
+    """Cheap check that lets hot paths skip the full DDL/migration script on every open."""
+    try:
+        if int(conn.execute("PRAGMA user_version;").fetchone()[0]) != _SCHEMA_VERSION:
+            return False
+        chunk_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(chunks);").fetchall()}
+        file_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(files);").fetchall()}
+        trig = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='chunks_au';"
+        ).fetchone()
+        if not trig or "chunks_fts" not in {
+            str(r["name"]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
+        }:
+            return False
+        if not _CHUNKS_REQUIRED_COLS.issubset(chunk_cols) or not _FILES_REQUIRED_COLS.issubset(file_cols):
+            return False
+        meta = {str(r["key"]): str(r["value"]) for r in conn.execute("SELECT key, value FROM meta;").fetchall()}
+        return (
+            meta.get("chunker_version") == _CHUNKER_VERSION
+            and meta.get("scrub_version") == _SCRUB_VERSION.decode("utf-8", errors="ignore").rstrip("\0")
+        )
+    except sqlite3.Error:
+        return False
+
+
 _CORRUPTION_MARKERS = (
     "not a database",
     "malformed",
@@ -289,7 +331,21 @@ def _is_corruption_error(exc: Exception) -> bool:
     return any(marker in msg for marker in _CORRUPTION_MARKERS)
 
 
-def connect_db(db_path: Path, *, synchronous: str = "FULL", timeout: float = 15.0) -> sqlite3.Connection:
+def connect_db(
+    db_path: Path,
+    *,
+    synchronous: str = "FULL",
+    timeout: float = 15.0,
+    verify: bool = True,
+) -> sqlite3.Connection:
+    """Opens (and migrates) a DB connection.
+
+    `verify=True` runs `PRAGMA quick_check(1)`, which scales with database size
+    (~48 ms on a 36 MB / 30k-chunk store). Hot paths that open a connection on
+    every call (usage counters, L5 utility bumps) pass `verify=False`: corruption
+    is still detected lazily by the schema statements below, which raise
+    `sqlite3.DatabaseError` and trigger the same quarantine+rebuild path.
+    """
     db_path = Path(db_path)
     if db_path.is_dir():
         return sqlite3.connect(str(db_path), timeout=timeout, isolation_level=None)
@@ -303,10 +359,14 @@ def connect_db(db_path: Path, *, synchronous: str = "FULL", timeout: float = 15.
         try:
             conn = sqlite3.connect(str(db_path), timeout=timeout, isolation_level=None)
             conn.row_factory = sqlite3.Row
-            check = conn.execute("PRAGMA quick_check(1);").fetchone()
-            if check is None or str(check[0]).lower() != "ok":
-                raise sqlite3.DatabaseError(f"quick_check failed: {check[0] if check else 'none'}")
-            _init_db_schema(conn, synchronous)
+            if verify:
+                check = conn.execute("PRAGMA quick_check(1);").fetchone()
+                if check is None or str(check[0]).lower() != "ok":
+                    raise sqlite3.DatabaseError(f"quick_check failed: {check[0] if check else 'none'}")
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(f"PRAGMA synchronous={_normalize_sync_mode(synchronous)};")
+            if not _schema_is_current(conn):
+                _init_db_schema(conn, synchronous)
             return conn
         except sqlite3.DatabaseError as exc:
             if conn is not None:
@@ -951,7 +1011,12 @@ def _apply_supersedes(
         src_comp = str(src["compartment"])
         is_auto_consol = str(src["source"] or "") == "consolidator"
         eff_strict = bool(strict_uid_only or is_auto_consol)
-        eff_max = max_affected if max_affected is not None else (3 if is_auto_consol else None)
+        if max_affected is not None:
+            eff_max: int | None = max_affected
+        elif is_auto_consol:
+            eff_max = _SUPERSEDES_MAX_CONSOLIDATOR
+        else:
+            eff_max = _SUPERSEDES_MAX_DEFAULT
 
         if eff_strict and src_comp not in COMPARTMENTS_PUBLIC:
             continue
@@ -1655,11 +1720,17 @@ def _sync_dirty_files_if_needed(
     is_personal: bool,
     cfg: dict,
     *,
-    use_embeddings: bool = False,
+    use_embeddings: bool | None = None,
     cooldown_sec: float | None = None,
     db_timeout: float = 15.0,
 ) -> dict:
-    """Lightweight mtime_ns+size dirty-check with cooldown and fail-soft read safety."""
+    """Lightweight mtime_ns+size dirty-check with cooldown and fail-soft read safety.
+
+    `use_embeddings=None` inherits `cfg["use_embeddings"]` so incremental reindex
+    uses the same index signature as a full reindex (otherwise changed files lose
+    their vectors until the next `index --force`).
+    """
+    use_embeddings = bool(cfg.get("use_embeddings", False)) if use_embeddings is None else use_embeddings
     if is_personal and not bool(cfg.get("allow_personal_read", False)):
         return {"synced": 0, "removed": 0}
     mem_dir = Path(cfg["memory_dir"])
@@ -1780,7 +1851,9 @@ def _record_usage(items: list[dict], db_path: Path, personal_db_path: Path) -> N
         if not id_list or not target_db.exists():
             continue
         try:
-            conn = connect_db(target_db)
+            # verify=False: usage accounting runs on every retrieval, and a full
+            # quick_check per call dominates latency on large stores.
+            conn = connect_db(target_db, verify=False)
             try:
                 ph = ",".join("?" for _ in id_list)
                 with write_tx(conn):
@@ -1790,7 +1863,7 @@ def _record_usage(items: list[dict], db_path: Path, personal_db_path: Path) -> N
                     )
             finally:
                 conn.close()
-        except sqlite3.OperationalError as e:
+        except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
             sys.stderr.write(f"[mnemosine] Usage tracking skipped (read-only/locked): {e}\n")
 
 
@@ -2097,17 +2170,26 @@ def get_details(
     include_personal: bool = False,
     max_tokens: int = 2000,
     dirty_cooldown: float | None = None,
+    use_embeddings: bool | None = None,
     cfg: dict | None = None,
     db_path: Path | None = None,
     personal_db_path: Path | None = None,
 ) -> list[dict]:
-    """Step 2 (Progressive Disclosure): fetches lossless full text for int or namespaced chunk IDs."""
+    """Step 2 (Progressive Disclosure): fetches lossless full text for int or namespaced chunk IDs.
+
+    Bare positive integers always resolve against the **public** DB, because both
+    partitions use independent AUTOINCREMENT ids and a bare integer must never
+    silently switch compartments. `personal` chunks are addressed with `priv:`
+    UIDs (fail-closed); a bare integer only falls back to the personal DB when no
+    public chunk holds that id and personal reads are explicitly enabled.
+    """
     cfg = cfg or load_config()
     allow_priv = bool(cfg.get("allow_personal_read", False))
     if include_personal and not allow_priv:
         raise PermissionError("Personal compartment read is disabled in configuration.")
     target_db = db_path or cfg["db_path"]
     target_priv_db = personal_db_path or cfg["personal_db_path"]
+    use_emb = bool(cfg.get("use_embeddings", False)) if use_embeddings is None else use_embeddings
 
     parsed_reqs: list[tuple[str, int | str]] = []
     seen_keys: set[tuple[str, int | str]] = set()
@@ -2115,7 +2197,9 @@ def get_details(
         if isinstance(raw_id, bool):
             continue
         if isinstance(raw_id, int) and raw_id > 0:
-            key = ("int_priv" if include_personal else "int_pub", raw_id)
+            # Ambiguous across partitions: public DB wins, personal only via `priv:` UIDs
+            # (or as an unambiguous fallback below).
+            key = ("int_pub", raw_id)
         elif isinstance(raw_id, str):
             m_u = _UID_REF_RE.match(raw_id.strip())
             if not m_u:
@@ -2136,7 +2220,6 @@ def get_details(
 
     pub_ints = [int(v) for k, v in parsed_reqs if k == "int_pub"]
     pub_uids = [str(v) for k, v in parsed_reqs if k == "uid_pub"]
-    priv_ints = [int(v) for k, v in parsed_reqs if k == "int_priv"]
     priv_uids = [str(v) for k, v in parsed_reqs if k == "uid_priv"]
 
     found_pub_int: dict[int, dict] = {}
@@ -2145,7 +2228,9 @@ def get_details(
     found_priv_uid: dict[str, dict] = {}
 
     if (pub_ints or pub_uids) and target_db.exists():
-        _sync_dirty_files_if_needed(target_db, False, cfg, cooldown_sec=dirty_cooldown)
+        _sync_dirty_files_if_needed(
+            target_db, False, cfg, use_embeddings=use_emb, cooldown_sec=dirty_cooldown
+        )
         for attempt in range(2):
             try:
                 conn_pub = connect_db_readonly(target_db)
@@ -2162,8 +2247,14 @@ def get_details(
                     continue
                 raise
 
+    # Unambiguous personal fallback: a bare integer that matches no public chunk.
+    priv_fallback_ints = [i for i in pub_ints if i not in found_pub_int]
+    priv_ints = list(priv_fallback_ints) if (include_personal and allow_priv) else []
+
     if (priv_ints or priv_uids) and target_priv_db.exists():
-        _sync_dirty_files_if_needed(target_priv_db, True, cfg, cooldown_sec=dirty_cooldown)
+        _sync_dirty_files_if_needed(
+            target_priv_db, True, cfg, use_embeddings=use_emb, cooldown_sec=dirty_cooldown
+        )
         for attempt in range(2):
             try:
                 conn_priv = connect_db_readonly(target_priv_db)
@@ -2184,12 +2275,17 @@ def get_details(
     char_budget = max(200, max_tokens) * 4
     used_chars = 0
     for kind, val in parsed_reqs:
+        item = None
         if kind == "int_pub":
             item = found_pub_int.get(int(val))
+            if item is None and int(val) in found_priv_int:
+                item = found_priv_int[int(val)]
+                sys.stderr.write(
+                    f"[mnemosine] Bare chunk id {val} resolved from the personal DB because the "
+                    "public DB has no such id; prefer `priv:` UIDs to avoid ambiguity.\n"
+                )
         elif kind == "uid_pub":
             item = found_pub_uid.get(str(val))
-        elif kind == "int_priv":
-            item = found_priv_int.get(int(val))
         else:
             item = found_priv_uid.get(str(val))
         if not item:
@@ -2508,7 +2604,8 @@ def record_l5_utility(
     target_db = db_path or cfg["db_path"]
     if not target_db.exists():
         raise FileNotFoundError(f"Public DB not found: {target_db}")
-    conn = connect_db(target_db, timeout=db_timeout)
+    # Hook-driven feedback calls this in a loop; skip the O(db) quick_check.
+    conn = connect_db(target_db, timeout=db_timeout, verify=False)
     try:
         with write_tx(conn):
             cur = conn.execute(
@@ -2931,14 +3028,24 @@ def _stats_single_db(db_path: Path) -> dict:
         return {"files": 0, "chunks": 0, "compartments": {}, "personal_chunks": 0}
     conn = connect_db_readonly(db_path)
     try:
-        by_comp = {}
+        by_comp: dict[str, dict] = {}
+        # Read-only connections never migrate, so tolerate pre-`embedding` schemas.
+        chunk_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
+        emb_expr = "embedding IS NOT NULL" if "embedding" in chunk_cols else "0"
         for row in conn.execute(
-            "SELECT compartment, COUNT(*) AS n_chunks, SUM(CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END) AS with_emb FROM chunks GROUP BY compartment"
+            "SELECT compartment, COUNT(*) AS n_chunks, "
+            f"SUM(CASE WHEN {emb_expr} THEN 1 ELSE 0 END) AS with_emb "
+            "FROM chunks GROUP BY compartment"
         ).fetchall():
             by_comp[row["compartment"]] = {"chunks": row["n_chunks"], "with_embedding": row["with_emb"]}
         total_files = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
         total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         personal_chunks = conn.execute("SELECT COUNT(*) FROM chunks WHERE compartment = 'personal'").fetchone()[0]
+    except sqlite3.DatabaseError as exc:
+        sys.stderr.write(
+            f"[mnemosine] Stats unavailable for {db_path.name} ({exc}); run `mnemosine index` to migrate.\n"
+        )
+        return {"files": 0, "chunks": 0, "compartments": {}, "personal_chunks": 0, "error": str(exc)}
     finally:
         conn.close()
     return {
@@ -3216,6 +3323,15 @@ def main() -> None:
     if getattr(args, "allow_personal_write", False):
         cfg["allow_personal_write"] = True
 
+    # Reject unknown compartment names instead of silently filtering them out
+    # (a typo used to produce an empty result set with exit code 0).
+    if getattr(args, "compartments", None):
+        invalid = [c for c in args.compartments if c not in COMPARTMENTS_ALL]
+        if invalid:
+            parser.error(f"unknown compartment(s) {invalid}; expected one of {list(COMPARTMENTS_ALL)}")
+    if args.cmd == "save" and args.compartment not in COMPARTMENTS_ALL:
+        parser.error(f"unknown compartment {args.compartment!r}; expected one of {list(COMPARTMENTS_ALL)}")
+
     if args.cmd == "index":
         print(
             json.dumps(
@@ -3238,9 +3354,11 @@ def main() -> None:
         )
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif not res:
+            print("[mnemosine] No matches. Run `mnemosine index` if the memory directory changed.")
         else:
             for i, r in enumerate(res, 1):
-                print(f"[{i}] (id={r['id']} | {r['compartment']} | score={r['score']} | {r['path']}:{r['lines']} | {r['scope']}) {r['heading']}")
+                print(f"[{i}] (id={r['id']} | uid={r['uid']} | {r['compartment']} | score={r['score']} | {r['path']}:{r['lines']} | {r['scope']}) {r['heading']}")
                 print(r["text"][:400] + ("..." if len(r["text"]) > 400 else ""))
                 print("-" * 60)
     elif args.cmd == "search-index":
