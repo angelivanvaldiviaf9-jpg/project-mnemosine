@@ -225,7 +225,13 @@ def suite_a_retrieval(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
     usage_times_ms = []
     with tempfile.TemporaryDirectory() as tmp_usage:
         u_db = Path(tmp_usage) / "pub_usage.db"
-        shutil.copy2(db_path, u_db)
+        src_conn = engine.connect_db_readonly(db_path)
+        dst_conn = sqlite3.connect(str(u_db))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
         for q, _ in cases[:3]:
             t0 = time.perf_counter()
             engine.search(

@@ -307,7 +307,10 @@ def _parse_line_range(lines_str: str) -> tuple[int, int] | None:
 
 
 def _clean_tsv_cell(val: object, limit: int) -> str:
-    return re.sub(r"[\t\r\n]+", " ", str(val or "")).strip()[:limit]
+    s = engine.strip_zero_width(str(val or ""))
+    s = engine._UNICODE_BREAKS_RE.sub(" ", s)
+    s = engine._CONTROL_CHARS_RE.sub("", s)
+    return re.sub(r"[\t\r\n]+", " ", s).strip()[:limit]
 
 
 def _format_results_tracked(items: list[dict], max_tokens: int | None = None) -> tuple[str, list[dict], int]:
@@ -317,11 +320,11 @@ def _format_results_tracked(items: list[dict], max_tokens: int | None = None) ->
     blocks = []
     fully_delivered: list[dict] = []
     stubs_delivered = 0
-    emitted_by_path: dict[str, list[tuple[int, int, list[str]]]] = {}
+    emitted_by_path: dict[tuple[str, str, str], list[tuple[int, int, list[str]]]] = {}
     used = 0
     for i, r in enumerate(items, 1):
         is_stub = bool(r.get("_already_delivered"))
-        pending_span: tuple[str, int, int, list[str]] | None = None
+        pending_span: tuple[tuple[str, str, str], int, int, list[str]] | None = None
         if is_stub:
             uid_s = str(r.get("uid") or "").strip()
             if uid_s:
@@ -330,6 +333,7 @@ def _format_results_tracked(items: list[dict], max_tokens: int | None = None) ->
                 block = f'[{i}] id={r["id"]} already delivered; call get_details([{r["id"]}])'
         else:
             path_key = str(r.get("path") or "")
+            span_key = (path_key, str(r.get("validity") or ""), str(r.get("compartment") or ""))
             disp_lines = str(r.get("lines") or "")
             disp_text = str(r.get("text") or "")
             orig_rng = _parse_line_range(disp_lines)
@@ -337,7 +341,7 @@ def _format_results_tracked(items: list[dict], max_tokens: int | None = None) ->
             if orig_rng is not None:
                 a, b = orig_rng
                 if len(orig_lines) == (b - a + 1):
-                    for prev_a, prev_b, prev_lines in emitted_by_path.get(path_key, []):
+                    for prev_a, prev_b, prev_lines in emitted_by_path.get(span_key, []):
                         if prev_a <= a <= prev_b < b:
                             ov = prev_b - a + 1
                             if (
@@ -349,7 +353,7 @@ def _format_results_tracked(items: list[dict], max_tokens: int | None = None) ->
                                 disp_text = "\n".join(orig_lines[ov:])
                                 disp_lines = f"{a + ov}-{b}"
                                 break
-                    pending_span = (path_key, a, b, orig_lines)
+                    pending_span = (span_key, a, b, orig_lines)
             staging = " | STAGING" if ("inbox" in path_key.lower() or r["validity"] == "pending") else ""
             uid_part = f" {r['uid']}" if r.get("uid") else ""
             block = (
@@ -386,22 +390,33 @@ def _format_results(items: list[dict], max_tokens: int | None = None) -> str:
     return text
 
 
-def _strip_preview_heading(heading: str, preview: str) -> str:
-    prev = re.sub(r"[\t\r\n]+", " ", str(preview or "")).strip()
-    head = (heading or "").strip()
+def _strip_preview_heading(heading: str, preview: str, shown_head: str) -> str:
+    prev = _clean_tsv_cell(preview, 200)
+    head = _clean_tsv_cell(heading, 120)
     if not prev or not head:
         return prev
     leaf = head.rsplit(" > ", 1)[-1].strip()
-    if not leaf:
+    if not leaf or leaf.casefold() not in shown_head.casefold():
         return prev
     m = re.match(r"^#{1,6}\s+", prev)
-    if m:
-        rest = prev[m.end() :]
-        if rest.casefold().startswith(leaf.casefold()):
-            tail = rest[len(leaf) :].lstrip(" :-|")
-            if tail:
-                return tail
-    return prev
+    if not m:
+        return prev
+    rest = prev[m.end() :]
+    leaf_cf = leaf.casefold()
+    acc = ""
+    cut = 0
+    for ch in rest:
+        acc += ch.casefold()
+        cut += 1
+        if len(acc) >= len(leaf_cf):
+            break
+    if acc != leaf_cf:
+        return prev
+    after = rest[cut:]
+    if not after or after[0] not in " :-|":
+        return prev
+    tail = after.lstrip(" :-|")
+    return tail if tail else prev
 
 
 def _format_index(items: list[dict]) -> str:
@@ -411,7 +426,7 @@ def _format_index(items: list[dict]) -> str:
     for r in items:
         fname = _clean_tsv_cell(Path(r["path"]).name, 80)
         head = _clean_tsv_cell(r["heading"], 42)
-        prev = _strip_preview_heading(r["heading"], r["preview"])[:52]
+        prev = _strip_preview_heading(r["heading"], r["preview"], head)[:52]
         uid_s = _clean_tsv_cell(r.get("uid", ""), 40)
         comp_s = _clean_tsv_cell(r["compartment"], 24)
         scope_s = _clean_tsv_cell(r["scope"], 24)

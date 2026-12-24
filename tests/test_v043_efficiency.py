@@ -307,6 +307,76 @@ class TestV043Efficiency(unittest.TestCase):
                 conn2.close()
             self.assertEqual(sup_noise, 0)
 
+    def test_audit_regressions_m1_to_m5(self) -> None:
+        # M3: Unicode line breaks and zero-width chars cannot split TSV rows
+        dirty = mcp_server._clean_tsv_cell("a\u2028b\x0bc\x0cd\u200be\x00f", 40)
+        self.assertEqual(len(dirty.splitlines()), 1)
+        self.assertNotIn("\u200b", dirty)
+        self.assertNotIn("\x00", dirty)
+
+        # M4: boundary check, casefold expansion (ss/beta), and truncated 59-char heading safety
+        self.assertEqual(
+            mcp_server._strip_preview_heading("API", "# APIv2 Migration Guide", "API"),
+            "# APIv2 Migration Guide",
+        )
+        self.assertEqual(
+            mcp_server._strip_preview_heading("SSeta", "# ßeta body", "SSeta"),
+            "body",
+        )
+        long_h = "A" * 40 + "_IMPORTANT_SUFFIX"
+        self.assertEqual(
+            mcp_server._strip_preview_heading(long_h, f"# {long_h} body text", long_h[:42]),
+            f"# {long_h} body text",
+        )
+
+        # M1, M2, M5 on SQLite DB
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            long_body = ("filler " * 80) + "BEYOND_240_NEEDLE_999"
+            (cfg["memory_dir"] / "technical" / "m5.md").write_text(
+                f"# M5 Head M5_HEAD_111\n{long_body}\n", encoding="utf-8"
+            )
+            engine.index_all(cfg=cfg, force=True, use_embeddings=False)
+
+            # M1: Dropping idx_chunks_supersedes on a user_version=3 DB must trigger recreation
+            conn = engine.connect_db(cfg["db_path"])
+            try:
+                conn.execute("DROP INDEX idx_chunks_supersedes")
+                self.assertFalse(engine._schema_is_current(conn))
+            finally:
+                conn.close()
+            reopened = engine.connect_db(cfg["db_path"], verify=False)
+            try:
+                self.assertTrue(engine._schema_is_current(reopened))
+                self.assertIsNotNone(
+                    reopened.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_chunks_supersedes'"
+                    ).fetchone()
+                )
+                # M5: blank text_norm row with token past char 240 must match identically in search_index
+                reopened.execute("UPDATE chunks SET text_norm = '' WHERE path LIKE '%m5.md'")
+                reopened.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+            finally:
+                reopened.close()
+
+            h_full = engine.search("M5_HEAD_111 BEYOND_240_NEEDLE_999", cfg=cfg, record_usage=False)
+            h_idx = engine.search_index("M5_HEAD_111 BEYOND_240_NEEDLE_999", cfg=cfg)
+            self.assertEqual([x["score"] for x in h_full], [x["score"] for x in h_idx])
+
+            # M2: non-WAL DB stays at synchronous=FULL in _record_usage
+            non_wal = Path(td) / "rollback.db"
+            c_nw = sqlite3.connect(str(non_wal))
+            c_nw.execute("CREATE TABLE chunks (id INTEGER PRIMARY KEY, access_count INTEGER, last_accessed TEXT)")
+            c_nw.execute("INSERT INTO chunks VALUES (1, 0, '')")
+            c_nw.commit()
+            c_nw.close()
+            engine._record_usage([{"id": 1, "compartment": "technical"}], non_wal, Path(td) / "missing.db")
+            c_chk = sqlite3.connect(str(non_wal))
+            try:
+                self.assertEqual(c_chk.execute("SELECT access_count FROM chunks WHERE id=1").fetchone()[0], 1)
+            finally:
+                c_chk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -342,6 +342,10 @@ def _schema_is_current(conn: sqlite3.Connection) -> bool:
             str(r["name"]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
         }:
             return False
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_chunks_supersedes';"
+        ).fetchone():
+            return False
         if not _CHUNKS_REQUIRED_COLS.issubset(chunk_cols) or not _FILES_REQUIRED_COLS.issubset(file_cols):
             return False
         meta = {str(r["key"]): str(r["value"]) for r in conn.execute("SELECT key, value FROM meta;").fetchall()}
@@ -1211,12 +1215,17 @@ def _apply_supersedes(
 
     if not to_mark:
         return 0
-    id_ph = ",".join("?" for _ in to_mark)
-    cur = conn.execute(
-        f"UPDATE chunks SET validity = 'superseded' WHERE id IN ({id_ph}) AND validity != 'superseded'",
-        sorted(to_mark),
-    )
-    return int(cur.rowcount or 0)
+    sorted_ids = sorted(to_mark)
+    updated = 0
+    for i in range(0, len(sorted_ids), 400):
+        batch = sorted_ids[i : i + 400]
+        id_ph = ",".join("?" for _ in batch)
+        cur = conn.execute(
+            f"UPDATE chunks SET validity = 'superseded' WHERE id IN ({id_ph}) AND validity != 'superseded'",
+            batch,
+        )
+        updated += int(cur.rowcount or 0)
+    return updated
 
 
 def _insert_chunks_rows(
@@ -1686,8 +1695,8 @@ def _search_conn(
     if not allowed_db:
         return []
     placeholders = ",".join("?" for _ in allowed_db)
-    text_col = "substr(text, 1, 240) AS text" if preview_only else "text"
-    text_col_c = "substr(c.text, 1, 240) AS text" if preview_only else "c.text"
+    text_col = "CASE WHEN text_norm = '' THEN text ELSE substr(text, 1, 240) END AS text" if preview_only else "text"
+    text_col_c = "CASE WHEN c.text_norm = '' THEN c.text ELSE substr(c.text, 1, 240) END AS text" if preview_only else "c.text"
     emb_col = ", embedding" if q_vec is not None else ""
     sel_cols = (
         "id, chunk_uid, path, compartment, heading, line_start, line_end, doc_date, "
@@ -1989,10 +1998,14 @@ def _record_usage(items: list[dict], db_path: Path, personal_db_path: Path) -> N
         if not id_list or not target_db.exists():
             continue
         try:
+            if target_db.is_file() and target_db.stat().st_size == 0:
+                continue
             conn = sqlite3.connect(str(target_db), timeout=5.0, isolation_level=None)
             try:
                 conn.execute("PRAGMA busy_timeout=5000;")
-                conn.execute("PRAGMA synchronous=NORMAL;")
+                jm_row = conn.execute("PRAGMA journal_mode;").fetchone()
+                jm = str(jm_row[0]).lower() if jm_row else ""
+                conn.execute("PRAGMA synchronous=NORMAL;" if jm == "wal" else "PRAGMA synchronous=FULL;")
                 ph = ",".join("?" for _ in id_list)
                 with write_tx(conn):
                     conn.execute(
