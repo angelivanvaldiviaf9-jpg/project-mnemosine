@@ -23,6 +23,7 @@ DEFAULT_CONFIG: dict = {
     "consolidator_model": "qwen2.5:7b",
     "retrieval_log_path": "",
     "sqlite_synchronous": "FULL",
+    "dirty_check_cooldown_sec": 5.0,
     "consolidation_queue_threshold": 8,
     "compartments": {
         "style": ["style/"],
@@ -175,6 +176,19 @@ def load_config(config_path: str | Path | None = None) -> dict:
         )
         queue_thr_default = 8
 
+    raw_cd = raw.get("dirty_check_cooldown_sec", 5.0)
+    try:
+        if isinstance(raw_cd, bool) or raw_cd is None:
+            raise ValueError("must be numeric")
+        dirty_cooldown_val = float(raw_cd)
+        if dirty_cooldown_val < 0.0:
+            raise ValueError("must be >= 0")
+    except (TypeError, ValueError):
+        sys.stderr.write(
+            f"[mnemosine] Invalid dirty_check_cooldown_sec {raw_cd!r}; using default 5.0.\n"
+        )
+        dirty_cooldown_val = 5.0
+
     val_prof_raw = os.environ.get("MNEMOSINE_VALIDATOR_PROFILE", raw.get("validator_profile", "academic"))
 
     return {
@@ -209,6 +223,7 @@ def load_config(config_path: str | Path | None = None) -> dict:
             os.environ.get("MNEMOSINE_RETRIEVAL_LOG", raw.get("retrieval_log_path", "")) or ""
         ).strip(),
         "sqlite_synchronous": str(raw.get("sqlite_synchronous", "FULL")).strip().upper() or "FULL",
+        "dirty_check_cooldown_sec": dirty_cooldown_val,
         "consolidation_queue_threshold": _env_int(
             "MNEMOSINE_QUEUE_THRESHOLD",
             queue_thr_default,

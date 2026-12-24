@@ -9,9 +9,9 @@ description: >-
 
 ## Workflow
 1. For large deliverables, propose a 3-4 line mini-plan (topic, tone, sections) before drafting.
-2. Query the `style` compartment via `search_memory` to load canonical samples and style diffs.
-3. Lead directly with the thesis; avoid filler intros, typographic em-dashes (`—`), guillemets (`« »`), emojis, and defensive LLM disclaimers.
+2. Call `get_task_guidance` and use progressive disclosure (`search_index` -> `get_details`) on the `style` compartment to load canonical samples and style diffs.
+3. Lead directly with the thesis; avoid filler intros, typographic em-dashes (`U+2014`), guillemets (`U+00AB` / `U+00BB`), emojis, and defensive LLM disclaimers.
 4. Run the deterministic validator before finishing:
 ```bash
-python src/mnemosine/validator.py "<output_path>"
+mnemosine validate "<output_path>"
 ```

@@ -377,6 +377,17 @@ class TestV043Efficiency(unittest.TestCase):
             finally:
                 c_chk.close()
 
+    def test_dirty_check_cooldown_config_propagation(self) -> None:
+        from mnemosine import config
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "mnemosine.config.json"
+            cfg_file.write_text(json.dumps({"dirty_check_cooldown_sec": 1.25}), encoding="utf-8")
+            self.assertEqual(config.load_config(cfg_file)["dirty_check_cooldown_sec"], 1.25)
+
+            cfg_file.write_text(json.dumps({"dirty_check_cooldown_sec": "bad"}), encoding="utf-8")
+            self.assertEqual(config.load_config(cfg_file)["dirty_check_cooldown_sec"], 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

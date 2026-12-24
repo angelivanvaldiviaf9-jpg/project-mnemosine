@@ -21,8 +21,11 @@ demo `examples/` store and is only used when you pass it explicitly
 Run `mnemosine doctor` to see which file was actually loaded
 (`source=` in the `config_load` check).
 
-All relative paths below are resolved against the directory that contains the
-config file (the "config base"), and `workspace_root` itself may be relative.
+`workspace_root` is resolved relative to the directory containing the config
+file (the "config base"). All other relative paths below (`memory_dir`,
+`db_path`, `personal_db_path`, inboxes, `antibodies_path`, `dpo_dataset_path`,
+`episodes_path`, and `tasks_path`) are resolved relative to the resolved
+`workspace_root`.
 
 ## Config keys
 
@@ -47,8 +50,9 @@ config file (the "config base"), and `workspace_root` itself may be relative.
 | `embed_model` | `nomic-embed-text:latest` | Embedding model name sent to the endpoint. |
 | `consolidator_model` | `qwen2.5:7b` | Model name for the legacy Ollama consolidator path (`--legacy-ollama`). |
 | `sqlite_synchronous` | `FULL` | SQLite `PRAGMA synchronous` (`OFF`/`NORMAL`/`FULL`/`EXTRA`). Lower = faster, less crash-safe. |
+| `dirty_check_cooldown_sec` | `5.0` | Minimum seconds between mtime/size dirty-checks on hot reads (`>= 0`). |
 | `consolidation_queue_threshold` | `8` | Pending queue items at which the `SessionStart` hook prints the `--batch-queue` reminder. |
-| `retrieval_log_path` | `""` (disabled) | Optional JSONL append log of retrieval events (tool, query length, result ids, latency — never the query text). |
+| `retrieval_log_path` | `""` (disabled) | Optional JSONL append log of retrieval events (tool, query length, result ids, latency; never the query text). |
 
 ## Environment variables
 
@@ -64,6 +68,7 @@ config file (the "config base"), and `workspace_root` itself may be relative.
 | `MNEMOSINE_RETRIEVAL_LOG` | Overrides `retrieval_log_path`. |
 | `MNEMOSINE_ALLOW_INSECURE_HTTP` | Permits plain-HTTP endpoints on non-loopback hosts (off by default). |
 | `MNEMOSINE_CONSOLIDATOR_API_URL` | OpenAI-compatible HTTPS endpoint for cloud consolidation. |
+| `MNEMOSINE_CONSOLIDATOR_API_KEY` | Optional Bearer token sent to the cloud consolidation endpoint. |
 | `MNEMOSINE_CONSOLIDATOR_MODEL` | Model name for that endpoint. |
 | `MNEMOSINE_NO_TELEMETRY` | `1` disables MCP telemetry writes. |
 | `MNEMOSINE_NO_HOOK_STATE` | `1` disables L5 state files (hooks stop recording/consuming guidance). |
@@ -117,13 +122,23 @@ corrections must survive restarts.
 
 ## Performance notes
 
-- `connect_db()` verifies the schema with `PRAGMA user_version`, column and meta
-  checks, so the DDL/migration script only runs when the schema is stale.
-  `verify=True` additionally runs `PRAGMA quick_check(1)`, which scales with DB
-  size (~50 ms per 36 MB); usage counters and L5 utility updates open with
-  `verify=False`, and corruption is still caught lazily and quarantined.
-- Retrieval records `access_count` with one tiny `BEGIN IMMEDIATE` write per
-  search. On read-only media this fails soft with a one-line warning.
+- `connect_db()` verifies the schema with `PRAGMA user_version`, column, meta,
+  and `idx_chunks_supersedes` partial-index checks, so the DDL/migration script
+  only runs when the schema is stale (and upgrades existing `user_version=3`
+  databases automatically). `verify=True` additionally runs
+  `PRAGMA quick_check(1)`, which scales with DB size (~50 ms per 36 MB);
+  hot-path maintenance opens with `verify=False`, and corruption is still
+  caught lazily and quarantined.
+- Retrieval records `access_count` via a lightweight direct SQLite connection
+  (`busy_timeout=5000`, `PRAGMA synchronous=NORMAL` only when `journal_mode` is
+  `wal`, `FULL` on rollback-journal DBs, skipping 0-byte files) with one tiny
+  `BEGIN IMMEDIATE` write per search (~15 ms avg with usage tracking on Windows
+  NTFS, down from ~205 ms). On read-only media this fails soft with a one-line
+  warning.
+- `_search_conn()` runs a single FTS5 `JOIN`, reuses precomputed `text_norm`,
+  and skips `embedding` when vectors are disabled. `search_index()` uses a
+  `preview_only` SQL projection (`CASE WHEN text_norm = '' THEN text ELSE substr(text, 1, 240) END`)
+  to avoid loading large chunk bodies while preserving score parity.
 
 ## Lifecycle hooks
 

@@ -13,5 +13,5 @@ description: >-
 3. Enforce body font size `>= 16 pt` and title size `>= 28 pt`; avoid emojis and typographic em-dashes.
 4. Validate slide XML typography before shipping:
 ```bash
-python src/mnemosine/validator.py "<deck_path.pptx>"
+mnemosine validate "<deck_path.pptx>"
 ```
