@@ -388,6 +388,45 @@ class TestV043Efficiency(unittest.TestCase):
             cfg_file.write_text(json.dumps({"dirty_check_cooldown_sec": "bad"}), encoding="utf-8")
             self.assertEqual(config.load_config(cfg_file)["dirty_check_cooldown_sec"], 5.0)
 
+    def test_bilingual_spanish_antibodies_and_dpo_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg["antibodies_path"].write_text(
+                "# Anticuerpos\n\n| ID | Area | Error | Regla |\n|---|---|---|---|\n"
+                "| ANT-ES-1 | estilo | ES_STYLE_TOK bad | Fix style |\n"
+                "| ANT-ES-2 | escuela | ES_ACAD_TOK bad | Fix acad |\n"
+                "| ANT-ES-3 | tecnico | ES_TECH_TOK bad | Fix tech |\n",
+                encoding="utf-8",
+            )
+            cfg["dpo_dataset_path"].write_text(
+                "\n".join(
+                    [
+                        json.dumps({"generacion": "gen4", "fecha": "2026-12-24", "categoria": "estilo", "prompt": "ES_DPO_STYLE", "rejected": "r1", "chosen": "c1"}),
+                        json.dumps({"generacion": "gen4", "fecha": "2026-12-24", "categoria": "escuela", "prompt": "ES_DPO_ACAD", "rejected": "r2", "chosen": "c2"}),
+                        json.dumps({"generacion": "gen4", "fecha": "2026-12-24", "categoria": "tecnico", "prompt": "ES_DPO_TECH", "rejected": "r3", "chosen": "c3"}),
+                    ]
+                ) + "\n",
+                encoding="utf-8",
+            )
+            engine.index_all(cfg=cfg, force=True, use_embeddings=False)
+            conn = engine.connect_db_readonly(cfg["db_path"])
+            try:
+                rows = {r["heading"]: r["compartment"] for r in conn.execute("SELECT heading, compartment FROM chunks").fetchall()}
+            finally:
+                conn.close()
+            self.assertEqual(rows.get("Antibody ANT-ES-1 [style]"), "style")
+            self.assertEqual(rows.get("Antibody ANT-ES-2 [academic]"), "academic")
+            self.assertEqual(rows.get("Antibody ANT-ES-3 [technical]"), "technical")
+            self.assertEqual(rows.get("DPO [style] ES_DPO_STYLE"), "style")
+            self.assertEqual(rows.get("DPO [academic] ES_DPO_ACAD"), "academic")
+            self.assertEqual(rows.get("DPO [technical] ES_DPO_TECH"), "technical")
+
+            g_acad = engine.get_task_guidance("ES_ACAD_TOK ES_DPO_ACAD", compartments=["academic"], cfg=cfg, record_state=False)
+            self.assertEqual(len(g_acad["antibodies"]), 1)
+            self.assertEqual(len(g_acad["dpo_pairs"]), 1)
+            self.assertEqual(g_acad["antibodies"][0]["compartment"], "academic")
+            self.assertEqual(g_acad["dpo_pairs"][0]["compartment"], "academic")
+
 
 if __name__ == "__main__":
     unittest.main()

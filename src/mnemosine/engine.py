@@ -791,6 +791,9 @@ def chunk_markdown(
     return chunks
 
 
+_COMPARTMENT_ALIASES = {"estilo": "style", "tecnico": "technical", "escuela": "academic"}
+
+
 def chunk_antibodies(rel_path: str, content: str, doc_date: str, base_line: int = 1) -> list[dict]:
     """Splits antibodies.md atomically per ANT-* row to eliminate cross-row noise in L5 guidance."""
     chunks = []
@@ -800,7 +803,8 @@ def chunk_antibodies(rel_path: str, content: str, doc_date: str, base_line: int 
         if not m:
             continue
         ant_id = m.group(1).strip()
-        area = normalize_text(m.group(2).strip())
+        raw_area = normalize_text(m.group(2).strip())
+        area = _COMPARTMENT_ALIASES.get(raw_area, raw_area)
         comp = area if area in COMPARTMENTS_PUBLIC else "technical"
         symptom = m.group(3).strip()
         rule = m.group(4).strip()
@@ -851,13 +855,14 @@ def _chunk_jsonl_checked(content: str, base_line: int = 1) -> tuple[list[dict], 
             bad_lines += 1
             sys.stderr.write(f"[mnemosine] Skipping non-object JSONL line {num} ({type(obj).__name__}).\n")
             continue
-        cat = str(obj.get("category", "style")).lower()
+        raw_cat = normalize_text(str(obj.get("category") or obj.get("categoria") or "style")).strip()
+        cat = _COMPARTMENT_ALIASES.get(raw_cat, raw_cat)
         comp = cat if cat in COMPARTMENTS_PUBLIC else "style"
         prompt, _ = scrub_secrets(str(obj.get("prompt", "")))
         rejected, _ = scrub_secrets(str(obj.get("rejected", "")))
         chosen, _ = scrub_secrets(str(obj.get("chosen", "")))
-        gen, _ = scrub_secrets(str(obj.get("generation", "gen1")))
-        date_str, _ = scrub_secrets(str(obj.get("date", "")))
+        gen, _ = scrub_secrets(str(obj.get("generation") or obj.get("generacion") or "gen1"))
+        date_str, _ = scrub_secrets(str(obj.get("date") or obj.get("fecha") or ""))
         full_text = f"[{gen} | {cat}] Prompt: {prompt}\nREJECTED: {rejected}\nAPPROVED: {chosen}"
         heading = f"DPO [{cat}] {prompt[:70]}"
         if len(full_text) <= _JSONL_MAX_CHUNK_CHARS:
