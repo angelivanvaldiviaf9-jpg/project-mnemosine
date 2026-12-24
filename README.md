@@ -2,7 +2,7 @@
 
 [Leer en Español](./README.es.md)
 
-**A 5-layer evolving memory harness for AI coding agents (`v0.4.0`): pure Python stdlib, physically isolated SQLite FTS5 databases (`user_version=3`, `BEGIN IMMEDIATE`) with stable `chunk_uid` namespaces, fail-soft dirty-checking, active-first retrieval with score-gap cutoff, `seen_chunks` session cache, forgetting-curve decay, incremental append indexing, 2-step progressive disclosure, safe opt-in L5 feedback loop, atomic distillation with strict UID `supersedes` and `--batch-queue`, rotated out-of-workspace MCP telemetry, fail-closed 8-tool MCP server, and Style Compliance Validator.**
+**A 5-layer evolving memory harness for AI coding agents (`v0.4.1`): pure Python 3.10+ stdlib, one-command `mnemosine init` / `mnemosine doctor` setup, physically isolated SQLite FTS5 databases (`user_version=3`, `BEGIN IMMEDIATE`) with stable `chunk_uid` namespaces, fail-soft dirty-checking, active-first retrieval with score-gap cutoff, `seen_chunks` session cache, forgetting-curve decay, incremental append indexing, 2-step progressive disclosure, safe opt-in L5 feedback loop, atomic distillation with strict UID `supersedes` and `--batch-queue`, rotated out-of-workspace MCP telemetry, fail-closed 8-tool MCP server (`mnemosine-mcp`), and optional validator profiles (`none`, `minimal`, `academic`).**
 
 Named after *57 Mnemosyne* (asteroid and Titaness of memory), **Project Mnemosine** is designed as a core star inside a modular **Constellation** of developer agent tools. Instead of stuffing bloated prompts into every chat or letting models overwrite sensitive context, Mnemosine keeps raw knowledge lossless, retrieves only what the current turn needs, and prevents regressions across generations.
 
@@ -55,56 +55,33 @@ Both read and write paths enforce physical separation:
 
 ---
 
-## Quick Start
+## Quick Start (Under 2 Minutes)
 
-### Requirements
-- **Python 3.10+** (zero `pip` dependencies; standard library only)
-- **Optional:** Cloud OpenAI-compatible HTTPS endpoint (via `MNEMOSINE_CONSOLIDATOR_API_URL` / `MNEMOSINE_CONSOLIDATOR_MODEL`) or local loopback Ollama (`http://127.0.0.1:11434`) for optional embeddings/consolidation when opted in explicitly
+Requires **Python 3.10+** (zero `pip` dependencies; standard library only).
 
-### 1. Clone and Run the Benchmark
+### 1. Install
 ```bash
-git clone https://github.com/angelivanvaldiviaf9-jpg/project-mnemosine.git
-cd project-mnemosine
-python src/mnemosine/benchmark.py
+pip install .
+# Or directly from GitHub:
+# pip install git+https://github.com/angelivanvaldiviaf9-jpg/project-mnemosine.git
 ```
 
-### 2. CLI Usage
-Copy `mnemosine.config.example.json` to `mnemosine.config.json` and point `memory_dir` to your workspace notes:
+### 2. Initialize and Verify
 ```bash
-# Index memory directory into separated public and personal FTS5 DBs
-python src/mnemosine/engine.py index
-
-# Search public compartments (zero GPU, FTS5 prefix BM25)
-python src/mnemosine/engine.py search "SQLite WAL FTS5"
-
-# 2-step Progressive Disclosure (compact index first, lossless details by ID)
-python src/mnemosine/engine.py search-index "writing style typography" --top-k 5
-python src/mnemosine/engine.py details 1 2 --max-tokens 1200
-
-# Active Layer 5 guidance, 5-field Episodic Cards, broken-path drift audit, and telemetry stats
-python src/mnemosine/engine.py guidance "pptx slide typography 16 pt"
-python src/mnemosine/engine.py drift
-python src/mnemosine/engine.py stats
-
-# Validate deliverables (text, .docx body + headers, .pptx >= 16 pt, .java Allman)
-python src/mnemosine/validator.py path/to/slides.pptx
-
-# Extract user-only delimited payload, drain queued corrections, apply validated JSON, or run decay
-python src/mnemosine/consolidator.py --text "good draft, but remove em-dashes" --extract-only
-python src/mnemosine/consolidator.py --batch-queue --extract-only
-python src/mnemosine/consolidator.py --apply-json '{"new_facts":[{"compartment":"style","project":"docs","fact":"avoid em-dashes","scope":"global_rule"}],"dpo_pairs":[],"antibodies":[]}' --dry-run
-python src/mnemosine/consolidator.py --decay --days 60 --dry-run
+mnemosine init --dir .mnemosine
+mnemosine doctor --config .mnemosine/mnemosine.config.json
 ```
+`mnemosine init` creates `.mnemosine/memory/{style,technical,academic,personal}`, writes a minimal `.mnemosine/mnemosine.config.json` with `validator_profile: "minimal"` and fail-closed `personal/` defaults, recommends `.gitignore` entries (or appends them with `--update-gitignore`), and prints the MCP config snippet.
 
-### 3. Connect as an MCP Server (Antigravity / OpenCode / Claude Code)
-Add `mnemosine` to your MCP config (`mcp_config.json` or `opencode.jsonc`):
+### 3. Connect Your MCP Client (Antigravity / OpenCode / Claude Code)
+Paste the printed block into `mcp_config.json` or `opencode.jsonc`:
 ```json
 {
   "mcpServers": {
     "mnemosine": {
-      "command": "python",
-      "args": ["/absolute/path/to/project-mnemosine/src/mnemosine/mcp_server.py"],
+      "command": "mnemosine-mcp",
       "env": {
+        "MNEMOSINE_CONFIG": "/absolute/path/to/.mnemosine/mnemosine.config.json",
         "MNEMOSINE_ALLOW_PERSONAL_READ": "0",
         "MNEMOSINE_ALLOW_PERSONAL_WRITE": "0"
       }
@@ -114,36 +91,62 @@ Add `mnemosine` to your MCP config (`mcp_config.json` or `opencode.jsonc`):
 ```
 Exposed tools (`8`): `search_memory`, `search_index`, `get_details`, `get_task_guidance`, `query_personal_profile`, `save_fact`, `log_dpo_pair`, and `save_episode`.
 
-### 4. Lifecycle Hooks & Skills
-Copy `templates/hooks/hooks.example.json` and `templates/hooks/*.py` into `.agents/` (plus `templates/skills/*` into `.agents/skills/`) to enable automatic startup task injection across public inboxes, destructive command gating, and post-write validation.
+### Everyday CLI Commands
+```bash
+mnemosine index --config .mnemosine/mnemosine.config.json
+mnemosine search "SQLite WAL FTS5" --config .mnemosine/mnemosine.config.json
+mnemosine search-index "architecture decisions" --top-k 5 --config .mnemosine/mnemosine.config.json
+mnemosine details pub:<16hex> --max-tokens 1200 --config .mnemosine/mnemosine.config.json
+mnemosine guidance "database migration safety" --config .mnemosine/mnemosine.config.json
+mnemosine drift --config .mnemosine/mnemosine.config.json
+mnemosine stats --config .mnemosine/mnemosine.config.json
+mnemosine consolidate --batch-queue --extract-only
+```
 
 ---
 
-## Verified Benchmark & Test Results (`v0.4.0` / `Gen 3`)
+## Optional Presets & Skills
 
-Run `python -W default -m unittest discover -s tests` for all **88** unit, security, concurrency, recovery, hook, evolution, and telemetry regression suites (also run in CI on Ubuntu and Windows via `.github/workflows/ci.yml`). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`):
+Project Mnemosine ships as a universal memory engine first. Style and coursework rules are opt-in via `validator_profile` (`MNEMOSINE_VALIDATOR_PROFILE` or `--profile`):
 
-| Suite | Scope | Result (`v0.4.0`) |
+| Profile | Behavior |
+|---|---|
+| `none` | Skips validation (`status: "SKIPPED"`, never touches L5 utility). |
+| `minimal` | Default for `mnemosine init`. Checks structural/security integrity only (OOXML/ZIP bomb limits, XXE, corrupted/encrypted archives -> `UNVERIFIABLE`). |
+| `academic` | Opt-in full style preset: prose anti-AI blacklist (em-dashes, guillemets, defensive disclaimers), `.docx` body + headers/footers, `.pptx` body `>= 16 pt` with layout/master inheritance, and Java Allman braces. |
+
+- **Lifecycle Hooks (`templates/hooks/`):** Copy `hooks.example.json` and `*.py` into `.agents/` for `SessionStart`, `PreToolUse`, `PostToolUse` (Antigravity + Claude Code payload formats, honoring `validator_profile`), and `Stop`. Hooks import the installed `mnemosine` package first.
+- **Progressive Skills (`templates/skills/`):** Optional domain skills (`academic`, Word TOC, PPTX legibility, Java Allman) kept decoupled from the core memory server.
+- **Optional Consolidation/Embeddings Endpoint:** Set `MNEMOSINE_CONSOLIDATOR_API_URL` and `MNEMOSINE_CONSOLIDATOR_MODEL` for cloud OpenAI-compatible HTTPS consolidation, or use `--legacy-ollama` against loopback (`http://127.0.0.1:11434`).
+
+---
+
+## Verified Benchmark & Test Results (`v0.4.1` / `Gen 3`)
+
+Run `python -W default -m unittest discover -s tests` for all **95** unit, security, concurrency, recovery, hook, evolution, telemetry, and `v0.4.1` adoption suites (run in CI on Ubuntu and Windows across Python `3.10`, `3.11`, and `3.13`, plus an out-of-repo `pip install` smoke test). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`):
+
+| Suite | Scope | Result (`v0.4.1`) |
 |---|---|---|
-| **Suite A** | Pure FTS5 retrieval (10 queries + 4 multi-topic), `MRR`, `max_per_file=2`, contradiction/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `5.07 ms` avg) |
+| **Suite A** | Pure FTS5 retrieval (10 queries + 4 multi-topic), `MRR`, `max_per_file=2`, contradiction/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `7.56 ms` avg) |
 | **Suite B** | Physical read + write isolation, secret scrubbing, and `scope` persistence | `0` personal rows in public DB, `0` leaks (`PASS`) |
-| **Suite C** | Style Compliance Validator (prose, Java `/* ... */`, `.docx` headers, V4.3 fixtures) | `7/7` (`PASS`) |
+| **Suite C** | Style Compliance Validator (`academic` preset: prose, Java `/* ... */`, `.docx` headers, V4.3 fixtures) | `7/7` (`PASS`) |
 | **Suite D** | Progressive Disclosure + `seen_chunks` session cache token reduction | `65.1%` progressive (`193` vs `552`), `76.4%` seen cache (`133` vs `565`, `PASS`) |
 | **Suite E** | 8-tool fail-closed MCP, zero ID collision, consolidator `--decay`, and hooks incl. `Stop` | `9/9` (`PASS`) |
 | **Suite F** | Synthetic + repo `drift_scan`, atomic L5 task guidance (`ANT-003`), utility clamp | `4/4` (`7` scanned, `0` broken, L5 `96` tokens, `PASS`) |
 
-### `v0.3.1` vs `v0.4.0` Comparison
+### `v0.3.1` vs `v0.4.1` Comparison
 
-| Metric | `v0.3.1` | `v0.4.0` |
+| Metric | `v0.3.1` | `v0.4.1` |
 |---|---|---|
+| Setup & Packaging | Manual JSON + script paths | `pip install .`, `mnemosine init`, `mnemosine doctor`, `mnemosine-mcp` |
 | Schema / Write TX | `user_version=2` (`DEFERRED`) | `user_version=3` (`mtime_ns`, `size`, `BEGIN IMMEDIATE`) |
 | `search_memory` top-5 est. tokens | `636` | `552` (`-13.2%` active-first + score-gap) |
 | `search_index` est. tokens | `214` | `193` (`65.1%` progressive savings) |
 | Repeated `search_memory` turn tokens | `565` (full re-send) | `133` (`76.4%` `seen_chunks` stub savings) |
 | Retrieval `Recall@5` / `MRR` | `1.0` / `0.95` | `1.0` / `0.95` (`multi_topic_recall 1.0`) |
-| Avg latency (pure FTS5) | `3.96 ms` | `5.07 ms` (includes fail-soft dirty-check) |
+| Avg latency (pure FTS5) | `3.96 ms` | `7.56 ms` (includes fail-soft dirty-check) |
 | Physical isolation leaks | `0` | `0` (`personal_in_public_db: 0`) |
-| Automated test count | Baseline CI suite | `88/88` (`0` `ResourceWarning`) |
+| Automated test count | Baseline CI suite | `95/95` (`0` `ResourceWarning`) |
 
 ---
 
