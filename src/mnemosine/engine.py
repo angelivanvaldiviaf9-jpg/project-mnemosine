@@ -3110,6 +3110,15 @@ def get_stats(
     return out
 
 
+def _parse_cli_detail_id(raw: str) -> int | str:
+    val = str(raw).strip()
+    if val.isdigit() and int(val) > 0:
+        return int(val)
+    if _UID_REF_RE.match(val):
+        return val
+    raise argparse.ArgumentTypeError(f"Invalid chunk ID or UID: {raw!r}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Project Mnemosine - Hybrid Compartmentalized Memory CLI (V4.3)")
     parser.add_argument("--config", help="Path to mnemosine config JSON")
@@ -3138,8 +3147,8 @@ def main() -> None:
     p_ind.add_argument("--top-k", type=int, default=8)
     p_ind.add_argument("--json", action="store_true")
 
-    p_det = sub.add_parser("details", help="Step 2: fetch full text by chunk IDs")
-    p_det.add_argument("ids", nargs="+", type=int)
+    p_det = sub.add_parser("details", help="Step 2: fetch full text by chunk IDs or UIDs")
+    p_det.add_argument("ids", nargs="+", type=_parse_cli_detail_id)
     p_det.add_argument("--personal", action="store_true")
     p_det.add_argument("--allow-personal-read", action="store_true")
     p_det.add_argument("--max-tokens", type=int, default=2000)
