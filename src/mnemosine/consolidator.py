@@ -233,13 +233,32 @@ def _filter_plain_text_user_lines(text: str) -> str:
             skip_block = False
             kept.append(line)
             continue
-        if not line.strip() or line.strip().startswith("---"):
-            skip_block = False
-            kept.append(line)
-            continue
         if not skip_block:
             kept.append(line)
     return "\n".join(kept).strip()
+
+
+def _extract_user_content_text(raw_content: object) -> str:
+    """Extracts genuine user text while dropping tool_result and tool_use blocks."""
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, dict):
+        b_type = str(raw_content.get("type") or "").strip().lower()
+        if b_type in ("tool_result", "tool_use") or "tool_use_id" in raw_content:
+            return ""
+        if isinstance(raw_content.get("text"), str):
+            return raw_content["text"]
+        if b_type in ("", "text", "input_text") and isinstance(raw_content.get("content"), str):
+            return raw_content["content"]
+        return ""
+    if isinstance(raw_content, list):
+        parts: list[str] = []
+        for item in raw_content:
+            piece = _extract_user_content_text(item)
+            if piece and piece.strip():
+                parts.append(piece.strip())
+        return "\n".join(parts)
+    return ""
 
 
 def extract_transcript_excerpt(path: Path, max_chars: int = 5800) -> str:
@@ -256,9 +275,21 @@ def extract_transcript_excerpt(path: Path, max_chars: int = 5800) -> str:
             continue
         if not isinstance(obj, dict):
             continue
+        msg_obj = obj.get("message")
         if "type" in obj and "source" in obj:
             if obj.get("type") != "USER_INPUT" or obj.get("source") != "USER_EXPLICIT":
                 continue
+            raw_content = obj.get("content") or obj.get("text") or msg_obj or ""
+        elif isinstance(msg_obj, dict):
+            role_fields = [
+                str(src[k]).strip().lower()
+                for src in (obj, msg_obj)
+                for k in ("role", "sender", "type")
+                if k in src and src[k] is not None and str(src[k]).strip()
+            ]
+            if not role_fields or not all(rf in allowed_roles for rf in role_fields):
+                continue
+            raw_content = msg_obj.get("content") if msg_obj.get("content") is not None else msg_obj.get("text")
         else:
             role_fields = [
                 str(obj[k]).strip().lower()
@@ -267,11 +298,12 @@ def extract_transcript_excerpt(path: Path, max_chars: int = 5800) -> str:
             ]
             if not role_fields or not all(rf in allowed_roles for rf in role_fields):
                 continue
+            raw_content = obj.get("content") or obj.get("text") or msg_obj or ""
 
-        content = obj.get("content") or obj.get("text") or obj.get("message") or ""
-        if isinstance(content, list):
-            content = "\n".join(str(p.get("text", p)) if isinstance(p, dict) else str(p) for p in content)
-        content, _ = engine.scrub_secrets(str(content).strip())
+        extracted = _extract_user_content_text(raw_content).strip()
+        if not extracted:
+            continue
+        content, _ = engine.scrub_secrets(extracted)
         if not content:
             continue
         clipped = content[:2000]

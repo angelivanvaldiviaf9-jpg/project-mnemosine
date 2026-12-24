@@ -17,3 +17,5 @@ Thumbs.db
 *.tmp
 .pytest_cache/
 *.egg-info/
+build/
+dist/

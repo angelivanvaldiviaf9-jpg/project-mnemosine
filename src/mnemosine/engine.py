@@ -564,11 +564,33 @@ def _extract_structured_metadata(part: str, heading: str) -> tuple[str, str]:
     return meta_text, normalize_text(meta_text)
 
 
-def chunk_markdown(rel_path: str, content: str, doc_date: str, base_line: int = 1) -> list[dict]:
+def _extract_heading_stack_before_line(content: str, start_line: int) -> dict[int, str]:
+    """Rebuilds active Markdown heading stack (#..###) immediately preceding 1-based start_line."""
+    stack: dict[int, str] = {}
+    if start_line <= 1:
+        return stack
+    for line in content.splitlines()[: max(0, start_line - 1)]:
+        m = re.match(r"^(#{1,3})\s+(.+?)\s*$", line)
+        if m:
+            level = len(m.group(1))
+            stack[level] = m.group(2).strip()
+            for k in list(stack.keys()):
+                if k > level:
+                    del stack[k]
+    return stack
+
+
+def chunk_markdown(
+    rel_path: str,
+    content: str,
+    doc_date: str,
+    base_line: int = 1,
+    initial_stack: dict[int, str] | None = None,
+) -> list[dict]:
     lines = content.splitlines()
     sections: list[tuple[str, int, list[str]]] = []
-    stack: dict[int, str] = {}
-    cur_heading = Path(rel_path).stem
+    stack: dict[int, str] = dict(initial_stack) if initial_stack else {}
+    cur_heading = " > ".join(stack[k] for k in sorted(stack.keys())) if stack else Path(rel_path).stem
     cur_start = base_line
     buf: list[str] = []
 
@@ -1234,7 +1256,7 @@ def index_appended_block(
     mtime_ns = st.st_mtime_ns
     size = st.st_size
     scrubbed_block, _ = scrub_secrets(appended_text)
-    doc_date = _extract_doc_date(rel, scrubbed_block) or _extract_doc_date(rel, raw_full[:600])
+    doc_date = _extract_doc_date(rel, raw_full)
     anti_name = Path(cfg["antibodies_path"]).name.lower() if "antibodies_path" in cfg else "antibodies.md"
 
     bad_lines = 0
@@ -1243,7 +1265,15 @@ def index_appended_block(
     elif fp.name.lower() == anti_name:
         new_chunks = chunk_antibodies(rel, scrubbed_block, doc_date, base_line=start_line)
     else:
-        new_chunks = chunk_markdown(rel, scrubbed_block, doc_date, base_line=start_line)
+        if start_line > 1:
+            prefix_lines = raw_full.splitlines()[: max(0, start_line - 1)]
+            prefix_scrubbed, _ = scrub_secrets("\n".join(prefix_lines))
+            init_stack = _extract_heading_stack_before_line(prefix_scrubbed, start_line)
+        else:
+            init_stack = {}
+        new_chunks = chunk_markdown(
+            rel, scrubbed_block, doc_date, base_line=start_line, initial_stack=init_stack
+        )
 
     if bad_lines > 0:
         _, n = index_file(

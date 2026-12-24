@@ -62,7 +62,7 @@ _SECRET_PATTERNS = (
     ),
     (
         re.compile(
-            r"\b(?:sk-(?:proj-|ant-[A-Za-z0-9_\-]+-)?[A-Za-z0-9_\-]{16,}|"
+            r"\b(?:sk-(?:proj-|ant-[A-Za-z0-9_\-]{1,32}-)?[A-Za-z0-9_\-]{16,}|"
             r"(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|"
             r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
             r"glpat-[A-Za-z0-9_\-=]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|"
@@ -85,12 +85,12 @@ _SECRET_PATTERNS = (
         r"\1[REDACTED_BASIC_AUTH]",
     ),
     (
-        re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)(?![\[<])(?:[^/\s:@]*):([^/\s@]+)@"),
+        re.compile(r"(?<![A-Za-z0-9+.\-])([a-zA-Z][a-zA-Z0-9+.\-]{0,15}://)(?![\[<])(?:[^/\s:@]*):([^/\s@]+)@"),
         r"\1[REDACTED_CREDS]@",
     ),
     (
         re.compile(
-            r"\b((?:[A-Za-z0-9_]*?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
+            r"\b((?:[A-Za-z0-9_]{0,40}?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
             r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
             r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*(['\"`]))"
             r"(?![\[<])(?!(?:true|false|null|none)\2)(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})\2)((?:(?!\2)[^\n]){6,})(\2)",
@@ -100,7 +100,7 @@ _SECRET_PATTERNS = (
     ),
     (
         re.compile(
-            r"\b((?:[A-Za-z0-9_]*?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
+            r"\b((?:[A-Za-z0-9_]{0,40}?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
             r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
             r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*)"
             r"(?![\[<'\"`])(?!(?:true|false|null|none)\b)(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})\b)([^\s'\"`,;&|}\]>\n]{6,})",
