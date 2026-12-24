@@ -6,6 +6,68 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-24
+
+### Added
+
+- 8-column TSV output for `search_index` (`id`, `uid`, `comp`, `score`, `ref`,
+  `scope`, `head`, `preview`) with zero-width, control-char, and Unicode
+  line-break sanitization plus boundary/casefold-safe `# <heading>` prefix
+  stripping (never trims when the heading is truncated past 42 chars).
+- Lossless adjacent-chunk overlap trimming in MCP result formatting, keyed by
+  `(path, validity, compartment)` and requiring exact line-by-line equality.
+- Cross-tool `seen_chunks` warming from `get_details` into `search_memory` for
+  public chunks only (`personal` / `priv:` and `max_tokens`-truncated blocks are
+  never cached).
+- Partial index `idx_chunks_supersedes` on `chunks(supersedes) WHERE supersedes != ''`
+  checked inside `_schema_is_current()` so existing `user_version=3` databases
+  receive it automatically.
+- `dirty_check_cooldown_sec` configuration key (default `5.0`, validated `>= 0`)
+  and `config.py` propagation.
+- Benchmark reporting for `mcp_tools_tokens_est` and `avg_latency_with_usage_ms`
+  (using WAL-safe `sqlite3.backup()` for the isolated copy).
+- Regression suite `tests/test_v043_efficiency.py` covering MCP budget, hostile
+  TSV delimiters, overlap/heading losslessness, cross-tool `seen_chunks`,
+  `preview_only` parity, WAL-safe `_record_usage`, indexed `_apply_supersedes`,
+  audit fixes M1-M5, and `dirty_check_cooldown_sec`.
+
+### Changed
+
+- Compacted `MCP_TOOLS` schemas (`1,452 -> 952` est. tokens, `-34.4%`) while
+  preserving all `enum`, `required`, `default`, `oneOf` constraints and
+  imperative usage cues.
+- Omitted redundant `Section:` lines when line 1 already repeats the heading
+  (retaining the parent breadcrumb for `Parent > Child` headings), switched block
+  separators to `\n---\n`, and shortened `seen_chunks` stubs (`133 -> 103` est.
+  tokens on repeated turns, `80.2%` savings).
+- `_search_conn()` executes a single FTS5 `JOIN`, reuses precomputed
+  `text_norm`, omits `embedding` when vectors are disabled, and uses a
+  `preview_only` SQL projection (`CASE WHEN text_norm = '' THEN text ELSE substr(text, 1, 240) END`)
+  in `search_index()`.
+- `_record_usage()` uses a lightweight direct SQLite connection with
+  `busy_timeout=5000`, `PRAGMA synchronous=NORMAL` only when `journal_mode` is
+  `wal` (`FULL` on rollback-journal DBs), and skips 0-byte files (`204.68 -> 15.43 ms`
+  avg search latency with usage tracking on Windows NTFS).
+- `_apply_supersedes()` resolves exact `chunk_uid`/`id` targets via SQL lookups
+  (400-row batches), loads full compartments lazily only for fuzzy text tokens,
+  and batches the final `UPDATE` in 400-row chunks.
+
+### Fixed
+
+- `docs/configuration.md`: clarified that `workspace_root` resolves relative to
+  the config base while store paths resolve relative to `workspace_root`; added
+  `MNEMOSINE_CONSOLIDATOR_API_KEY` and `dirty_check_cooldown_sec`; removed em-dash.
+- `CHANGELOG.md`: fixed `save_memory` typo to `save_fact` and removed em-dash
+  in the `0.4.2` section.
+- `templates/skills/*/SKILL.md`: replaced repo-local
+  `python src/mnemosine/validator.py` with portable `mnemosine validate`, and
+  updated `undetectable-writing` to use `get_task_guidance` + progressive
+  disclosure (`search_index` -> `get_details`).
+- `README.md` and `README.es.md`: replaced `engine.py stats` with
+  `mnemosine stats`, added `--config` to the `consolidate --batch-queue`
+  example, synced `v0.4.3` benchmark metrics, and restored Spanish accents in
+  `README.es.md`.
+
 ## [0.4.2] - 2026-12-23
 
 ### Fixed
@@ -47,10 +109,10 @@ semantic versioning.
 - Explicit `supersedes` reference lists longer than 120 characters are no longer
   sliced in half. `_SUPERSEDES_RE` returns the whole comma-separated list as a
   single match, so the previous fixed-width `[:120]` clip cut the last UID and
-  made every target invalid — the list silently degraded to fuzzy text matching
+  made every target invalid: the list silently degraded to fuzzy text matching
   and retired nothing. Lists are now split on `,` before clipping
   (`clip_supersedes()`), applied consistently to markdown chunking, `save_fact`
-  (CLI `mnemosine save --supersedes`) and the `save_memory` MCP tool.
+  (CLI `mnemosine save --supersedes`) and the `save_fact` MCP tool.
 - Hook scripts validate that the imported `mnemosine` module is this project and
   print an accurate install instruction. The previous message pointed at
   `pip install project-mnemosine`, which does not exist on PyPI, while

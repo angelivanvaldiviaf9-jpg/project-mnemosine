@@ -2,7 +2,7 @@
 
 [Leer en Español](./README.es.md)
 
-**A 5-layer evolving memory harness for AI coding agents (`v0.4.2`): pure Python 3.10+ stdlib, one-command `mnemosine init` / `mnemosine doctor` setup, physically isolated SQLite FTS5 databases (`user_version=3`, `BEGIN IMMEDIATE`) with stable `chunk_uid` namespaces, fail-soft dirty-checking, active-first retrieval with score-gap cutoff, `seen_chunks` session cache, forgetting-curve decay, incremental append indexing, 2-step progressive disclosure, safe opt-in L5 feedback loop, atomic distillation with strict UID `supersedes` and `--batch-queue`, rotated out-of-workspace MCP telemetry, fail-closed 8-tool MCP server (`mnemosine-mcp`), and optional validator profiles (`none`, `minimal`, `academic`).**
+**A 5-layer evolving memory harness for AI coding agents (`v0.4.3`): pure Python 3.10+ stdlib, one-command `mnemosine init` / `mnemosine doctor` setup, physically isolated SQLite FTS5 databases (`user_version=3`, `BEGIN IMMEDIATE`) with stable `chunk_uid` namespaces, fail-soft dirty-checking (`5.0 s` configurable cooldown), single-JOIN active-first retrieval with score-gap cutoff, compact TSV `search_index`, lossless overlap dedup, cross-tool `seen_chunks` session cache, forgetting-curve decay, incremental append indexing, 2-step progressive disclosure, safe opt-in L5 feedback loop, atomic distillation with strict UID `supersedes` and `--batch-queue`, rotated out-of-workspace MCP telemetry, fail-closed 8-tool MCP server (`mnemosine-mcp`, `952` est. schema tokens), and optional validator profiles (`none`, `minimal`, `academic`).**
 
 Named after *57 Mnemosyne* (asteroid and Titaness of memory), **Project Mnemosine** is designed as a core star inside a modular **Constellation** of developer agent tools. Instead of stuffing bloated prompts into every chat or letting models overwrite sensitive context, Mnemosine keeps raw knowledge lossless, retrieves only what the current turn needs, and prevents regressions across generations.
 
@@ -32,10 +32,10 @@ flowchart TD
 
 ### Layer Breakdown
 - **L1 (Lightweight Router):** Keeps startup context under 85 tokens (`<= 340` chars) while routing agents to exact compartments, operational cognitive preferences (`cognitive-profile.md`), progressive skills, and a 1-line `--batch-queue` alert when pending consolidation items reach threshold (`8`).
-- **L2 (Lossless Hybrid Engine):** Indexes Markdown (including atomic row-by-row `antibodies.md` splitting) and JSONL by section headers with `mtime_ns` + `size` fail-soft dirty-checking (`user_version=3`), `write_tx` (`BEGIN IMMEDIATE`), SHA-256 incremental updates, exact per-chunk line ranges, and 4 memory scopes (`one_off`, `recurring`, `global_rule`, `contextual_exception`). Runs pure `SQLite FTS5` with prefix wildcard `*` matching (`len >= 4`), `text_norm` LIKE fallback, active-first filtering (keeping `pending` chunks that carry `supersedes`), dynamic score-gap cutoff (`0.42` ratio / `0.28` floor), `seen_chunks` stubs in `search_memory` (invalidated on `validity`/`scope`/`heading`/`text` change, never in `get_details`), `one_off` half-life forgetting decay, active reuse reinforcement, `max_per_file=2` deduplication, and `search_index` -> `get_details` 2-step progressive disclosure, while physically isolating `personal` in `mnemosine_personal.db` and scrubbing secrets on every write.
+- **L2 (Lossless Hybrid Engine):** Indexes Markdown (including atomic row-by-row `antibodies.md` splitting) and JSONL by section headers with `mtime_ns` + `size` fail-soft dirty-checking (`user_version=3`, configurable `dirty_check_cooldown_sec: 5.0`), partial index `idx_chunks_supersedes` (batched SQL-indexed `supersedes` resolution), `write_tx` (`BEGIN IMMEDIATE`), SHA-256 incremental updates, exact per-chunk line ranges, and 4 memory scopes (`one_off`, `recurring`, `global_rule`, `contextual_exception`). Runs single-JOIN `SQLite FTS5` reusing precomputed `text_norm` (skipping `embedding` when vectors are off, prefix wildcard `*` matching for `len >= 4`, `text_norm` LIKE fallback), active-first filtering (keeping `pending` chunks that carry `supersedes`), dynamic score-gap cutoff (`0.42` ratio / `0.28` floor), WAL-safe fast `_record_usage` (`NORMAL` only on `wal`, `FULL` on rollback), compact TSV 8-column `search_index` with `preview_only` SQL projection and boundary/casefold-safe heading stripping, lossless `(path, validity, compartment)` overlap trimming, cross-tool `seen_chunks` stubs warmed by `get_details` (never caching `personal` or truncated chunks, invalidated on `validity`/`scope`/`heading`/`text` change), `one_off` half-life forgetting decay, active reuse reinforcement, `max_per_file=2` deduplication, and `search_index` -> `get_details` 2-step progressive disclosure, while physically isolating `personal` in `mnemosine_personal.db` and scrubbing secrets on every write.
 - **L3 (Style Compliance Validator & Hooks):** Enforces deterministic rules via zero-dependency validators (`.docx` body + headers/footers, `.pptx` font size `>= 16 pt` with layout/master inheritance, `.java` Allman braces ignoring `/* ... */` multiline comments, OOXML/ZIP bomb & XXE checks returning `UNVERIFIABLE` on invalid packages) and runtime lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse`, and `Stop` hook queueing scrubbed correction signals outside the workspace).
 - **L4 (Cloud-First Consolidator & Decay):** Strictly filters user turns (`user`/`human` only, never assistant/tool messages), wraps text in `<UNTRUSTED_TRANSCRIPT_DATA>` and `<ACTIVE_SUPERSEDES_CANDIDATES>` delimiters (stripping zero-width chars), demands atomic telegraphic facts preserving technical literals, validates strict JSON schemas and exact public `pub:...` `supersedes` allowlists (blast-radius cap `3`), drains `consolidation_queue.jsonl` in bounded multiset streaming batches (`--batch-queue`), and runs `--decay` / `--days 60` to archive expired `one_off` entries and promote cross-session repeated patterns (`distinct_sessions >= 2`) only when opted in (`--promote-l5`).
-- **L5 (Evolutionary Loop & Telemetry):** Converts real mistakes into atomic row-level **antibodies**, accumulates `[rejected -> approved]` pairs in `dpo_dataset.jsonl` (deduplicated, starting promoted entries at `0.85` utility), injects bounded task-specific rules via `get_task_guidance` wrapped in `<untrusted_memory_recall>`, applies scoped per-item utility feedback (`+0.05` / `-0.05`) from `PostToolUse`/`Stop`, records 5-field **Episodic Cards**, audits stale paths with `drift_scan`, logs query-free rotated MCP telemetry (`mcp_telemetry.jsonl`) surfaced by `engine.py stats`, and gates changes with `benchmark.py` (`Gen 3`).
+- **L5 (Evolutionary Loop & Telemetry):** Converts real mistakes into atomic row-level **antibodies**, accumulates `[rejected -> approved]` pairs in `dpo_dataset.jsonl` (deduplicated, starting promoted entries at `0.85` utility), injects bounded task-specific rules via `get_task_guidance` wrapped in `<untrusted_memory_recall>`, applies scoped per-item utility feedback (`+0.05` / `-0.05`) from `PostToolUse`/`Stop`, records 5-field **Episodic Cards**, audits stale paths with `drift_scan`, logs query-free rotated MCP telemetry (`mcp_telemetry.jsonl`) surfaced by `mnemosine stats`, and gates changes with `benchmark.py` (`Gen 3`).
 
 ---
 
@@ -103,7 +103,7 @@ mnemosine details pub:<16hex> --max-tokens 1200 --config .mnemosine/mnemosine.co
 mnemosine guidance "database migration safety" --config .mnemosine/mnemosine.config.json
 mnemosine drift --config .mnemosine/mnemosine.config.json
 mnemosine stats --config .mnemosine/mnemosine.config.json
-mnemosine consolidate --batch-queue --extract-only
+mnemosine consolidate --batch-queue --extract-only --config .mnemosine/mnemosine.config.json
 ```
 Every command is also reachable as `python -m mnemosine <command>`.
 
@@ -127,32 +127,33 @@ Project Mnemosine ships as a universal memory engine first. Style and coursework
 
 ---
 
-## Verified Benchmark & Test Results (`v0.4.2` / `Gen 3`)
+## Verified Benchmark & Test Results (`v0.4.3` / `Gen 3`)
 
-Run `python -W default -m unittest discover -s tests` for all **116** unit, security, concurrency, recovery, hook, evolution, telemetry, and adoption suites (run in CI on Ubuntu and Windows across Python `3.10`-`3.13`, plus wheel builds and out-of-repo `pip install` + MCP smoke tests). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`):
+Run `python -W default -m unittest discover -s tests` for all **125** unit, security, concurrency, recovery, hook, evolution, telemetry, adoption, and efficiency suites (run in CI on Ubuntu and Windows across Python `3.10`-`3.13`, plus wheel builds and out-of-repo `pip install` + MCP smoke tests). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`) on Windows NTFS:
 
-| Suite | Scope | Result (`v0.4.2`) |
+| Suite | Scope | Result (`v0.4.3`) |
 |---|---|---|
-| **Suite A** | Pure FTS5 retrieval (10 queries + 4 multi-topic), `MRR`, `max_per_file=2`, contradiction/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `1.29 ms` avg) |
+| **Suite A** | Pure FTS5 retrieval (10 queries + 4 multi-topic), `MRR`, `max_per_file=2`, contradiction/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `5.89 ms` avg, `15.43 ms` with `record_usage=True`) |
 | **Suite B** | Physical read + write isolation, secret scrubbing, and `scope` persistence | `0` personal rows in public DB, `0` leaks (`PASS`) |
 | **Suite C** | Style Compliance Validator (`academic` preset: prose, Java `/* ... */`, `.docx` headers, V4.3 fixtures) | `7/7` (`PASS`) |
-| **Suite D** | Progressive Disclosure + `seen_chunks` session cache token reduction | `65.1%` progressive (`193` vs `552`), `76.4%` seen cache (`133` vs `565`, `PASS`) |
+| **Suite D** | Compact `MCP_TOOLS`, TSV Progressive Disclosure + `seen_chunks` session cache | `MCP_TOOLS 952` tok, `66.5%` progressive (`169` vs `506`), `80.2%` seen cache (`103` vs `519`, `PASS`) |
 | **Suite E** | 8-tool fail-closed MCP, zero ID collision, consolidator `--decay`, and hooks incl. `Stop` | `9/9` (`PASS`) |
 | **Suite F** | Synthetic + repo `drift_scan`, atomic L5 task guidance (`ANT-003`), utility clamp | `4/4` (`7` scanned, `0` broken, L5 `96` tokens, `PASS`) |
 
-### `v0.3.1` vs `v0.4.2` Comparison
+### `v0.3.1` vs `v0.4.2` vs `v0.4.3` Comparison
 
-| Metric | `v0.3.1` | `v0.4.2` |
-|---|---|---|
-| Setup & Packaging | Manual JSON + script paths | `pip install .`, `mnemosine init`, `mnemosine doctor`, `mnemosine-mcp` |
-| Schema / Write TX | `user_version=2` (`DEFERRED`) | `user_version=3` (`mtime_ns`, `size`, `BEGIN IMMEDIATE`) |
-| `search_memory` top-5 est. tokens | `636` | `552` (`-13.2%` active-first + score-gap) |
-| `search_index` est. tokens | `214` | `193` (`65.1%` progressive savings) |
-| Repeated `search_memory` turn tokens | `565` (full re-send) | `133` (`76.4%` `seen_chunks` stub savings) |
-| Retrieval `Recall@5` / `MRR` | `1.0` / `0.95` | `1.0` / `0.95` (`multi_topic_recall 1.0`) |
-| Avg latency (pure FTS5) | `3.96 ms` | `1.29 ms` (includes fail-soft dirty-check) |
-| Physical isolation leaks | `0` | `0` (`personal_in_public_db: 0`) |
-| Automated test count | Baseline CI suite | `116/116` (`0` `ResourceWarning`) |
+| Metric | `v0.3.1` | `v0.4.2` | `v0.4.3` |
+|---|---|---|---|
+| Setup & Packaging | Manual JSON + script paths | `pip install .`, `mnemosine init`/`doctor` | `pip install .`, `mnemosine init`/`doctor` |
+| Schema / Write TX | `user_version=2` (`DEFERRED`) | `user_version=3` (`BEGIN IMMEDIATE`) | `user_version=3` + `idx_chunks_supersedes` |
+| `MCP_TOOLS` est. tokens | `~1,452` | `1,452` | `952` (`-34.4%`) |
+| `search_memory` top-5 est. tokens | `636` | `552` | `506` (`-20.4%` vs `v0.3.1`) |
+| `search_index` est. tokens | `214` | `193` (`65.1%` prog) | `169` (`66.5%` prog TSV) |
+| Repeated `search_memory` turn tokens | `565` (full re-send) | `133` (`76.4%` savings) | `103` (`80.2%` savings) |
+| Latency with `record_usage=True` (Win NTFS) | n/a | `204.68 ms` | `15.43 ms` (`13.3x` faster) |
+| Avg latency without usage (pure FTS5) | `3.96 ms` | `5.27 ms` Win (`1.29 ms` Linux) | `5.89 ms` Win NTFS |
+| Physical isolation leaks | `0` | `0` (`personal_in_public_db: 0`) | `0` (`personal_in_public_db: 0`) |
+| Automated test count | Baseline CI suite | `116/116` (`0` `ResourceWarning`) | `125/125` (`0` `ResourceWarning`) |
 
 ---
 
