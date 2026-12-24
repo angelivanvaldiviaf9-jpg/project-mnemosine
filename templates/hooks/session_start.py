@@ -76,12 +76,25 @@ def _count_pending_queue(
     return len(seen_fps)
 
 
-def _find_repo_root() -> Path:
+def _ensure_mnemosine_importable() -> bool:
+    try:
+        import mnemosine  # noqa: F401
+        return True
+    except ImportError:
+        pass
     here = Path(__file__).resolve()
     for parent in here.parents:
-        if (parent / "src" / "mnemosine" / "config.py").exists():
-            return parent
-    return Path.cwd()
+        src_dir = parent / "src"
+        if (src_dir / "mnemosine" / "config.py").exists():
+            if str(src_dir) not in sys.path:
+                sys.path.insert(0, str(src_dir))
+            try:
+                import mnemosine  # noqa: F401
+                return True
+            except ImportError:
+                break
+    sys.stderr.write("[session_start] project-mnemosine not installed; run `pip install project-mnemosine` or `pip install .`.\n")
+    return False
 
 
 def _iter_bounded_lines(path: Path, max_bytes: int = MAX_SCAN_BYTES):
@@ -104,10 +117,7 @@ def main() -> None:
     except Exception as exc:
         sys.stderr.write(f"[session_start] stdin read warning: {exc}\n")
 
-    root = _find_repo_root()
-    src_dir = root / "src"
-    if src_dir.exists() and str(src_dir) not in sys.path:
-        sys.path.insert(0, str(src_dir))
+    pkg_ok = _ensure_mnemosine_importable()
 
     cfg: dict | None = None
     tasks_file: Path | None = None
@@ -118,24 +128,25 @@ def main() -> None:
     personal_check_fn = None
     fp_fn = None
     strip_zw_fn = None
-    config_failed = False
-    try:
-        from mnemosine.config import load_config
-        from mnemosine import consolidator as mn_consolidator, engine as mn_engine
-        cfg = load_config()
-        tasks_file = Path(cfg["tasks_path"])
-        inbox_map = cfg.get("inbox_by_compartment") or {}
-        # Never touch `personal` inbox in SessionStart
-        public_inboxes = [Path(inbox_map[c]) for c in ("style", "technical", "academic") if c in inbox_map]
-        queue_threshold = max(1, int(cfg.get("consolidation_queue_threshold", 8)))
-        queue_file = mn_engine.resolve_runtime_dir(cfg) / "consolidation_queue.jsonl"
-        normalize_fn = mn_engine.normalize_text
-        strip_zw_fn = mn_engine.strip_zero_width
-        personal_check_fn = mn_consolidator._is_personal_queue_entry
-        fp_fn = mn_consolidator._queue_entry_fingerprint
-    except Exception as exc:
-        config_failed = True
-        sys.stderr.write(f"[session_start] Config load error (skipping examples fallback): {type(exc).__name__}: {exc}\n")
+    config_failed = not pkg_ok
+    if pkg_ok:
+        try:
+            from mnemosine.config import load_config
+            from mnemosine import consolidator as mn_consolidator, engine as mn_engine
+            cfg = load_config()
+            tasks_file = Path(cfg["tasks_path"])
+            inbox_map = cfg.get("inbox_by_compartment") or {}
+            # Never touch `personal` inbox in SessionStart
+            public_inboxes = [Path(inbox_map[c]) for c in ("style", "technical", "academic") if c in inbox_map]
+            queue_threshold = max(1, int(cfg.get("consolidation_queue_threshold", 8)))
+            queue_file = mn_engine.resolve_runtime_dir(cfg) / "consolidation_queue.jsonl"
+            normalize_fn = mn_engine.normalize_text
+            strip_zw_fn = mn_engine.strip_zero_width
+            personal_check_fn = mn_consolidator._is_personal_queue_entry
+            fp_fn = mn_consolidator._queue_entry_fingerprint
+        except Exception as exc:
+            config_failed = True
+            sys.stderr.write(f"[session_start] Config load error (skipping examples fallback): {type(exc).__name__}: {exc}\n")
 
     high_lines: list[int] = []
     if tasks_file and tasks_file.exists():

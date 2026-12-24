@@ -13,8 +13,11 @@ import posixpath
 import re
 import sys
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+VALIDATOR_PROFILES = ("none", "minimal", "academic")
 
 if hasattr(sys.stdin, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
@@ -53,6 +56,17 @@ _UNSAFE_XML_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.I)
 
 class UnverifiableFileError(ValueError):
     """Raised when an OOXML package is corrupt, incomplete, unsafe, or exceeds size limits."""
+
+
+_OOXML_ERRORS = (
+    UnverifiableFileError,
+    zipfile.BadZipFile,
+    zlib.error,
+    RuntimeError,
+    KeyError,
+    ET.ParseError,
+    OSError,
+)
 
 
 def _validate_zip_limits(zf: zipfile.ZipFile) -> None:
@@ -361,10 +375,11 @@ def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
                         joined = "".join(parts).strip()
                         if joined:
                             text_blocks.append((f"slide {snum}", joined))
-    except (UnverifiableFileError, zipfile.BadZipFile, KeyError, ET.ParseError, OSError) as exc:
+    except _OOXML_ERRORS as exc:
         return {
             "file": str(path),
             "type": "pptx",
+            "profile": "academic",
             "ok": False,
             "status": "UNVERIFIABLE",
             "error": str(exc),
@@ -375,6 +390,7 @@ def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
     return {
         "file": str(path),
         "type": "pptx",
+        "profile": "academic",
         "slides": slides_count,
         "min_pt": min(sizes_seen) if sizes_seen else None,
         "max_pt": max(sizes_seen) if sizes_seen else None,
@@ -487,22 +503,81 @@ def validate_java(path: Path | None = None, code: str | None = None) -> dict:
     return {"file": str(path) if path else "<inline>", "type": "java", "ok": len(findings) == 0, "findings": findings}
 
 
-def validate_file(path_str: str) -> dict:
+def _validate_ooxml_minimal(path: Path, ext: str) -> dict:
+    kind = ext.lstrip(".")
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            _validate_zip_limits(zf)
+            names = set(zf.namelist())
+            if ext == ".docx":
+                if "word/document.xml" not in names:
+                    raise UnverifiableFileError("Missing required word/document.xml in DOCX package")
+                targets = ["word/document.xml"]
+                targets.extend(sorted(n for n in names if re.match(r"word/(?:header|footer)\d*\.xml$", n)))
+            else:
+                targets = sorted(
+                    [n for n in names if re.match(r"ppt/slides/slide\d+\.xml$", n)],
+                    key=lambda x: int(re.search(r"(\d+)", x).group(1)),
+                )
+                if not targets:
+                    raise UnverifiableFileError("PPTX contains no slides")
+            for member in targets:
+                _safe_read_xml_member(zf, member)
+    except _OOXML_ERRORS as exc:
+        return {
+            "file": str(path),
+            "type": kind,
+            "profile": "minimal",
+            "ok": False,
+            "status": "UNVERIFIABLE",
+            "error": str(exc),
+            "findings": [],
+        }
+    return {
+        "file": str(path),
+        "type": kind,
+        "profile": "minimal",
+        "ok": True,
+        "status": "PASS",
+        "findings": [],
+    }
+
+
+def validate_file(path_str: str, profile: str = "academic") -> dict:
+    prof = str(profile or "academic").strip().lower()
+    if prof not in VALIDATOR_PROFILES:
+        raise ValueError(f"Invalid validator profile {profile!r}; expected one of {VALIDATOR_PROFILES}")
+    if prof == "none":
+        return {"file": path_str, "ok": True, "status": "SKIPPED", "findings": [], "profile": "none"}
+
     p = Path(path_str)
     if not p.exists():
-        return {"file": path_str, "ok": False, "error": "File not found", "findings": []}
+        return {"file": path_str, "ok": False, "error": "File not found", "findings": [], "profile": prof}
     ext = p.suffix.lower()
+    if prof == "minimal":
+        if ext in (".docx", ".pptx"):
+            return _validate_ooxml_minimal(p, ext)
+        try:
+            with p.open("rb") as fh:
+                fh.read(1)
+        except OSError as exc:
+            return {"file": str(p), "type": ext.lstrip(".") or "txt", "profile": "minimal", "ok": False, "status": "UNVERIFIABLE", "error": str(exc), "findings": []}
+        return {"file": str(p), "type": ext.lstrip(".") or "txt", "profile": "minimal", "ok": True, "status": "PASS", "findings": []}
+
     if ext == ".pptx":
         return validate_pptx(p)
     if ext == ".java":
-        return validate_java(path=p)
+        res = validate_java(path=p)
+        res["profile"] = "academic"
+        return res
     if ext == ".docx":
         try:
             blocks = _extract_docx_blocks(p)
-        except (UnverifiableFileError, zipfile.BadZipFile, KeyError, ET.ParseError, OSError) as exc:
+        except _OOXML_ERRORS as exc:
             return {
                 "file": str(p),
                 "type": "docx",
+                "profile": "academic",
                 "ok": False,
                 "status": "UNVERIFIABLE",
                 "error": str(exc),
@@ -512,6 +587,7 @@ def validate_file(path_str: str) -> dict:
         return {
             "file": str(p),
             "type": "docx",
+            "profile": "academic",
             "blocks": len(blocks),
             "ok": len(f) == 0,
             "status": "PASS" if len(f) == 0 else "FAIL",
@@ -520,7 +596,14 @@ def validate_file(path_str: str) -> dict:
     text = p.read_text(encoding="utf-8", errors="replace")
     blocks = [(f"line {i}", l) for i, l in enumerate(text.splitlines(), start=1) if l.strip()]
     f = analyze_text_blocks(blocks)
-    return {"file": str(p), "type": ext.lstrip(".") or "txt", "ok": len(f) == 0, "findings": f}
+    return {
+        "file": str(p),
+        "type": ext.lstrip(".") or "txt",
+        "profile": "academic",
+        "ok": len(f) == 0,
+        "status": "PASS" if len(f) == 0 else "FAIL",
+        "findings": f,
+    }
 
 
 def main() -> None:
@@ -528,17 +611,29 @@ def main() -> None:
     parser.add_argument("path", nargs="?", help="File path (.docx, .pptx, .java, .md, .txt)")
     parser.add_argument("--text", help="Inline text to scan for style compliance")
     parser.add_argument("--java-text", help="Inline Java code to validate Allman style")
+    parser.add_argument("--profile", choices=VALIDATOR_PROFILES, default="academic", help="Validation preset (default: academic)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
     if args.text is not None:
-        blocks = [(f"line {i}", l) for i, l in enumerate(args.text.splitlines(), start=1) if l.strip()]
-        f = analyze_text_blocks(blocks)
-        res = {"file": "<inline>", "type": "text", "ok": len(f) == 0, "findings": f}
+        if args.profile == "none":
+            res = {"file": "<inline>", "type": "text", "profile": "none", "ok": True, "status": "SKIPPED", "findings": []}
+        elif args.profile == "minimal":
+            res = {"file": "<inline>", "type": "text", "profile": "minimal", "ok": True, "status": "PASS", "findings": []}
+        else:
+            blocks = [(f"line {i}", l) for i, l in enumerate(args.text.splitlines(), start=1) if l.strip()]
+            f = analyze_text_blocks(blocks)
+            res = {"file": "<inline>", "type": "text", "profile": "academic", "ok": len(f) == 0, "findings": f}
     elif args.java_text is not None:
-        res = validate_java(code=args.java_text)
+        if args.profile == "none":
+            res = {"file": "<inline>", "type": "java", "profile": "none", "ok": True, "status": "SKIPPED", "findings": []}
+        elif args.profile == "minimal":
+            res = {"file": "<inline>", "type": "java", "profile": "minimal", "ok": True, "status": "PASS", "findings": []}
+        else:
+            res = validate_java(code=args.java_text)
+            res["profile"] = "academic"
     elif args.path:
-        res = validate_file(args.path)
+        res = validate_file(args.path, profile=args.profile)
     else:
         parser.error("Provide a file path, --text, or --java-text")
         return
@@ -546,7 +641,7 @@ def main() -> None:
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
-        status = "PASS" if res.get("ok") else "FAIL"
+        status = res.get("status") or ("PASS" if res.get("ok") else "FAIL")
         print(f"[{status}] {res.get('file')} ({res.get('type')}) - Findings: {len(res.get('findings', []))}")
         for item in res.get("findings", []):
             print(f"  - [{item['category']}] {item['rule']} ({item['location']}): {item['snippet']}")

@@ -20,12 +20,25 @@ _STYLE_HINTS_RE = re.compile(r"\b(?:docx|word|pptx|slide|slides|em-dash|guilleme
 _TECH_HINTS_RE = re.compile(r"\b(?:java|python|sqlite|fts5|hook|mcp|commit|bug|error|test|allman|codigo|código)\b", re.I)
 
 
-def _find_src_dir() -> Path | None:
+def _ensure_mnemosine_importable() -> bool:
+    try:
+        import mnemosine  # noqa: F401
+        return True
+    except ImportError:
+        pass
     here = Path(__file__).resolve()
     for parent in here.parents:
-        if (parent / "src" / "mnemosine" / "engine.py").exists():
-            return parent / "src"
-    return None
+        src_dir = parent / "src"
+        if (src_dir / "mnemosine" / "engine.py").exists():
+            if str(src_dir) not in sys.path:
+                sys.path.insert(0, str(src_dir))
+            try:
+                import mnemosine  # noqa: F401
+                return True
+            except ImportError:
+                break
+    sys.stderr.write("[stop_session_capture] project-mnemosine not installed; run `pip install project-mnemosine` or `pip install .`.\n")
+    return False
 
 
 def _coerce_text(val: object) -> str:
@@ -108,10 +121,7 @@ def main() -> None:
             raise ValueError("Stop hook payload must be a JSON object.")
 
         if payload and os.environ.get("MNEMOSINE_NO_HOOK_STATE") != "1":
-            src_dir = _find_src_dir()
-            if src_dir is not None:
-                if str(src_dir) not in sys.path:
-                    sys.path.insert(0, str(src_dir))
+            if _ensure_mnemosine_importable():
                 from mnemosine import consolidator, engine, fsio, security
                 from mnemosine.config import load_config
 

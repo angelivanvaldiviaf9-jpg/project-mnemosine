@@ -48,12 +48,46 @@ def _l5_compartments_for_deliverable(p: Path, cfg: dict) -> list[str] | None:
     return None
 
 
-def _find_src_dir() -> Path | None:
+def _ensure_mnemosine_importable() -> bool:
+    try:
+        import mnemosine  # noqa: F401
+        return True
+    except ImportError:
+        pass
     here = Path(__file__).resolve()
     for parent in here.parents:
-        if (parent / "src" / "mnemosine" / "validator.py").exists():
-            return parent / "src"
-    return None
+        src_dir = parent / "src"
+        if (src_dir / "mnemosine" / "validator.py").exists():
+            if str(src_dir) not in sys.path:
+                sys.path.insert(0, str(src_dir))
+            try:
+                import mnemosine  # noqa: F401
+                return True
+            except ImportError:
+                break
+    sys.stderr.write("[post_write_check] project-mnemosine not installed; run `pip install project-mnemosine` or `pip install .`.\n")
+    return False
+
+
+def _extract_file_path(payload: dict) -> str:
+    for root_key in ("toolCall", "tool_call"):
+        tc = payload.get(root_key)
+        if isinstance(tc, dict):
+            for arg_key in ("args", "arguments"):
+                args = tc.get(arg_key)
+                if isinstance(args, dict):
+                    for k in ("Path", "TargetFile", "file_path", "path"):
+                        val = args.get(k)
+                        if isinstance(val, str) and val.strip():
+                            return val.strip()
+    for top_key in ("tool_input", "input"):
+        sub = payload.get(top_key)
+        if isinstance(sub, dict):
+            for k in ("file_path", "path", "Path", "TargetFile"):
+                val = sub.get(k)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return ""
 
 
 def _resolve_log_path() -> Path:
@@ -72,35 +106,45 @@ def main() -> None:
             payload = json.loads(raw)
             if not isinstance(payload, dict):
                 raise ValueError("Hook payload must be a JSON object.")
-            args = (payload.get("toolCall") or {}).get("args", {}) or {}
             cid = str(payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or "")
-            path_str = str(args.get("Path", args.get("TargetFile", "")))
+            path_str = _extract_file_path(payload)
             if path_str:
                 p = Path(path_str)
                 if p.suffix.lower() in SUPPORTED_EXTS and p.exists():
-                    src_dir = _find_src_dir()
-                    if src_dir is not None:
-                        if str(src_dir) not in sys.path:
-                            sys.path.insert(0, str(src_dir))
+                    if _ensure_mnemosine_importable():
                         from mnemosine import fsio, validator
-                        res = validator.validate_file(str(p))
+                        from mnemosine.config import load_config
+
+                        cfg: dict | None = None
+                        profile = "minimal"
+                        try:
+                            cfg = load_config()
+                            profile = str(cfg.get("validator_profile") or "minimal")
+                        except Exception as cfg_exc:
+                            sys.stderr.write(f"[post_write_check] Config fallback to minimal: {cfg_exc}\n")
+
+                        res = validator.validate_file(str(p), profile=profile)
+                        status = res.get("status") or ("PASS" if res.get("ok") else "FAIL")
+                        findings = res.get("findings", []) or []
+                        if status == "SKIPPED":
+                            sys.stdout.write(json.dumps({}, ensure_ascii=False) + "\n")
+                            sys.stdout.flush()
+                            return
+
                         log_path = _resolve_log_path()
                         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        findings = res.get("findings", []) or []
-                        status = res.get("status") or ("PASS" if res.get("ok") else "FAIL")
                         safe_p = str(p).replace("\r", " ").replace("\n", " ")
                         line = f"[{ts}] {safe_p} -> {status} ({len(findings)} findings)\n"
                         fsio.locked_append_text(log_path, line)
                         if (
-                            not res.get("error")
-                            and res.get("status") != "UNVERIFIABLE"
+                            cfg is not None
+                            and not res.get("error")
+                            and status not in ("UNVERIFIABLE", "SKIPPED")
                             and os.environ.get("MNEMOSINE_NO_HOOK_STATE") != "1"
                         ):
                             try:
                                 from mnemosine import engine
-                                from mnemosine.config import load_config
 
-                                cfg = load_config()
                                 target_comps = _l5_compartments_for_deliverable(p, cfg)
                                 if target_comps:
                                     engine.apply_recent_l5_feedback(
