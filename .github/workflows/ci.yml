@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11", "3.13"]
+        python-version: ["3.10", "3.11", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -23,3 +23,8 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Run Gen 3 benchmark
         run: python src/mnemosine/benchmark.py
+      - name: Smoke test pip install and CLI outside repo
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install --no-build-isolation --no-deps .
+          python -c "import subprocess, tempfile; d=tempfile.TemporaryDirectory(); p=d.name; assert subprocess.call(['mnemosine','--version'],cwd=p)==0; assert subprocess.call(['mnemosine','init','--dir','.mnemosine'],cwd=p)==0; assert subprocess.call(['mnemosine','doctor','--config','.mnemosine/mnemosine.config.json'],cwd=p)==0; d.cleanup()"
