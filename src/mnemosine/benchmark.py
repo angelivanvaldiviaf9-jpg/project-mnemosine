@@ -596,7 +596,8 @@ def suite_e_mcp_consolidator_and_hooks(cfg: dict, db_path: Path, priv_db_path: P
     )
     checks.append({"case": "mcp_v43_8tools_fail_closed_and_progressive", "responses": len(res_fc), "step2_ok": step2_ok, "pass": fc_ok})
 
-    # 2. Explicit read-only opt-in (--allow-personal-read, WRITE=0) + zero cross-DB ID collision
+    # 2. Explicit read-only opt-in (--allow-personal-read, WRITE=0) + no cross-DB id misrouting
+    open_read_cfg = {**cfg, "allow_personal_read": True}
     priv_rows = engine.search(
         "Alex Rivera SECRET_PERSONAL_TOKEN_991",
         compartments=["personal"],
@@ -604,15 +605,26 @@ def suite_e_mcp_consolidator_and_hooks(cfg: dict, db_path: Path, priv_db_path: P
         top_k=1,
         use_embeddings=False,
         record_usage=False,
-        cfg={**cfg, "allow_personal_read": True},
+        cfg=open_read_cfg,
         db_path=db_path,
         personal_db_path=priv_db_path,
     )
-    priv_id = priv_rows[0]["id"] if priv_rows else 1
+    priv_uid = priv_rows[0]["uid"] if priv_rows else ""
+    pub_rows = engine.search(
+        "SQLite FTS5",
+        top_k=1,
+        use_embeddings=False,
+        record_usage=False,
+        cfg={**cfg, "allow_personal_read": False},
+        db_path=db_path,
+        personal_db_path=priv_db_path,
+    )
+    pub_id = pub_rows[0]["id"] if pub_rows else 1
     reqs_opt = [
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query_personal_profile", "arguments": {"query": "Alex Rivera", "top_k": 2}}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "save_fact", "arguments": {"compartment": "personal", "project": "x", "type": "fact", "content": "write blocked"}}},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_details", "arguments": {"ids": [priv_id], "include_personal": True}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_details", "arguments": {"ids": [priv_uid], "include_personal": True}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "get_details", "arguments": {"ids": [pub_id], "include_personal": True}}},
     ]
     res_opt = _run_mcp_batch(
         reqs_opt,
@@ -623,24 +635,43 @@ def suite_e_mcp_consolidator_and_hooks(cfg: dict, db_path: Path, priv_db_path: P
             "MNEMOSINE_ALLOW_PERSONAL_WRITE": "0",
         },
     )
-    det_priv_txt = ((res_opt[2].get("result") or {}).get("content") or [{}])[0].get("text", "") if len(res_opt) > 2 else ""
+    def _detail_text(idx: int) -> str:
+        if len(res_opt) <= idx:
+            return ""
+        return ((res_opt[idx].get("result") or {}).get("content") or [{}])[0].get("text", "")
+
+    det_priv_txt = _detail_text(2)
+    det_pub_txt = _detail_text(3)
+    # `priv:` UID must reach the personal DB only; a bare public id must never
+    # resolve into the personal DB even when include_personal is set.
     no_id_collision = (
-        len(res_opt) == 3
+        len(res_opt) == 4
         and res_opt[2].get("result", {}).get("isError") is False
+        and bool(priv_uid)
         and "| personal |" in det_priv_txt
         and "| technical |" not in det_priv_txt
         and "| style |" not in det_priv_txt
         and "| academic |" not in det_priv_txt
+        and res_opt[3].get("result", {}).get("isError") is False
+        and "| personal |" not in det_pub_txt
+        and "SECRET_PERSONAL_TOKEN_991" not in det_pub_txt
     )
     opt_ok = (
-        len(res_opt) == 3
+        len(res_opt) == 4
         and res_opt[0].get("result", {}).get("isError") is False
         and "SECRET_PERSONAL_TOKEN_991" in json.dumps(res_opt[0])
         and res_opt[1].get("result", {}).get("isError") is True
         and "Access denied" in json.dumps(res_opt[1])
         and no_id_collision
     )
-    checks.append({"case": "mcp_explicit_read_no_id_collision", "priv_id": priv_id, "pass": opt_ok})
+    checks.append(
+        {
+            "case": "mcp_explicit_read_no_id_misrouting",
+            "priv_uid": priv_uid,
+            "public_id": pub_id,
+            "pass": opt_ok,
+        }
+    )
 
     # 3. Consolidator user-role filtering + decay & promotion cycle
     with tempfile.TemporaryDirectory() as tmpdir:
