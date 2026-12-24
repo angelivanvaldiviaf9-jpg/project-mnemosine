@@ -261,6 +261,146 @@ class TestSchemaAndCaps(unittest.TestCase):
             self.assertLessEqual(superseded, engine._SUPERSEDES_MAX_DEFAULT)
 
 
+class TestSupersedesExplicitLists(unittest.TestCase):
+    """Explicit UID/id lists must never be lost to defaults or storage slicing."""
+
+    @staticmethod
+    def _seed_and_override(td: str, count: int, mode: str) -> tuple[list[str], int]:
+        cfg = _make_cfg(Path(td))
+        mem = Path(cfg["memory_dir"])
+        for i in range(count):
+            (mem / "technical" / f"old{i}.md").write_text(
+                f"# Rule {i}\nDate: 2026-01-0{(i % 9) + 1} | legacy policy number {i}\n",
+                encoding="utf-8",
+            )
+        engine.index_all(cfg=cfg, force=True, use_embeddings=False)
+        conn = engine.connect_db(cfg["db_path"])
+        try:
+            rows = conn.execute(
+                "SELECT id, chunk_uid FROM chunks WHERE path LIKE '%/old%.md' ORDER BY id"
+            ).fetchall()
+        finally:
+            conn.close()
+        if mode == "uid":
+            refs = [r["chunk_uid"] for r in rows]
+        else:
+            refs = [f"id:{r['id']}" for r in rows]
+        # 2026-02-01 is newer than every seeded doc_date, so all targets are "older".
+        (mem / "technical" / "override.md").write_text(
+            f"# Override\nDate: 2026-02-01 | supersedes: {','.join(refs)}\nReplaces the rules above.\n",
+            encoding="utf-8",
+        )
+        # Plain (non-forced) index: a forced reindex would renumber ids, which would
+        # make the `id:` tokens below point at the wrong chunks.
+        engine.index_all(cfg=cfg, use_embeddings=False)
+        conn = engine.connect_db_readonly(cfg["db_path"])
+        try:
+            marked = conn.execute(
+                "SELECT COUNT(*) FROM chunks WHERE path LIKE '%/old%.md' AND validity='superseded'"
+            ).fetchone()[0]
+            stored = conn.execute(
+                "SELECT supersedes FROM chunks WHERE path LIKE '%/override.md' AND supersedes != ''"
+            ).fetchone()
+        finally:
+            conn.close()
+        return (stored["supersedes"] if stored else "").split(","), marked
+
+    def test_long_uid_list_survives_legacy_120_char_clip(self) -> None:
+        """11 UIDs are 241 chars: the old fixed-width slice halved the last UID."""
+        with tempfile.TemporaryDirectory() as td:
+            tokens, marked = self._seed_and_override(td, 11, "uid")
+            self.assertEqual(len(tokens), 11)
+            self.assertTrue(all(len(t) == 20 and t.startswith("pub:") for t in tokens), tokens)
+            self.assertEqual(marked, 11)
+
+    def test_explicit_tokens_are_not_bound_by_default_fuzzy_cap(self) -> None:
+        """The default blast-radius cap only applies to fuzzy text matches."""
+        with tempfile.TemporaryDirectory() as td:
+            tokens, marked = self._seed_and_override(td, 12, "id")
+            self.assertGreater(len(tokens), engine._SUPERSEDES_MAX_DEFAULT)
+            self.assertEqual(marked, 12)
+
+
+    def test_save_fact_keeps_long_explicit_list_intact(self) -> None:
+        """The CLI/MCP write path used to byte-slice the list at 120 chars."""
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            mem = Path(cfg["memory_dir"])
+            for i in range(11):
+                (mem / "technical" / f"old{i}.md").write_text(
+                    f"# Rule {i}\nDate: 2026-01-0{(i % 9) + 1} | legacy policy {i}\n",
+                    encoding="utf-8",
+                )
+            engine.index_all(cfg=cfg, force=True, use_embeddings=False)
+            conn = engine.connect_db(cfg["db_path"])
+            try:
+                refs = [r["chunk_uid"] for r in conn.execute(
+                    "SELECT chunk_uid FROM chunks WHERE path LIKE '%/old%.md' AND validity='active'"
+                ).fetchall()]
+            finally:
+                conn.close()
+            joined = ",".join(refs)
+            self.assertGreater(len(joined), 120)
+            res = engine.save_fact(
+                "technical", "proj", "fact", "retire these", supersedes=joined, cfg=cfg
+            )
+            self.assertEqual(res["supersedes"], joined)
+            conn = engine.connect_db_readonly(cfg["db_path"])
+            try:
+                marked = conn.execute(
+                    "SELECT COUNT(*) FROM chunks WHERE path LIKE '%/old%.md' AND validity='superseded'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(marked, len(refs))
+
+    def test_mixed_list_applies_explicit_and_fuzzy_targets(self) -> None:
+        """`pub:<uid>, old wording` used to match nothing at all."""
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            mem = Path(cfg["memory_dir"])
+            (mem / "technical" / "alpha.md").write_text(
+                "# Alpha\nDate: 2026-01-01 | alpha topic note\n", encoding="utf-8"
+            )
+            (mem / "technical" / "beta.md").write_text(
+                "# Beta\nDate: 2026-01-02 | beta legacy wording\n", encoding="utf-8"
+            )
+            engine.index_all(cfg=cfg, force=True, use_embeddings=False)
+            conn = engine.connect_db(cfg["db_path"])
+            try:
+                uid = conn.execute(
+                    "SELECT chunk_uid FROM chunks WHERE path LIKE '%/alpha.md%'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            (mem / "technical" / "mix.md").write_text(
+                f"# Mix\nDate: 2026-02-01 | supersedes: {uid}, beta legacy wording\nNewest.\n",
+                encoding="utf-8",
+            )
+            engine.index_all(cfg=cfg, use_embeddings=False)
+            conn = engine.connect_db_readonly(cfg["db_path"])
+            try:
+                rows = dict(
+                    (Path(r["path"]).name, r["validity"])
+                    for r in conn.execute(
+                        "SELECT path, validity FROM chunks WHERE path LIKE '%/alpha.md%' "
+                        "OR path LIKE '%/beta.md%'"
+                    ).fetchall()
+                )
+            finally:
+                conn.close()
+            self.assertEqual(rows.get("alpha.md"), "superseded")
+            self.assertEqual(rows.get("beta.md"), "superseded")
+
+    def test_clip_supersedes_never_halves_a_token(self) -> None:
+        refs = ",".join(f"pub:{i:016x}" for i in range(30))
+        clipped = engine.clip_supersedes(refs)
+        self.assertLessEqual(len(clipped), engine._SUPERSEDES_MAX_CHARS)
+        self.assertTrue(all(len(t) == 20 for t in clipped.split(",")), clipped)
+        # Free text keeps the legacy byte clip (it is not a reference list).
+        self.assertEqual(len(engine.clip_supersedes("x" * 2000)), engine._SUPERSEDES_MAX_CHARS)
+
+
 class TestIncrementalEmbeddingsSignature(unittest.TestCase):
     def test_dirty_sync_inherits_use_embeddings_from_cfg(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -39,7 +39,16 @@ semantic versioning.
   raising `no such column`.
 - `supersedes` resolution now has a default blast-radius cap (8 chunks per line,
   3 for consolidator output), so a fuzzy match can no longer silently retire an
-  unbounded number of chunks.
+  unbounded number of chunks. The cap applies to fuzzy text matches only:
+  explicit `pub:`/`priv:` UID and `id:` targets are always honored (bounded at 64
+  per line), and an explicit over-cap list no longer aborts the whole line.
+- Explicit `supersedes` reference lists longer than 120 characters are no longer
+  sliced in half. `_SUPERSEDES_RE` returns the whole comma-separated list as a
+  single match, so the previous fixed-width `[:120]` clip cut the last UID and
+  made every target invalid — the list silently degraded to fuzzy text matching
+  and retired nothing. Lists are now split on `,` before clipping
+  (`clip_supersedes()`), applied consistently to markdown chunking, `save_fact`
+  (CLI `mnemosine save --supersedes`) and the `save_memory` MCP tool.
 - Hook scripts validate that the imported `mnemosine` module is this project and
   print an accurate install instruction. The previous message pointed at
   `pip install project-mnemosine`, which does not exist on PyPI, while

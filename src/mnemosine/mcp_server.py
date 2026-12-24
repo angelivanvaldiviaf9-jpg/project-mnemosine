@@ -655,7 +655,14 @@ def handle_request(
                 scope = _parse_str(args.get("scope", "one_off"), 32, "scope")
                 if scope not in ALLOWED_SCOPES:
                     raise ValidationError("Disallowed scope")
-                supersedes = _parse_str(args.get("supersedes"), 120, "supersedes", required=False)
+                supersedes = engine.clip_supersedes(
+                    _parse_str(
+                        args.get("supersedes"),
+                        engine._SUPERSEDES_MAX_CHARS,
+                        "supersedes",
+                        required=False,
+                    )
+                )
                 rule = _parse_str(args.get("rule"), 400, "rule", required=False)
                 res = engine.save_fact(
                     compartment=comp,

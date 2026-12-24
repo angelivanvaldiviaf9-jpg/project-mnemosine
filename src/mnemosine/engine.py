@@ -94,6 +94,43 @@ _DIRTY_CHECK_CACHE: dict[tuple[str, bool], float] = {}
 # dozens of valid chunks from default search with no audit trail.
 _SUPERSEDES_MAX_CONSOLIDATOR = 3
 _SUPERSEDES_MAX_DEFAULT = 8
+# Explicit `pub:`/`priv:`/`id:` tokens are precise, so the fuzzy cap does not apply;
+# only an absurdly long hand-written list is rejected outright.
+_SUPERSEDES_MAX_EXPLICIT = 64
+# Storage budget for a single `supersedes:` list (whole tokens only).
+_SUPERSEDES_MAX_CHARS = 1024
+
+
+def _is_supersedes_ref(tok: str) -> bool:
+    """True for tokens that address a chunk directly (UID or numeric id)."""
+    return bool(_UID_REF_RE.match(tok) or _PUBLIC_UID_RE.match(tok) or _LEGACY_ID_RE.match(tok))
+
+
+def clip_supersedes(value: str, limit: int = _SUPERSEDES_MAX_CHARS) -> str:
+    """Clips a `supersedes` value without ever leaving a half-written UID/id token.
+
+    A byte slice through a reference list produces a token that matches nothing,
+    which makes the whole list fall back to fuzzy text matching (i.e. silently do
+    nothing). Lists of references are therefore clipped on token boundaries.
+    """
+    value = (value or "").strip()
+    if len(value) <= limit:
+        return value
+    parts = [p.strip() for p in value.split(",") if p.strip()]
+    # Any reference in the list means a byte slice could land inside a UID/id, so
+    # clip on token boundaries (a trailing free-text token is then simply dropped).
+    if len(parts) > 1 and any(_is_supersedes_ref(p) for p in parts):
+        kept: list[str] = []
+        used = 0
+        for tok in parts:
+            extra = len(tok) + (1 if kept else 0)
+            if used + extra > limit:
+                break
+            kept.append(tok)
+            used += extra
+        if kept:
+            return ",".join(kept)
+    return value[:limit]
 
 
 def reset_dirty_check_cache() -> None:
@@ -701,13 +738,27 @@ def chunk_markdown(
             m_scope = _SCOPE_RE.search(meta_norm)
             scope = m_scope.group(1).lower() if m_scope else ("one_off" if is_inbox else "global_rule")
             sup_matches = [m.strip() for m in _SUPERSEDES_RE.findall(meta_text) if m.strip()]
-            if len(sup_matches) > 1 and all(
-                _PUBLIC_UID_RE.match(x) or _STRICT_ID_RE.match(x) for x in sup_matches
+            # One `supersedes:` line holds a comma-separated list, so split it before
+            # deciding whether this is a UID list or free text: slicing the joined
+            # string at a fixed width used to cut the last UID in half, which made the
+            # whole list invalid and silently non-operative.
+            sup_tokens: list[str] = []
+            for raw_sup in sup_matches:
+                sup_tokens.extend(p.strip() for p in raw_sup.split(",") if p.strip())
+            if len(sup_tokens) > 1 and all(
+                _PUBLIC_UID_RE.match(x) or _STRICT_ID_RE.match(x) for x in sup_tokens
             ):
-                dedup_sups = list(dict.fromkeys(sup_matches))
-                supersedes = ",".join(dedup_sups)[:260]
+                dedup_sups = list(dict.fromkeys(sup_tokens))
+                joined = ",".join(dedup_sups)
+                supersedes = clip_supersedes(joined)
+                if len(supersedes) < len(joined):
+                    sys.stderr.write(
+                        f"[mnemosine] supersedes list truncated to "
+                        f"{supersedes.count(',') + 1}/{len(dedup_sups)} tokens "
+                        f"({_SUPERSEDES_MAX_CHARS} char limit) in {rel_path}.\n"
+                    )
             else:
-                supersedes = sup_matches[0][:120] if sup_matches else ""
+                supersedes = clip_supersedes(sup_matches[0], 120) if sup_matches else ""
 
             m_date = re.search(r"(\d{4}-\d{2}-\d{2})", meta_text[:200] or part[:200])
             chunk_date = m_date.group(1) if m_date else doc_date
@@ -1021,17 +1072,14 @@ def _apply_supersedes(
         if eff_strict and src_comp not in COMPARTMENTS_PUBLIC:
             continue
 
-        raw_parts = [p.strip() for p in sup_raw.split(",") if p.strip()]
-        if eff_strict or (
-            len(raw_parts) > 1
-            and all(_UID_REF_RE.match(p) or _LEGACY_ID_RE.match(p) for p in raw_parts)
-        ):
-            tokens = raw_parts
-        else:
-            tokens = [sup_raw]
+        # Classify every comma-separated token on its own: a mixed list such as
+        # "pub:<uid>, old policy note" used to be treated as one long fuzzy string
+        # (matching nothing), so the UID half was silently ignored.
+        tokens = [p.strip() for p in sup_raw.split(",") if p.strip()] or [sup_raw]
 
         pool = [c for c in by_comp.get(src_comp, [])]
-        src_matches: set[int] = set()
+        explicit_matches: set[int] = set()
+        fuzzy_matches: set[int] = set()
         for tok in tokens:
             if eff_strict:
                 if _PUBLIC_UID_RE.match(tok):
@@ -1041,7 +1089,7 @@ def _apply_supersedes(
                             and str(cand["validity"] or "") != "superseded"
                             and _is_valid_uid_target(cand, src)
                         ):
-                            src_matches.add(int(cand["id"]))
+                            explicit_matches.add(int(cand["id"]))
                 elif m_sid := _STRICT_ID_RE.match(tok):
                     target_id = int(m_sid.group(1))
                     for cand in pool:
@@ -1050,7 +1098,7 @@ def _apply_supersedes(
                             and str(cand["validity"] or "") != "superseded"
                             and _is_strictly_older(cand, src)
                         ):
-                            src_matches.add(target_id)
+                            explicit_matches.add(target_id)
                 else:
                     sys.stderr.write(
                         f"[mnemosine] Rejected non-strict supersedes token {tok!r} on chunk id={src['id']}.\n"
@@ -1064,7 +1112,7 @@ def _apply_supersedes(
                         and str(cand["validity"] or "") != "superseded"
                         and _is_valid_uid_target(cand, src)
                     ):
-                        src_matches.add(int(cand["id"]))
+                        explicit_matches.add(int(cand["id"]))
                 continue
             m_id = _LEGACY_ID_RE.match(tok)
             if m_id:
@@ -1075,7 +1123,7 @@ def _apply_supersedes(
                         and str(cand["validity"] or "") != "superseded"
                         and _is_strictly_older(cand, src)
                     ):
-                        src_matches.add(target_id)
+                        explicit_matches.add(target_id)
                 continue
             sup_norm = normalize_text(tok).strip()
             if len(sup_norm) < 4:
@@ -1085,15 +1133,39 @@ def _apply_supersedes(
                     continue
                 head_norm = normalize_text(str(cand["heading"] or ""))
                 if sup_norm in head_norm or sup_norm in str(cand["text_norm"] or ""):
-                    src_matches.add(int(cand["id"]))
+                    fuzzy_matches.add(int(cand["id"]))
 
-        if eff_max is not None and len(src_matches) > eff_max:
+        if max_affected is not None:
+            # Caller-supplied blast radius (e.g. consolidator output) covers every
+            # token type: abort the whole source instead of applying part of it.
+            combined = explicit_matches | fuzzy_matches
+            if len(combined) > max_affected:
+                sys.stderr.write(
+                    f"[mnemosine] Aborted supersedes on chunk id={src['id']}: "
+                    f"{len(combined)} candidates exceed max_affected={max_affected}.\n"
+                )
+                continue
+            to_mark.update(combined)
+            continue
+
+        # Default policy: exact tokens are always honored (bounded separately),
+        # fuzzy text matches are capped and dropped (never silently applied).
+        if len(explicit_matches) > _SUPERSEDES_MAX_EXPLICIT:
             sys.stderr.write(
                 f"[mnemosine] Aborted supersedes on chunk id={src['id']}: "
-                f"{len(src_matches)} candidates exceed max_affected={eff_max}.\n"
+                f"{len(explicit_matches)} explicit tokens exceed "
+                f"{_SUPERSEDES_MAX_EXPLICIT}.\n"
             )
             continue
-        to_mark.update(src_matches)
+        if len(fuzzy_matches) > eff_max:
+            sys.stderr.write(
+                f"[mnemosine] Ignored fuzzy supersedes on chunk id={src['id']}: "
+                f"{len(fuzzy_matches)} text matches exceed max_affected={eff_max} "
+                "(kept explicit UID/id targets; use UIDs to be precise).\n"
+            )
+        else:
+            to_mark.update(fuzzy_matches)
+        to_mark.update(explicit_matches)
 
     if not to_mark:
         return 0
@@ -2690,9 +2762,11 @@ def save_fact(
         escape_brackets=True,
         neutralize_meta=True,
     )
-    sup_sane = sanitize_free_text(
-        supersedes, single_line=True, escape_pipes=True, escape_brackets=True, neutralize_meta=True
-    )[:120]
+    sup_sane = clip_supersedes(
+        sanitize_free_text(
+            supersedes, single_line=True, escape_pipes=True, escape_brackets=True, neutralize_meta=True
+        )
+    )
     rule_sane = sanitize_free_text(
         rule, single_line=True, escape_pipes=True, escape_brackets=True, neutralize_meta=True
     )[:400]

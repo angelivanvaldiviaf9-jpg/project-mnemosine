@@ -100,9 +100,17 @@ corrections must survive restarts.
 - **Write destinations** must resolve (after symlink resolution) inside
   `memory_dir` *and* classify to the expected compartment, otherwise the write is
   rejected before touching disk.
-- **`supersedes` blast radius** is capped (8 chunks per memory line, 3 for
-  consolidator-generated lines); the whole update is aborted when the cap is
-  exceeded so a fuzzy match can never silently retire an unbounded set of chunks.
+- **`supersedes` blast radius**: explicit targets are the escape hatch, fuzzy
+  text matches are the risk. A free-text `supersedes:` value is capped at 8
+  matched chunks per memory line (3 for consolidator-generated lines); when it
+  would exceed the cap the fuzzy matches are dropped and reported on stderr,
+  never silently applied. Explicit `pub:`/`priv:` UIDs and `id:` numbers are
+  always honored (up to 64 per line) and are not subject to that cap, so
+  "retire exactly these" keeps working. A caller-supplied `max_affected`
+  (consolidator output, `--strict-supersedes`) still bounds the combined set and
+  aborts the whole line instead of applying part of it. Reference lists are
+  stored whole-token up to 1024 characters; the last complete token is kept, so
+  a long list never degrades into a truncated UID that matches nothing.
 - **`templates/hooks/guard_destructive.py` is advisory**, not a sandbox: it is a
   denylist over shell command text and can be bypassed by obfuscation. Treat it as
   a speed bump that prompts for confirmation on the common destructive patterns.
