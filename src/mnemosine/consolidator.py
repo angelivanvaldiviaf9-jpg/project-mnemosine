@@ -1238,48 +1238,52 @@ def process_consolidation_queue(
     skipped_corrupt = 0
     skipped_personal = 0
     read_bytes = 0
-    with q_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
-        while read_bytes < MAX_QUEUE_SCAN_BYTES:
-            line = fh.readline(min(65536, MAX_QUEUE_SCAN_BYTES - read_bytes))
-            if not line:
-                break
-            line_bytes = len(line.encode("utf-8", errors="ignore"))
-            if read_bytes + line_bytes >= MAX_QUEUE_SCAN_BYTES and not line.endswith("\n"):
-                break
-            read_bytes += line_bytes
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError:
-                skipped_corrupt += 1
-                continue
-            if not isinstance(obj, dict):
-                skipped_corrupt += 1
-                continue
-            fp = _queue_entry_fingerprint(obj, stripped)
-            if obj.get("consolidated") is True:
-                discard_consolidated_counts[fp] += 1
-                continue
-            txt = engine.strip_zero_width(str(obj.get("text") or "")).strip()
-            if not txt:
-                continue
-            if _is_personal_queue_entry(obj, txt, cfg=cfg):
-                skipped_personal += 1
-                discard_personal_counts[fp] += 1
-                continue
-            is_new_fp = fp not in processed_counts
-            add_chars = (len(txt) + (1 if texts else 0)) if is_new_fp else 0
-            if texts and (len(texts) >= max(1, int(max_batch_items)) or (is_new_fp and cur_chars + add_chars > max(1, int(max_batch_chars)))):
-                break
-            processed_counts[fp] += 1
-            cid_val = str(obj.get("conversation_id") or "").strip()
-            if cid_val and cid_val.lower() != "unknown":
-                seen_cids.add(cid_val)
-            if is_new_fp:
-                texts.append(txt)
-                cur_chars += add_chars
+    engine._write_runtime_meta(q_path.parent, cfg=cfg)
+    with fsio.file_lock(q_path, timeout=2.0):
+        if not q_path.exists():
+            return {"status": "empty_queue", "processed": 0, "skipped_corrupt": 0, "skipped_personal": 0, "remaining": 0}
+        with q_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            while read_bytes < MAX_QUEUE_SCAN_BYTES:
+                line = fh.readline(min(65536, MAX_QUEUE_SCAN_BYTES - read_bytes))
+                if not line:
+                    break
+                line_bytes = len(line.encode("utf-8", errors="ignore"))
+                if read_bytes + line_bytes >= MAX_QUEUE_SCAN_BYTES and not line.endswith("\n"):
+                    break
+                read_bytes += line_bytes
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    skipped_corrupt += 1
+                    continue
+                if not isinstance(obj, dict):
+                    skipped_corrupt += 1
+                    continue
+                fp = _queue_entry_fingerprint(obj, stripped)
+                if obj.get("consolidated") is True:
+                    discard_consolidated_counts[fp] += 1
+                    continue
+                txt = engine.strip_zero_width(str(obj.get("text") or "")).strip()
+                if not txt:
+                    continue
+                if _is_personal_queue_entry(obj, txt, cfg=cfg):
+                    skipped_personal += 1
+                    discard_personal_counts[fp] += 1
+                    continue
+                is_new_fp = fp not in processed_counts
+                add_chars = (len(txt) + (1 if texts else 0)) if is_new_fp else 0
+                if texts and (len(texts) >= max(1, int(max_batch_items)) or (is_new_fp and cur_chars + add_chars > max(1, int(max_batch_chars)))):
+                    break
+                processed_counts[fp] += 1
+                cid_val = str(obj.get("conversation_id") or "").strip()
+                if cid_val and cid_val.lower() != "unknown":
+                    seen_cids.add(cid_val)
+                if is_new_fp:
+                    texts.append(txt)
+                    cur_chars += add_chars
 
     discard_total = discard_personal_counts + discard_consolidated_counts
     if not texts:

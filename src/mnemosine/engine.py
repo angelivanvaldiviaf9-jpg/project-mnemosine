@@ -39,7 +39,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from mnemosine import fsio, security
-from mnemosine.config import load_config
+from mnemosine.config import assert_distinct_db_paths, load_config, resolve_runtime_dir
 from mnemosine.security import (
     ALLOWED_EPISODE_STATES,
     ALLOWED_FACT_TYPES,
@@ -448,14 +448,22 @@ def connect_db(
 def connect_db_readonly(db_path: Path) -> sqlite3.Connection:
     """Opens an existing SQLite DB in strict read-only mode without running DDL or migrations."""
     db_path = Path(db_path)
-    if db_path.is_file() and db_path.stat().st_size == 0:
+    if not db_path.exists() or not db_path.is_file():
+        raise FileNotFoundError(f"SQLite database file not found: {db_path}")
+    if db_path.stat().st_size == 0:
         raise sqlite3.DatabaseError(f"Empty SQLite database file: {db_path.name}")
     uri = f"{db_path.resolve().as_uri()}?mode=ro"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=15)
     except sqlite3.OperationalError:
+        if not db_path.exists() or not db_path.is_file():
+            raise FileNotFoundError(f"SQLite database file not found: {db_path}") from None
         conn = sqlite3.connect(str(db_path), timeout=15)
-        conn.execute("PRAGMA query_only=ON;")
+        try:
+            conn.execute("PRAGMA query_only=ON;")
+        except BaseException:
+            conn.close()
+            raise
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -1241,7 +1249,7 @@ def _insert_chunks_rows(
     embs: list[list[float] | None],
     *,
     seen_occ: dict[str, int] | None = None,
-    prev_meta_by_uid: dict[str, tuple[int, str, float, str, str]] | None = None,
+    prev_meta_by_uid: dict[str, tuple] | None = None,
     prev_meta_legacy: dict[tuple[str, int], tuple[int, str, float]] | None = None,
     default_source: str = "file",
 ) -> None:
@@ -1263,10 +1271,16 @@ def _insert_chunks_rows(
         base_util = float(c["initial_utility"]) if "initial_utility" in c else 1.0
         chunk_src = str(c.get("source") or "")
         acc_cnt, last_acc, util, created_at, src_val = 0, "", base_util, now_iso, chunk_src or default_source
+        validity_val = c["validity"]
         if prev_meta_by_uid and chunk_uid in prev_meta_by_uid:
-            acc_cnt, last_acc, util, prev_created, prev_src = prev_meta_by_uid[chunk_uid]
+            pm = prev_meta_by_uid[chunk_uid]
+            acc_cnt, last_acc, util, prev_created, prev_src = pm[:5]
+            prev_validity = pm[5] if len(pm) >= 6 else ""
             created_at = prev_created or now_iso
             src_val = chunk_src or prev_src or default_source
+            if prev_src == "gc_archived" and prev_validity == "historical" and validity_val == "active":
+                validity_val = "historical"
+                src_val = "gc_archived"
         elif prev_meta_legacy and (c["heading"], c["line_start"]) in prev_meta_legacy:
             acc_cnt, last_acc, util = prev_meta_legacy[(c["heading"], c["line_start"])]
 
@@ -1287,7 +1301,7 @@ def _insert_chunks_rows(
                 c["line_start"],
                 c["line_end"],
                 c["doc_date"],
-                c["validity"],
+                validity_val,
                 c.get("scope", "global_rule"),
                 acc_cnt,
                 last_acc,
@@ -1333,10 +1347,10 @@ def index_file(
 
     content, _ = scrub_secrets(raw_content)
 
-    prev_meta_by_uid: dict[str, tuple[int, str, float, str, str]] = {}
+    prev_meta_by_uid: dict[str, tuple[int, str, float, str, str, str]] = {}
     prev_meta_legacy: dict[tuple[str, int], tuple[int, str, float]] = {}
     for pr in conn.execute(
-        "SELECT chunk_uid, heading, line_start, access_count, last_accessed, utility, created_at, source FROM chunks WHERE path = ?",
+        "SELECT chunk_uid, heading, line_start, access_count, last_accessed, utility, created_at, source, validity FROM chunks WHERE path = ?",
         (rel,),
     ).fetchall():
         acc_v = int(pr["access_count"] or 0)
@@ -1344,7 +1358,9 @@ def index_file(
         util_v = float(pr["utility"] if pr["utility"] is not None else 1.0)
         uid_v = str(pr["chunk_uid"] or "")
         if uid_v:
-            prev_meta_by_uid[uid_v] = (acc_v, last_v, util_v, str(pr["created_at"] or ""), str(pr["source"] or "file"))
+            prev_meta_by_uid[uid_v] = (
+                acc_v, last_v, util_v, str(pr["created_at"] or ""), str(pr["source"] or "file"), str(pr["validity"] or "")
+            )
         else:
             prev_meta_legacy[(pr["heading"], pr["line_start"])] = (acc_v, last_v, util_v)
 
@@ -1601,6 +1617,7 @@ def index_all(
     cfg = cfg or load_config()
     target_db = db_path or cfg["db_path"]
     target_priv_db = personal_db_path or cfg["personal_db_path"]
+    assert_distinct_db_paths(target_db, target_priv_db)
     use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
 
     if not cfg["memory_dir"].exists() and not prune:
@@ -1929,6 +1946,8 @@ def _sync_dirty_files_if_needed(
                 db_meta = {str(r["path"]): (float(r["mtime"] or 0.0), 0, -1) for r in rows}
         finally:
             conn_ro.close()
+    except FileNotFoundError:
+        return {"synced": 0, "removed": 0}
     except sqlite3.DatabaseError as exc:
         if _is_corruption_error(exc):
             return {"synced": 0, "removed": 0}
@@ -2101,6 +2120,8 @@ def search(
                 finally:
                     conn_pub.close()
                 break
+            except FileNotFoundError:
+                break
             except sqlite3.DatabaseError as exc:
                 if attempt == 0 and _recover_corrupt_db_if_needed(target_db, exc, cfg, target_db, target_priv_db):
                     continue
@@ -2114,6 +2135,8 @@ def search(
                     results.extend(_search_conn(conn_priv, ["personal"], tokens, q_vec, preview_only=_preview_only))
                 finally:
                     conn_priv.close()
+                break
+            except FileNotFoundError:
                 break
             except sqlite3.DatabaseError as exc:
                 if attempt == 0 and _recover_corrupt_db_if_needed(target_priv_db, exc, cfg, target_db, target_priv_db):
@@ -2405,6 +2428,8 @@ def get_details(
                 finally:
                     conn_pub.close()
                 break
+            except FileNotFoundError:
+                break
             except sqlite3.DatabaseError as exc:
                 if attempt == 0 and _recover_corrupt_db_if_needed(target_db, exc, cfg, target_db, target_priv_db):
                     continue
@@ -2428,6 +2453,8 @@ def get_details(
                             found_priv_uid[item["uid"]] = item
                 finally:
                     conn_priv.close()
+                break
+            except FileNotFoundError:
                 break
             except sqlite3.DatabaseError as exc:
                 if attempt == 0 and _recover_corrupt_db_if_needed(target_priv_db, exc, cfg, target_db, target_priv_db):
@@ -2473,6 +2500,18 @@ _REGISTER_QUERY_TERMS = {
 }
 
 
+def _stored_rel_path(path: Path, cfg: dict) -> str:
+    """Matches chunks.path format even when memory_dir lives outside workspace_root."""
+    p_res = Path(path).resolve()
+    ws_root = Path(cfg["workspace_root"]).resolve()
+    if p_res.is_relative_to(ws_root):
+        return p_res.relative_to(ws_root).as_posix()
+    mem_dir = Path(cfg["memory_dir"]).resolve()
+    if p_res.is_relative_to(mem_dir):
+        return p_res.relative_to(mem_dir).as_posix()
+    return p_res.name
+
+
 def get_task_guidance(
     task: str,
     compartments: list[str] | None = None,
@@ -2509,17 +2548,19 @@ def get_task_guidance(
     if not allowed:
         return {"task": task, "register": norm_reg, "dpo_pairs": [], "antibodies": [], "style_rules": [], "tokens_est": 0}
 
-    ws_root = Path(cfg["workspace_root"]).resolve()
     dpo_path = Path(cfg["dpo_dataset_path"]).resolve() if "dpo_dataset_path" in cfg else (Path(cfg["memory_dir"]) / "technical" / "dpo_dataset.jsonl").resolve()
     anti_path = Path(cfg["antibodies_path"]).resolve() if "antibodies_path" in cfg else (Path(cfg["memory_dir"]) / "technical" / "antibodies.md").resolve()
-    dpo_rel = dpo_path.relative_to(ws_root).as_posix() if dpo_path.is_relative_to(ws_root) else dpo_path.name
-    anti_rel = anti_path.relative_to(ws_root).as_posix() if anti_path.is_relative_to(ws_root) else anti_path.name
+    dpo_rel = _stored_rel_path(dpo_path, cfg)
+    anti_rel = _stored_rel_path(anti_path, cfg)
 
     query_text = f"{task} {_REGISTER_QUERY_TERMS[norm_reg]}" if norm_reg else task
     tokens = _tokenize_query(query_text)
     style_rows: list = []
     style_bm25: dict[int, float] = {}
-    conn = connect_db_readonly(target_db)
+    try:
+        conn = connect_db_readonly(target_db)
+    except FileNotFoundError:
+        return {"task": task, "register": norm_reg, "dpo_pairs": [], "antibodies": [], "style_rules": [], "tokens_est": 0}
     try:
         c_ph = ",".join("?" for _ in allowed)
         bm25_scores: dict[int, float] = {}
@@ -2694,35 +2735,6 @@ def get_task_guidance(
         "style_rules": style_out,
         "tokens_est": used_chars // 4,
     }
-
-
-def resolve_runtime_dir(cfg: dict | None = None, db_path: Path | None = None) -> Path:
-    """Returns a runtime state directory outside the workspace (honors MNEMOSINE_STATE_DIR).
-
-    When the target DB lives inside a temporary subdirectory (tests/benchmarks),
-    places runtime state under that temp root so TemporaryDirectory cleans it up.
-    """
-    env_dir = os.environ.get("MNEMOSINE_STATE_DIR", "").strip()
-    if env_dir:
-        return Path(env_dir)
-    if db_path is not None:
-        target_db = Path(db_path)
-    elif cfg is not None and cfg.get("db_path"):
-        target_db = Path(cfg["db_path"])
-    else:
-        target_db = Path(load_config()["db_path"])
-    resolved_db = target_db.resolve()
-    base_name = f"mnemosine_state_{os.getuid()}" if hasattr(os, "getuid") else "mnemosine_state"
-    db_hash = hashlib.sha256(str(resolved_db).encode("utf-8")).hexdigest()[:16]
-    try:
-        tmp_root = Path(tempfile.gettempdir()).resolve()
-        if resolved_db.is_relative_to(tmp_root):
-            rel_parts = resolved_db.relative_to(tmp_root).parts
-            if len(rel_parts) >= 2 and rel_parts[0].lower() not in (base_name.lower(), "mnemosine_state", "mnemosine_logs"):
-                return tmp_root / rel_parts[0] / ".mnemosine_runtime" / db_hash
-    except OSError:
-        pass
-    return Path(tempfile.gettempdir()) / base_name / db_hash
 
 
 def _write_runtime_meta(rt_dir: Path, cfg: dict | None = None, db_path: Path | None = None) -> None:
@@ -2946,6 +2958,7 @@ def save_fact(
 
     target_db = db_path or cfg["db_path"]
     target_priv_db = personal_db_path or cfg["personal_db_path"]
+    assert_distinct_db_paths(target_db, target_priv_db)
     use_emb = cfg.get("use_embeddings", False) if use_embeddings is None else use_embeddings
 
     proj_sane = sanitize_free_text(
@@ -3250,6 +3263,8 @@ def drift_scan(cfg: dict | None = None) -> dict:
 
         files_scanned += 1
         in_fence = False
+        fence_char = ""
+        fence_len = 0
         section_historical = False
         seen_in_file: set[str] = set()
         raw_doc = fp.read_text(encoding="utf-8", errors="replace")
@@ -3261,8 +3276,13 @@ def drift_scan(cfg: dict | None = None) -> dict:
 
         for lineno, raw_line in enumerate(raw_doc.splitlines(), start=1):
             s = raw_line.strip()
-            if s.startswith("```"):
-                in_fence = not in_fence
+            m_fence = re.match(r"^(`{3,}|~{3,})(.*)$", s)
+            if m_fence:
+                f_tok, f_rest = m_fence.group(1), m_fence.group(2)
+                if not in_fence:
+                    in_fence, fence_char, fence_len = True, f_tok[0], len(f_tok)
+                elif f_tok[0] == fence_char and len(f_tok) >= fence_len and not f_rest.strip():
+                    in_fence = False
                 continue
             if re.match(r"^#{1,3}\s+", s):
                 norm_h = normalize_text(s)
@@ -3328,7 +3348,10 @@ def drift_scan(cfg: dict | None = None) -> dict:
 def _stats_single_db(db_path: Path) -> dict:
     if not db_path.exists():
         return {"files": 0, "chunks": 0, "compartments": {}, "personal_chunks": 0}
-    conn = connect_db_readonly(db_path)
+    try:
+        conn = connect_db_readonly(db_path)
+    except FileNotFoundError:
+        return {"files": 0, "chunks": 0, "compartments": {}, "personal_chunks": 0}
     try:
         by_comp: dict[str, dict] = {}
         # Read-only connections never migrate, so tolerate pre-`embedding` schemas.
