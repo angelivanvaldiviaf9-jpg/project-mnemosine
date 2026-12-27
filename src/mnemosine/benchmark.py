@@ -37,7 +37,7 @@ REPO_ROOT = SRC_DIR.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from mnemosine import consolidator, engine, mcp_server, validator
+from mnemosine import consolidator, engine, mcp_server, style_detect, validator
 from mnemosine.config import load_config
 
 
@@ -476,6 +476,44 @@ def suite_c_validators(cfg: dict) -> dict:
     cog_res = validator.validate_file(str(cog_path))
     ep_res = validator.validate_file(str(ep_path))
 
+    # v0.5.0 checks: bilingual anti-slop separation, technical fences, DOCX structure, style profile round-trip
+    human_es = "El problema del almacenamiento en portátiles rara vez está en el tamaño del disco. Casi siempre aparece cuando se abren decenas de archivos pequeños para responder una pregunta simple. En mis pruebas del lunes tardó más de dos segundos.\n\nBajé esa espera a doce milisegundos con SQLite y FTS5. Sin GPU. Cuando el proyecto creció a ochenta notas, las consultas siguieron rápidas y predecibles."
+    slop_es = "Cabe destacar que en la actualidad la gestión de memoria constituye una piedra angular del ecosistema digital. En el vertiginoso mundo actual, es fundamental comprender cómo operan estos sistemas, permitiendo una sinergia holística. En primer lugar, no solo mejora velocidad, sino también calidad, garantizando resultados consistentes en el panorama actual."
+    human_en = "Most agent memory systems break for a boring reason: they summarize too early. Drop exact numbers, filenames, or tone markers and the next session sounds like a stranger guessing from old notes. Switching to SQLite FTS5 fixed it overnight!\n\nQueries took five milliseconds on my laptop, zero GPU required. Short notes stay short while longer design records remain intact for inspection."
+    slop_en = "It is crucial to note that persistent memory plays a pivotal role in the ever-evolving landscape of AI. This holistic framework is not only efficient, but also reliable, enabling seamless synergy. Furthermore, we leverage the power of cutting-edge solutions. Furthermore, it is a testament to robust ecosystem design. Furthermore, it unlocks the potential of workflows."
+    r_hes = style_detect.analyze_prose([("line 1", human_es)], lang="auto", register="academic")
+    r_ses = style_detect.analyze_prose([("line 1", slop_es)], lang="auto", register="academic")
+    r_hen = style_detect.analyze_prose([("line 1", human_en)], lang="auto", register="academic")
+    r_sen = style_detect.analyze_prose([("line 1", slop_en)], lang="auto", register="academic")
+    sep_gap = round(min(r_hes["score"], r_hen["score"]) - max(r_ses["score"], r_sen["score"]), 1)
+    sep_ok = (r_hes["score"] >= 82.0) and (r_hen["score"] >= 82.0) and (r_ses["score"] < 65.0) and (r_sen["score"] < 65.0) and (sep_gap >= 20.0)
+
+    tech_md = "# Storage\n\nThe indexer uses `SQLite` with `FTS5` and `--config mnemosine.config.json`.\n\n```bash\nmnemosine index --config mnemosine.config.json\n```\n\nEach `JSON` record keeps `chunk_uid`, `path`, and `scope` without dropping lines. When `dirty_check_cooldown_sec` expires, `engine.py` checks `mtime_ns` and `size` before running `PRAGMA quick_check(1)`."
+    r_tech = style_detect.analyze_prose([(f"line {i}", l) for i, l in enumerate(tech_md.splitlines(), 1)], lang="auto", register="auto", file_ext=".md")
+    tech_ok = (r_tech["register"] == "technical") and (r_tech["score"] >= 80.0)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        td = Path(tmpdir)
+        ns_w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        rows_xml = "".join(f"<w:tr><w:tc><w:p><w:r><w:t>S{i}</w:t></w:r></w:p></w:tc></w:tr>" for i in range(3))
+        box_xml = '<w:p><w:pPr><w:pBdr><w:left w:val="single"/></w:pBdr><w:shd w:fill="EAEAEA"/></w:pPr><w:r><w:t>Note</w:t></w:r></w:p>'
+        bad_struct = td / "bad_struct.docx"
+        with zipfile.ZipFile(bad_struct, "w") as zf:
+            zf.writestr("word/document.xml", f'<?xml version="1.0" encoding="UTF-8"?><w:document {ns_w}><w:body><w:p><w:r><w:t>Indice</w:t></w:r></w:p><w:tbl>{rows_xml}</w:tbl>{box_xml * 3}</w:body></w:document>')
+        ok_struct = td / "ok_struct.docx"
+        with zipfile.ZipFile(ok_struct, "w") as zf:
+            zf.writestr("word/document.xml", f'<?xml version="1.0" encoding="UTF-8"?><w:document {ns_w}><w:body><w:p><w:r><w:instrText> TOC \\o "1-3" </w:instrText></w:r></w:p><w:p><w:r><w:t>Indice</w:t></w:r></w:p><w:tbl>{rows_xml}</w:tbl></w:body></w:document>')
+        r_bs = validator.validate_file(str(bad_struct), profile="academic")
+        r_os = validator.validate_file(str(ok_struct), profile="academic")
+        bs_cats = {f["category"] for f in r_bs.get("findings", [])}
+        struct_ok = (not r_bs["ok"]) and ("docx_fake_toc" in bs_cats) and ("docx_callout_overuse" in bs_cats) and r_os["ok"]
+
+        prof_sample = td / "sample.md"
+        prof_sample.write_text(human_en + "\n\n" + human_en.replace("Monday", "Friday"), encoding="utf-8")
+        prof = style_detect.build_style_profile([prof_sample])
+        r_self = style_detect.analyze_prose([("line 1", human_en)], lang="en", register="academic", style_profile=prof)
+        prof_ok = r_self["voice_drift"]["match_score"] >= 80.0
+
     checks = [
         {"case": "clean_prose", "findings": len(f_clean), "pass": len(f_clean) == 0},
         {"case": "ai_footprints", "findings": len(f_bad), "pass": len(f_bad) >= 3},
@@ -484,8 +522,12 @@ def suite_c_validators(cfg: dict) -> dict:
         {"case": "docx_header_emdash", "ok": hdr_ok, "findings": len(r_hdr.get("findings", [])), "pass": hdr_ok},
         {"case": "v43_fixture_cognitive_profile", "ok": cog_res["ok"], "findings": len(cog_res["findings"]), "pass": cog_res["ok"]},
         {"case": "v43_fixture_episodes", "ok": ep_res["ok"], "findings": len(ep_res["findings"]), "pass": ep_res["ok"]},
+        {"case": "bilingual_slop_separation", "gap": sep_gap, "human_es": r_hes["score"], "slop_es": r_ses["score"], "human_en": r_hen["score"], "slop_en": r_sen["score"], "pass": sep_ok},
+        {"case": "technical_code_fences_no_fp", "register": r_tech["register"], "score": r_tech["score"], "pass": tech_ok},
+        {"case": "docx_structural_checks", "cats": sorted(bs_cats), "pass": struct_ok},
+        {"case": "style_profile_roundtrip", "match_score": r_self["voice_drift"]["match_score"], "pass": prof_ok},
     ]
-    return {"name": "Suite C - Style Compliance & V4.3 Fixtures", "pass": all(c["pass"] for c in checks), "checks": checks}
+    return {"name": "Suite C - Style Compliance & V5.0 Anti-Slop", "pass": all(c["pass"] for c in checks), "checks": checks}
 
 
 def suite_d_progressive_disclosure(cfg: dict, db_path: Path, priv_db_path: Path) -> dict:
