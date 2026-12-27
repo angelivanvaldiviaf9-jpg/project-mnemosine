@@ -7,6 +7,8 @@ import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VALIDATOR_PROFILES = ("none", "minimal", "academic")
+VALIDATOR_LANGS = ("auto", "en", "es")
+VALIDATOR_REGISTERS = ("auto", "academic", "technical", "informal")
 
 DEFAULT_CONFIG: dict = {
     "workspace_root": ".",
@@ -15,6 +17,12 @@ DEFAULT_CONFIG: dict = {
     "personal_db_path": ".mnemosine/mnemosine_personal.db",
     "tasks_path": "tasks.md",
     "validator_profile": "academic",
+    "validator_detect_in_hooks": False,
+    "validator_min_score": 70.0,
+    "validator_register": "auto",
+    "validator_lang": "auto",
+    "style_profile_path": "",
+    "custom_validator_rules_path": "",
     "use_embeddings": False,
     "allow_personal_read": False,
     "allow_personal_write": False,
@@ -62,17 +70,34 @@ def _env_bool(name: str, default: bool) -> bool:
     return _parse_bool(os.environ[name], default=default, name=name)
 
 
-def _parse_validator_profile(val: object, default: str = "academic") -> str:
+def _parse_choice(val: object, choices: tuple[str, ...], default: str, name: str) -> str:
     if val is None:
         return default
     if isinstance(val, str):
         low = val.strip().lower()
-        if low in VALIDATOR_PROFILES:
+        if low in choices:
             return low
-    sys.stderr.write(
-        f"[mnemosine] Invalid validator_profile {val!r}; expected one of {VALIDATOR_PROFILES}, using {default!r}.\n"
-    )
+    sys.stderr.write(f"[mnemosine] Invalid {name} {val!r}; expected one of {choices}, using {default!r}.\n")
     return default
+
+
+def _parse_score(val: object, default: float = 70.0) -> float:
+    if val is None:
+        return default
+    try:
+        if isinstance(val, bool):
+            raise ValueError("bool not allowed")
+        parsed = float(val)
+        if not (0.0 <= parsed <= 100.0):
+            raise ValueError("out of range")
+        return parsed
+    except (TypeError, ValueError):
+        sys.stderr.write(f"[mnemosine] Invalid validator_min_score {val!r}; using default {default}.\n")
+        return default
+
+
+def _parse_validator_profile(val: object, default: str = "academic") -> str:
+    return _parse_choice(val, VALIDATOR_PROFILES, default, "validator_profile")
 
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -218,6 +243,29 @@ def load_config(config_path: str | Path | None = None) -> dict:
         dirty_cooldown_val = 5.0
 
     val_prof_raw = os.environ.get("MNEMOSINE_VALIDATOR_PROFILE", raw.get("validator_profile", "academic"))
+    comp_map = raw.get(
+        "compartments",
+        {
+            "style": ["style/"],
+            "academic": ["academic/"],
+            "personal": ["personal/"],
+            "technical": ["technical/"],
+        },
+    )
+    style_profile_resolved = ""
+    raw_sp = str(raw.get("style_profile_path") or "").strip()
+    if raw_sp:
+        cand_sp = _resolve_path(ws_base, raw_sp)
+        from mnemosine.style_detect import is_personal_file_path
+
+        if is_personal_file_path(cand_sp, cfg={"memory_dir": memory_dir, "compartments": comp_map}):
+            sys.stderr.write("[mnemosine] Rejected style_profile_path inside personal compartment (fail-closed).\n")
+        else:
+            style_profile_resolved = str(cand_sp)
+    custom_rules_resolved = ""
+    raw_cr = str(raw.get("custom_validator_rules_path") or "").strip()
+    if raw_cr:
+        custom_rules_resolved = str(_resolve_path(ws_base, raw_cr))
 
     return {
         "config_file": chosen,
@@ -232,6 +280,15 @@ def load_config(config_path: str | Path | None = None) -> dict:
         "episodes_path": episodes_path,
         "tasks_path": tasks_path,
         "validator_profile": _parse_validator_profile(val_prof_raw, default="academic"),
+        "validator_detect_in_hooks": _env_bool(
+            "MNEMOSINE_VALIDATOR_DETECT_IN_HOOKS",
+            _parse_bool(raw.get("validator_detect_in_hooks"), default=False, name="validator_detect_in_hooks"),
+        ),
+        "validator_min_score": _parse_score(raw.get("validator_min_score", 70.0), default=70.0),
+        "validator_register": _parse_choice(raw.get("validator_register", "auto"), VALIDATOR_REGISTERS, "auto", "validator_register"),
+        "validator_lang": _parse_choice(raw.get("validator_lang", "auto"), VALIDATOR_LANGS, "auto", "validator_lang"),
+        "style_profile_path": style_profile_resolved,
+        "custom_validator_rules_path": custom_rules_resolved,
         "use_embeddings": _env_bool(
             "MNEMOSINE_USE_EMBEDDINGS",
             _parse_bool(raw.get("use_embeddings"), default=False, name="use_embeddings"),
@@ -257,13 +314,5 @@ def load_config(config_path: str | Path | None = None) -> dict:
             queue_thr_default,
             minimum=1,
         ),
-        "compartments": raw.get(
-            "compartments",
-            {
-                "style": ["style/"],
-                "academic": ["academic/"],
-                "personal": ["personal/"],
-                "technical": ["technical/"],
-            },
-        ),
+        "compartments": comp_map,
     }

@@ -2460,6 +2460,14 @@ def get_details(
     return ordered
 
 
+_GUIDANCE_REGISTERS = ("academic", "technical", "informal")
+_REGISTER_QUERY_TERMS = {
+    "academic": "essay report writing prose style academic",
+    "technical": "technical documentation architecture code cli",
+    "informal": "informal casual voice natural tone",
+}
+
+
 def get_task_guidance(
     task: str,
     compartments: list[str] | None = None,
@@ -2469,23 +2477,32 @@ def get_task_guidance(
     dirty_cooldown: float | None = None,
     record_state: bool = True,
     conversation_id: str = "",
+    register: str | None = None,
+    max_style_rules: int | None = None,
     cfg: dict | None = None,
     db_path: Path | None = None,
 ) -> dict:
-    """Active Layer 5 feedback: retrieves relevant DPO pairs and atomic antibodies for a task."""
+    """Active Layer 5 feedback: retrieves relevant DPO pairs, antibodies, and optional register style rules."""
+    norm_reg: str | None = None
+    if register is not None and str(register).strip():
+        cand_reg = str(register).strip().lower()
+        if cand_reg not in _GUIDANCE_REGISTERS:
+            raise ValueError(f"Invalid register {register!r}; expected one of {_GUIDANCE_REGISTERS}")
+        norm_reg = cand_reg
+    style_limit = int(max_style_rules) if max_style_rules is not None else (2 if norm_reg else 0)
     cfg = cfg or load_config()
     target_db = db_path or cfg["db_path"]
     if not target_db.exists():
         if db_path is None:
             index_all(cfg=cfg, db_path=target_db, personal_db_path=cfg["personal_db_path"])
         else:
-            return {"task": task, "dpo_pairs": [], "antibodies": [], "tokens_est": 0}
+            return {"task": task, "register": norm_reg, "dpo_pairs": [], "antibodies": [], "style_rules": [], "tokens_est": 0}
     else:
         _sync_dirty_files_if_needed(target_db, False, cfg, cooldown_sec=dirty_cooldown)
 
     allowed = [c for c in (compartments or COMPARTMENTS_PUBLIC) if c in COMPARTMENTS_PUBLIC]
     if not allowed:
-        return {"task": task, "dpo_pairs": [], "antibodies": [], "tokens_est": 0}
+        return {"task": task, "register": norm_reg, "dpo_pairs": [], "antibodies": [], "style_rules": [], "tokens_est": 0}
 
     ws_root = Path(cfg["workspace_root"]).resolve()
     dpo_path = Path(cfg["dpo_dataset_path"]).resolve() if "dpo_dataset_path" in cfg else (Path(cfg["memory_dir"]) / "technical" / "dpo_dataset.jsonl").resolve()
@@ -2493,7 +2510,10 @@ def get_task_guidance(
     dpo_rel = dpo_path.relative_to(ws_root).as_posix() if dpo_path.is_relative_to(ws_root) else dpo_path.name
     anti_rel = anti_path.relative_to(ws_root).as_posix() if anti_path.is_relative_to(ws_root) else anti_path.name
 
-    tokens = _tokenize_query(task)
+    query_text = f"{task} {_REGISTER_QUERY_TERMS[norm_reg]}" if norm_reg else task
+    tokens = _tokenize_query(query_text)
+    style_rows: list = []
+    style_bm25: dict[int, float] = {}
     conn = connect_db_readonly(target_db)
     try:
         c_ph = ",".join("?" for _ in allowed)
@@ -2540,6 +2560,38 @@ def get_task_guidance(
             ).fetchall()
         else:
             rows = []
+
+        if style_limit > 0 and "style" in allowed:
+            if tokens:
+                try:
+                    for r in conn.execute(
+                        """
+                        SELECT c.id, bm25(chunks_fts) AS bscore
+                        FROM chunks_fts
+                        JOIN chunks c ON chunks_fts.rowid = c.id
+                        WHERE chunks_fts MATCH ?
+                          AND c.compartment = 'style'
+                          AND c.validity = 'active'
+                          AND LOWER(c.path) NOT LIKE '%inbox%'
+                        ORDER BY bscore ASC
+                        LIMIT 20
+                        """,
+                        [_fts_expr(tokens)],
+                    ).fetchall():
+                        style_bm25[r["id"]] = max(0.0, -float(r["bscore"]))
+                except sqlite3.OperationalError as e:
+                    sys.stderr.write(f"[mnemosine] L5 style FTS warning: {e}\n")
+            if style_bm25:
+                s_ids = list(style_bm25.keys())
+                s_ph = ",".join("?" for _ in s_ids)
+                style_rows = conn.execute(
+                    f"SELECT {sel_cols} FROM chunks WHERE id IN ({s_ph}) AND compartment = 'style' AND validity = 'active' AND LOWER(path) NOT LIKE '%inbox%'",
+                    s_ids,
+                ).fetchall()
+            else:
+                style_rows = conn.execute(
+                    f"SELECT {sel_cols} FROM chunks WHERE compartment = 'style' AND validity = 'active' AND LOWER(path) NOT LIKE '%inbox%' ORDER BY COALESCE(utility, 1.0) DESC, id ASC LIMIT 12"
+                ).fetchall()
     finally:
         conn.close()
 
@@ -2596,10 +2648,32 @@ def get_task_guidance(
         dpo_out.append(item)
         used_chars += t_len
 
-    if record_state and (anti_out or dpo_out):
+    style_out: list[dict] = []
+    if style_rows and style_limit > 0:
+        max_sbm = max(style_bm25.values()) if style_bm25 else 1.0
+        max_sbm = 1.0 if max_sbm <= 1e-9 else max_sbm
+        scored_style = []
+        for r in style_rows:
+            cid = r["id"]
+            bm_norm = (style_bm25.get(cid, 0.0) / max_sbm) if cid in style_bm25 else 0.1
+            util = max(0.3, min(2.0, float(r["utility"] if r["utility"] is not None else 1.0)))
+            scored_style.append({
+                "id": cid, "path": r["path"], "compartment": "style",
+                "lines": f"{r['line_start']}-{r['line_end']}", "heading": r["heading"],
+                "utility": round(util, 3), "score": round(bm_norm * util, 4), "text": r["text"],
+            })
+        scored_style.sort(key=lambda x: x["score"], reverse=True)
+        for item in scored_style[:style_limit]:
+            t_len = len(item["text"])
+            if (dpo_out or anti_out or style_out) and used_chars + t_len > char_budget:
+                continue
+            style_out.append(item)
+            used_chars += t_len
+
+    if record_state and (anti_out or dpo_out or style_out):
         try:
             save_l5_guidance_state(
-                [{"id": x["id"], "compartment": x["compartment"]} for x in [*anti_out, *dpo_out]],
+                [{"id": x["id"], "compartment": x["compartment"]} for x in [*anti_out, *dpo_out, *style_out]],
                 cfg=cfg,
                 db_path=target_db,
                 conversation_id=conversation_id,
@@ -2609,8 +2683,10 @@ def get_task_guidance(
 
     return {
         "task": task,
+        "register": norm_reg,
         "dpo_pairs": dpo_out,
         "antibodies": anti_out,
+        "style_rules": style_out,
         "tokens_est": used_chars // 4,
     }
 
@@ -3454,6 +3530,7 @@ def main() -> None:
     p_gui.add_argument("task", type=str)
     p_gui.add_argument("--compartments", nargs="*", default=None)
     p_gui.add_argument("--max-tokens", type=int, default=700)
+    p_gui.add_argument("--register", choices=list(_GUIDANCE_REGISTERS), default=None)
 
     p_ep = sub.add_parser("episode", help="Record a 5-field technical Episodic Card")
     p_ep.add_argument("--title", required=True)
@@ -3534,7 +3611,7 @@ def main() -> None:
         res = get_details(args.ids, include_personal=args.personal, max_tokens=args.max_tokens, cfg=cfg)
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.cmd == "guidance":
-        res = get_task_guidance(args.task, compartments=args.compartments, max_tokens=args.max_tokens, cfg=cfg)
+        res = get_task_guidance(args.task, compartments=args.compartments, max_tokens=args.max_tokens, register=args.register, cfg=cfg)
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.cmd == "episode":
         res = save_episode(

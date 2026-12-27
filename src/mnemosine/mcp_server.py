@@ -155,6 +155,7 @@ MCP_TOOLS = [
                     "type": "array",
                     "items": {"type": "string", "enum": ["style", "technical", "academic"]},
                 },
+                "register": {"type": "string", "enum": ["academic", "technical", "informal"]},
                 "max_pairs": {"type": "integer", "default": 3},
                 "max_antibodies": {"type": "integer", "default": 3},
                 "max_tokens": {"type": "integer", "default": 700},
@@ -447,7 +448,12 @@ def _format_task_guidance(guidance: dict) -> str:
         parts.append("\n[Relevant DPO Pairs]")
         for p in guidance["dpo_pairs"]:
             parts.append(f"- ({p['compartment']} | util={p['utility']})\n{p['text']}")
-    if not guidance["antibodies"] and not guidance["dpo_pairs"]:
+    if guidance.get("style_rules"):
+        reg_lbl = guidance.get("register") or "default"
+        parts.append(f"\n[Style Rules ({reg_lbl})]")
+        for s in guidance["style_rules"]:
+            parts.append(f"- ({s['compartment']} | util={s['utility']}) {s.get('text', '')}")
+    if not guidance["antibodies"] and not guidance["dpo_pairs"] and not guidance.get("style_rules"):
         parts.append("No matching antibodies or DPO pairs found for this task.")
     return "\n".join(parts)
 
@@ -671,6 +677,10 @@ def handle_request(
             elif name == "get_task_guidance":
                 task = _parse_str(args.get("task"), 500, "task")
                 comps = _parse_comps(args.get("compartments"))
+                reg_raw = _parse_str(args.get("register"), 24, "register", required=False)
+                reg = reg_raw.lower() if reg_raw else None
+                if reg is not None and reg not in ("academic", "technical", "informal"):
+                    raise ValidationError("Invalid register; expected academic, technical, or informal")
                 max_pairs = _parse_int_clamped(args.get("max_pairs"), 3, 1, 5, "max_pairs")
                 max_anti = _parse_int_clamped(args.get("max_antibodies"), 3, 1, 5, "max_antibodies")
                 max_tok = _parse_int_clamped(args.get("max_tokens"), 700, 200, 1500, "max_tokens")
@@ -680,10 +690,11 @@ def handle_request(
                     max_pairs=max_pairs,
                     max_antibodies=max_anti,
                     max_tokens=max_tok,
+                    register=reg,
                     cfg=gated_cfg,
                 )
                 text = _wrap_untrusted_recall(_format_task_guidance(guidance))
-                tel_hits = len(guidance.get("dpo_pairs", [])) + len(guidance.get("antibodies", []))
+                tel_hits = len(guidance.get("dpo_pairs", [])) + len(guidance.get("antibodies", [])) + len(guidance.get("style_rules", []))
                 tel_tokens_est = len(text) // 4
             elif name == "query_personal_profile":
                 tel_personal = True
