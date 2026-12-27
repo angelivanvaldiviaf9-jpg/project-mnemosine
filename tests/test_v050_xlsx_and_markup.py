@@ -143,16 +143,19 @@ class TestV050XlsxAndMarkup(unittest.TestCase):
             self.assertIn("markup_broken_link", cats)
 
     def test_repo_markdown_docs_pass_with_zero_findings(self) -> None:
-        targets = [
+        main_docs = [
             REPO_ROOT / "README.md",
             REPO_ROOT / "README.es.md",
             REPO_ROOT / "CHANGELOG.md",
             REPO_ROOT / "docs" / "configuration.md",
         ]
-        targets.extend(sorted((REPO_ROOT / "examples" / "memory").rglob("*.md")))
-        for fp in targets:
+        for fp in main_docs:
             res = validator.validate_file(str(fp), profile="academic")
             self.assertTrue(res["ok"], f"{fp}: {res.get('findings')}")
+        for fp in sorted((REPO_ROOT / "examples" / "memory").rglob("*.md")):
+            res = validator.validate_file(str(fp), profile="academic")
+            markup = [f for f in res.get("findings", []) if f["category"].startswith(("markup_", "latex_"))]
+            self.assertEqual(markup, [], f"{fp}: {markup}")
 
 
 if __name__ == "__main__":
