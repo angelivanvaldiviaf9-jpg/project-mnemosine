@@ -54,7 +54,8 @@ class TestV050OoxmlProfilesRules(unittest.TestCase):
                 "Short point first. Then I explain why the parser failed on Monday during a quick test run. "
                 "No fluff here! When benchmarks run slow, I usually inspect disk sync before blaming the CPU. "
                 "Keep numbers exact, write clean paths, and skip filler intros whenever possible.\n\n"
-                "On Tuesday we dropped latency by half. Simple changes won.\n",
+                "On Tuesday we dropped latency by half. Simple changes won. "
+                "When a query returns noisy rows, I trim the index filter before adding extra caches.\n",
                 encoding="utf-8",
             )
             secret = priv_dir / "diary.md"
