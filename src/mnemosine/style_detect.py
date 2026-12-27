@@ -3,6 +3,7 @@
 from collections import Counter
 import json
 import math
+import os
 from pathlib import Path
 import re
 import unicodedata
@@ -18,16 +19,19 @@ REGISTER_PROFILES: dict[str, dict[str, float | int]] = {
     "informal": {"tic_scale": 0.85, "target_cv": 0.30, "min_para_cv": 0.12, "trigram_min": 3, "mattr_target": 0.62, "semicolon_min": 3, "triad_min": 3, "natural_min": 82.0, "review_min": 68.0},
 }
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad\u034f\ufe0e\ufe0f]")
 _WORD_RE = re.compile(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]+")
-_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
 _TOC_DOTS_RE = re.compile(r"\.{3,}\s*\d+\s*$")
-_INLINE_CODE_RE = re.compile(r"`[^`\n]{1,240}`")
 _MD_LINK_RE = re.compile(r"\[([^\]\n]{1,200})\]\((?:https?://|/|#)[^)\n]{1,400}\)")
 _URL_RE = re.compile(r"https?://\S{1,400}")
-_CLI_PATH_RE = re.compile(r"(?:--[a-z][a-z0-9-]{1,32}|\b\w+\.(?:py|js|ts|json|jsonl|md|sql|db|yaml|yml|toml|sh|ps1)\b|\b(?:SQLite|FTS5|MCP|JSON|API|HTTP|HTTPS|CLI|WAL|OOXML|UTF-8|STDLIB)\b)")
+_CLI_PATH_RE = re.compile(
+    r"(?:--[a-z][a-z0-9-]{1,32}"
+    r"|\b\w+\.(?:py|js|ts|json|jsonl|md|sql|db|yaml|yml|toml|sh|ps1|java|c|cpp|rs|go|docx|pptx|xlsx|tex|xml|html|css|csv)\b"
+    r"|\b(?:SQLite|FTS5|MCP|JSON|API|HTTP|HTTPS|CLI|WAL|OOXML|UTF-8|STDLIB|CPU|GPU|RAM|JDK|JVM|SQL|TCP|UDP|TLS|SSH|JWT|HTML|CSS|XML|CSV|REST|SDK)\b)"
+)
 _INFORMAL_ES_RE = re.compile(r"\b(?:bueno|pues|la verdad|o sea|digamos|checar|armar|jalar|onda|neta|tipo|chido|nomas|igual y|pa')\b", re.I)
 _INFORMAL_EN_RE = re.compile(r"\b(?:honestly|pretty much|kind of|sort of|tbh|btw|stuff|things|cool|yeah|nope|wanna|gonna|actually|just)\b|\b(?:don't|can't|won't|isn't|aren't|it's|that's|i'm|we're|you're)\b", re.I)
 _HTML_COMMENT_FULL_RE = re.compile(r"<!--[^>]{0,400}-->")
@@ -117,7 +121,35 @@ _ORDINAL_START_RE = re.compile(
 
 
 def strip_zero_width(text: str) -> str:
-    return _ZERO_WIDTH_RE.sub("", text or "")
+    return unicodedata.normalize("NFC", _ZERO_WIDTH_RE.sub("", text)) if text else ""
+
+
+def _strip_inline_code(line: str) -> tuple[str, int]:
+    """Bounded linear-time CommonMark multi-backtick inline code stripper."""
+    out: list[str] = []
+    i, n, hits = 0, len(line), 0
+    while i < n:
+        if line[i] != "`":
+            out.append(line[i]); i += 1; continue
+        j = i
+        while j < n and line[j] == "`":
+            j += 1
+        tick_len = j - i
+        k, close_at = j, -1
+        while k < n and (k - j) <= 240:
+            if line[k] != "`":
+                k += 1; continue
+            m = k
+            while m < n and line[m] == "`":
+                m += 1
+            if m - k == tick_len:
+                close_at = m; break
+            k = m
+        if close_at != -1:
+            out.append(" "); hits += 1; i = close_at
+        else:
+            out.append(line[i:j]); i = j
+    return "".join(out), hits
 
 
 def _norm_basic(text: str) -> str:
@@ -142,6 +174,7 @@ def extract_prose_blocks(blocks: list[tuple[str, str]]) -> dict:
     paragraphs: list[tuple[str, str]] = []
     fenced_blocks = inline_code_hits = heading_count = bullet_count = cli_or_path_hits = 0
     in_fence = in_comment = in_frontmatter = seen_first_line = False
+    fence_char, fence_len = "", 0
     cur_para_loc, cur_para_parts, prev_line_num = "", [], None
 
     def flush_para() -> None:
@@ -172,13 +205,19 @@ def extract_prose_blocks(blocks: list[tuple[str, str]]) -> dict:
                 in_frontmatter = False
             continue
 
-        if _FENCE_RE.match(stripped):
-            flush_para()
+        m_f = _FENCE_RE.match(stripped)
+        if m_f:
+            f_tok, f_rest = m_f.group(1), m_f.group(2)
             if not in_fence:
+                flush_para()
                 fenced_blocks += 1
-            in_fence = not in_fence
-            prev_line_num = cur_line_num
-            continue
+                in_fence, fence_char, fence_len = True, f_tok[0], len(f_tok)
+                prev_line_num = cur_line_num
+                continue
+            if f_tok[0] == fence_char and len(f_tok) >= fence_len and not f_rest.strip():
+                in_fence = False
+                prev_line_num = cur_line_num
+                continue
         if in_fence:
             prev_line_num = cur_line_num
             continue
@@ -208,8 +247,9 @@ def extract_prose_blocks(blocks: list[tuple[str, str]]) -> dict:
             bullet_count += 1
         stripped = _BULLET_PREFIX_RE.sub("", _QUOTE_PREFIX_RE.sub("", stripped))
         cli_or_path_hits += len(_CLI_PATH_RE.findall(stripped))
-        inline_code_hits += len(_INLINE_CODE_RE.findall(stripped))
-        stripped = _URL_RE.sub(" ", _MD_LINK_RE.sub(r"\1", _INLINE_CODE_RE.sub(" ", stripped)))
+        scrub_code, code_hits = _strip_inline_code(stripped)
+        inline_code_hits += code_hits
+        stripped = _URL_RE.sub(" ", _MD_LINK_RE.sub(r"\1", scrub_code))
         stripped = re.sub(r"\s+", " ", re.sub(r"[*_~]+", "", stripped)).strip()
         if not stripped or not _WORD_RE.findall(stripped):
             prev_line_num = cur_line_num
@@ -519,8 +559,12 @@ def analyze_prose(
 
 _MAX_CUSTOM_RULES = 100
 _MAX_CUSTOM_PATTERN_LEN = 256
-_BACKREF_RE = re.compile(r"(?<!\\)\\[1-9]")
+_BACKREF_RE = re.compile(r"(?<!\\)(?:\\\\)*\\(?:[1-9]|g<)")
+_NAMED_BACKREF_RE = re.compile(r"\(\?P=")
 _QUANT_REPEAT_RE = re.compile(r"^\{\s*(\d*)\s*(?:,\s*(\d*)\s*)?\}")
+_INLINE_FLAG_GROUP_RE = re.compile(r"^\(\?([aiLmsux-]+)([:)])")
+_NAMED_GROUP_RE = re.compile(r"^\(\?P<([A-Za-z_][A-Za-z0-9_]*)>")
+_WILDCARD_ESCAPES = frozenset("wWdDsS")
 
 
 def is_personal_file_path(path: Path, cfg: dict | None = None) -> bool:
@@ -528,7 +572,12 @@ def is_personal_file_path(path: Path, cfg: dict | None = None) -> bool:
     resolved = path.resolve()
     parts_low = [seg.lower() for seg in resolved.parts]
     stem_low = resolved.stem.lower()
-    if "personal" in parts_low[:-1] or stem_low == "personal" or stem_low.startswith(security._PERSONAL_STEM_PREFIXES):
+    if (
+        "personal" in parts_low[:-1]
+        or "privado" in parts_low[:-1]
+        or stem_low in ("personal", "privado")
+        or stem_low.startswith(security._PERSONAL_STEM_PREFIXES)
+    ):
         return True
     if cfg is not None and cfg.get("memory_dir"):
         mem_dir = Path(cfg["memory_dir"]).resolve()
@@ -540,17 +589,89 @@ def is_personal_file_path(path: Path, cfg: dict | None = None) -> bool:
     return False
 
 
-def _is_repeating_quant_at(pattern: str, idx: int) -> tuple[bool, int]:
+def _is_repeating_quant_at(pattern: str, idx: int) -> tuple[bool, int, bool]:
+    """Returns (is_repeating, span_including_modifier, is_optional_or_quant)."""
     ch = pattern[idx]
+    n = len(pattern)
     if ch in ("+", "*"):
-        return True, 1
+        span = 2 if (idx + 1 < n and pattern[idx + 1] in ("?", "+")) else 1
+        return True, span, True
+    if ch == "?":
+        return False, 1, True
     if ch == "{":
         m = _QUANT_REPEAT_RE.match(pattern[idx:])
         if m:
             lo, hi = m.group(1), m.group(2)
-            is_rep = ("," in m.group(0) and (hi == "" or int(hi) > 1)) or ("," not in m.group(0) and lo.isdigit() and int(lo) > 1)
-            return is_rep, len(m.group(0))
-    return False, 0
+            has_comma = "," in m.group(0)
+            is_rep = (has_comma and (hi == "" or int(hi) > 1)) or (not has_comma and lo.isdigit() and int(lo) > 1)
+            is_opt = is_rep or (has_comma and lo != hi) or (lo == "0")
+            span = len(m.group(0))
+            if idx + span < n and pattern[idx + span] in ("?", "+"):
+                span += 1
+            return is_rep, span, is_opt
+    return False, 0, False
+
+
+def _split_top_level_branches(body: str) -> list[str]:
+    branches, buf, depth, in_cls, cls_start, i, n = [], [], 0, False, -1, 0, len(body)
+    while i < n:
+        c = body[i]
+        if c == "\\" and i + 1 < n:
+            buf.append(body[i : i + 2]); i += 2; continue
+        if in_cls:
+            buf.append(c)
+            if c == "]" and i > cls_start:
+                in_cls = False
+            i += 1; continue
+        if c == "[":
+            in_cls = True
+            cls_start = i + 2 if (i + 1 < n and body[i + 1] == "^") else i + 1
+            buf.append(c); i += 1; continue
+        if c == "(":
+            depth += 1; buf.append(c); i += 1; continue
+        if c == ")":
+            depth = max(0, depth - 1); buf.append(c); i += 1; continue
+        if c == "|" and depth == 0:
+            branches.append("".join(buf)); buf = []; i += 1; continue
+        buf.append(c); i += 1
+    branches.append("".join(buf)); return branches
+
+
+def _branch_has_wildcard(branch: str) -> bool:
+    i, n = 0, len(branch)
+    while i < n:
+        c = branch[i]
+        if c == "\\" and i + 1 < n:
+            if branch[i + 1] in _WILDCARD_ESCAPES:
+                return True
+            i += 2; continue
+        if c in (".", "["):
+            return True
+        i += 1
+    return False
+
+
+def _parse_group_open(pattern: str, i: int, ignore_case: bool) -> tuple[int, list[object] | None]:
+    if i + 1 >= len(pattern) or pattern[i + 1] != "?":
+        return i + 1, [False, False, i + 1, False, ignore_case]
+    rest = pattern[i:]
+    if rest.startswith("(?#"):
+        end_c = pattern.find(")", i + 3)
+        if end_c == -1:
+            raise ValueError("Invalid custom rule regex: unclosed comment group.")
+        return end_c + 1, None
+    for pfx, is_look in (("(?:", False), ("(?=", True), ("(?!", True), ("(?<=", True), ("(?<!", True)):
+        if rest.startswith(pfx):
+            return i + len(pfx), [False, False, i + len(pfx), is_look, ignore_case]
+    m_ng = _NAMED_GROUP_RE.match(rest)
+    if m_ng:
+        nxt = i + len(m_ng.group(0))
+        return nxt, [False, False, nxt, False, ignore_case]
+    m_fl = _INLINE_FLAG_GROUP_RE.match(rest)
+    if m_fl:
+        nxt = i + len(m_fl.group(0))
+        return nxt, None if m_fl.group(2) == ")" else [False, False, nxt, False, ignore_case or ("i" in m_fl.group(1))]
+    raise ValueError("Unsupported regex group construct in custom rule.")
 
 
 def _check_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
@@ -558,74 +679,73 @@ def _check_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
         raise ValueError("Custom rule pattern must be a non-empty string.")
     if len(pattern) > _MAX_CUSTOM_PATTERN_LEN:
         raise ValueError(f"Custom rule pattern exceeds {_MAX_CUSTOM_PATTERN_LEN} characters.")
-    if _BACKREF_RE.search(pattern):
+    if _BACKREF_RE.search(pattern) or _NAMED_BACKREF_RE.search(pattern):
         raise ValueError("Custom rule pattern must not use backreferences.")
-    # Static nested-quantifier and ambiguous-alternation guard against ReDoS.
+    # Static nested-quantifier, lookaround-quantifier, and ambiguous-alternation guard against ReDoS.
     stack: list[list[object]] = []
-    in_class = False
-    i = 0
-    n = len(pattern)
-    prev_was_quant = False
+    in_class, cls_start, i, n, prev_was_quant = False, -1, 0, len(pattern), False
     while i < n:
         ch = pattern[i]
         if ch == "\\":
             i += 2; prev_was_quant = False; continue
         if in_class:
-            if ch == "]":
+            if ch == "]" and i > cls_start:
                 in_class = False
             i += 1; continue
         if ch == "[":
-            in_class = True; prev_was_quant = False; i += 1; continue
+            in_class = True; cls_start = i + 2 if (i + 1 < n and pattern[i + 1] == "^") else i + 1; prev_was_quant = False; i += 1; continue
         if ch == "(":
-            stack.append([False, False, i + 1]); prev_was_quant = False; i += 1; continue
+            i, frame = _parse_group_open(pattern, i, ignore_case)
+            if frame is not None:
+                stack.append(frame)
+            prev_was_quant = False; continue
         if ch == "|" and stack:
             stack[-1][1] = True; prev_was_quant = False; i += 1; continue
         if ch == ")":
-            has_q, has_alt = (bool(stack[-1][0]), bool(stack[-1][1])) if stack else (False, False)
-            inner_start = int(stack.pop()[2]) if stack else i
+            has_q, has_alt, inner_start, is_look, fold_i = (lambda f: (bool(f[0]), bool(f[1]), int(f[2]), bool(f[3]), bool(f[4])))(stack.pop() if stack else [False, False, i, False, ignore_case])
             nxt_idx = i + 1
-            is_rep, span = _is_repeating_quant_at(pattern, nxt_idx) if nxt_idx < n else (False, 0)
+            is_rep, span, is_opt = _is_repeating_quant_at(pattern, nxt_idx) if nxt_idx < n else (False, 0, False)
             if is_rep:
+                if is_look:
+                    raise ValueError("Unsafe regex: quantified lookaround detected.")
                 if has_q:
                     raise ValueError("Unsafe regex: nested quantifier detected.")
-                body = pattern[inner_start:i]
-                if body.startswith("?:"):
-                    body = body[2:]
                 if has_alt:
-                    branches = [b.strip().lower() if ignore_case else b.strip() for b in body.split("|")]
-                    if any(not b for b in branches) or len(branches) != len(set(branches)) or any(".*" in b or ".+" in b for b in branches):
-                        raise ValueError("Unsafe regex: overlapping or greedy alternation with quantifier.")
-                    sorted_b = sorted(branches, key=len)
-                    if any(sorted_b[b_j].startswith(sorted_b[b_i]) for b_i in range(len(sorted_b)) for b_j in range(b_i + 1, len(sorted_b))):
+                    raw_branches = _split_top_level_branches(pattern[inner_start:i])
+                    if any(_branch_has_wildcard(b) for b in raw_branches):
+                        raise ValueError("Unsafe regex: wildcard or class alternation with quantifier.")
+                    branches = [b.strip().lower() if fold_i else b.strip() for b in raw_branches]
+                    if any(not b for b in branches) or len(branches) != len(set(branches)):
+                        raise ValueError("Unsafe regex: overlapping or empty alternation with quantifier.")
+                    sb = sorted(branches, key=len)
+                    if any(sb[j].startswith(sb[k]) for k in range(len(sb)) for j in range(k + 1, len(sb))):
                         raise ValueError("Unsafe regex: prefix-overlapping alternation with quantifier.")
-                for frame in stack:
-                    frame[0] = True
-                prev_was_quant = True
-                i = nxt_idx + span
-                continue
-            prev_was_quant = False
-            i += 1
-            continue
-        is_rep, span = _is_repeating_quant_at(pattern, i)
-        if is_rep:
-            if prev_was_quant:
+            if is_opt:
+                for open_f in stack:
+                    open_f[0] = True
+                prev_was_quant = True; i = nxt_idx + span; continue
+            prev_was_quant = False; i += 1; continue
+        is_rep, span, is_opt = _is_repeating_quant_at(pattern, i)
+        if span > 0:
+            if is_rep and prev_was_quant:
                 raise ValueError("Unsafe regex: consecutive quantifiers detected.")
-            for frame in stack:
-                frame[0] = True
-            prev_was_quant = True
-            i += span
-            continue
-        prev_was_quant = False
-        i += 1
+            if is_opt:
+                for open_f in stack:
+                    open_f[0] = True
+            prev_was_quant = True; i += span; continue
+        prev_was_quant = False; i += 1
     try:
         return re.compile(pattern, re.I if ignore_case else 0)
     except re.error as exc:
         raise ValueError(f"Invalid custom rule regex: {exc}") from None
 
 
-def load_custom_rules(path: Path) -> tuple[list[tuple[str, str, re.Pattern]], list[tuple[str, float, str, re.Pattern, str, str]]]:
+def load_custom_rules(path: Path, cfg: dict | None = None) -> tuple[list[tuple[str, str, re.Pattern]], list[tuple[str, float, str, re.Pattern, str, str]]]:
     """Loads validated user-defined hard_rules and slop_tics from JSON with ReDoS checks."""
-    raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    p = Path(path)
+    if is_personal_file_path(p, cfg=cfg):
+        raise PermissionError("Refusing to load public validator asset from personal compartment.")
+    raw = json.loads(p.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):
         raise ValueError("Custom rules file must be a JSON object.")
     raw_hard = raw.get("hard_rules", [])
@@ -681,16 +801,35 @@ def build_style_profile(paths: list[Path], cfg: dict | None = None) -> dict:
         if is_personal_file_path(p, cfg=cfg):
             raise PermissionError("Refusing to build public style profile from personal compartment.")
         if p.is_dir():
-            for child in sorted(p.rglob("*")):
-                if not child.is_file() or child.suffix.lower() not in (".md", ".txt"):
-                    continue
-                if child.name.lower().startswith("inbox"):
-                    continue
-                if child.is_symlink() and is_personal_file_path(child, cfg=cfg):
-                    raise PermissionError("Refusing to build public style profile from personal compartment.")
-                if is_personal_file_path(child, cfg=cfg):
-                    continue
-                sample_files.append(child)
+            visited_dirs: set[tuple[int, int]] = set()
+            for root_str, dirnames, filenames in os.walk(p, topdown=True, followlinks=True):
+                root_p = Path(root_str)
+                try:
+                    st_r = os.stat(root_p.resolve(strict=True))
+                    key_r = (st_r.st_dev, st_r.st_ino)
+                    if key_r in visited_dirs:
+                        dirnames[:] = []; continue
+                    visited_dirs.add(key_r)
+                except OSError:
+                    dirnames[:] = []; continue
+                kept_dirs: list[str] = []
+                for d in sorted(dirnames):
+                    dp = root_p / d
+                    if security.is_link_or_junction(dp) and is_personal_file_path(dp, cfg=cfg):
+                        raise PermissionError("Refusing to build public style profile from personal compartment.")
+                    if is_personal_file_path(dp, cfg=cfg):
+                        continue
+                    kept_dirs.append(d)
+                dirnames[:] = kept_dirs
+                for fn in sorted(filenames):
+                    child = root_p / fn
+                    if child.suffix.lower() not in (".md", ".txt") or child.name.lower().startswith("inbox"):
+                        continue
+                    if security.is_link_or_junction(child) and is_personal_file_path(child, cfg=cfg):
+                        raise PermissionError("Refusing to build public style profile from personal compartment.")
+                    if not child.is_file() or is_personal_file_path(child, cfg=cfg):
+                        continue
+                    sample_files.append(child)
         elif p.is_file():
             sample_files.append(p)
 
@@ -739,9 +878,12 @@ def build_style_profile(paths: list[Path], cfg: dict | None = None) -> dict:
     }
 
 
-def load_style_profile(path: Path) -> dict:
+def load_style_profile(path: Path, cfg: dict | None = None) -> dict:
     """Loads and validates a statistical voice profile JSON file."""
-    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    p = Path(path)
+    if is_personal_file_path(p, cfg=cfg):
+        raise PermissionError("Refusing to load public validator asset from personal compartment.")
+    data = json.loads(p.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict):
         raise ValueError("Style profile must be a JSON object.")
     if data.get("version") != 1:
