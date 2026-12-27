@@ -539,18 +539,20 @@ def _check_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
         if ch == "[":
             in_class = True; prev_was_quant = False; i += 1; continue
         if ch == "(":
-            stack.append([False, False, []]); prev_was_quant = False; i += 1; continue
+            stack.append([False, False, i + 1]); prev_was_quant = False; i += 1; continue
         if ch == "|" and stack:
             stack[-1][1] = True; prev_was_quant = False; i += 1; continue
         if ch == ")":
             has_q, has_alt = (bool(stack[-1][0]), bool(stack[-1][1])) if stack else (False, False)
-            inner_start = stack.pop()[2] if stack else []
+            inner_start = int(stack.pop()[2]) if stack else i
             nxt_idx = i + 1
             is_rep, span = _is_repeating_quant_at(pattern, nxt_idx) if nxt_idx < n else (False, 0)
             if is_rep:
                 if has_q:
                     raise ValueError("Unsafe regex: nested quantifier detected.")
-                body = pattern[inner_start[0] : i] if inner_start else ""
+                body = pattern[inner_start:i]
+                if body.startswith("?:"):
+                    body = body[2:]
                 if has_alt:
                     branches = [b.strip().lower() if ignore_case else b.strip() for b in body.split("|")]
                     if any(not b for b in branches) or len(branches) != len(set(branches)) or any(".*" in b or ".+" in b for b in branches):
@@ -575,8 +577,6 @@ def _check_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
             prev_was_quant = True
             i += span
             continue
-        if stack and not stack[-1][2]:
-            stack[-1][2].append(i)
         prev_was_quant = False
         i += 1
     try:
