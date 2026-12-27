@@ -1,3 +1,3 @@
 """Project Mnemosine - 5-layer evolving memory harness for AI coding agents."""
 
-__version__ = "0.4.4"
+__version__ = "0.5.0"

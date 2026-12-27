@@ -42,7 +42,13 @@ file (the "config base"). All other relative paths below (`memory_dir`,
 | `dpo_dataset_path` | `<memory_dir>/technical/dpo_dataset.jsonl` | Append-only `[rejected -> approved]` pairs. |
 | `episodes_path` | `<memory_dir>/technical/episodes.md` | 5-field episodic cards. |
 | `compartments` | `{"style": ["style/"], "academic": ["academic/"], "personal": ["personal/"], "technical": ["technical/"]}` | Directory/file map used by `classify_compartment()`. Personal detection always wins. |
-| `validator_profile` | `academic` (`minimal` after `mnemosine init`) | `none` skips validation, `minimal` checks OOXML/ZIP safety only, `academic` adds the prose/`.pptx`/`.java` rules. |
+| `validator_profile` | `academic` (`minimal` after `mnemosine init`) | `none` skips validation, `minimal` checks OOXML/ZIP safety only, `academic` adds the prose/`.docx`/`.pptx`/`.java` rules. |
+| `validator_detect_in_hooks` | `false` | Opt-in anti-slop `--detect` scoring in `post_write_check.py` (only active under `academic` for non-Java deliverables). |
+| `validator_min_score` | `70.0` | Minimum `0-100` detect score enforced by hooks when `validator_detect_in_hooks` is `true`. |
+| `validator_register` | `auto` | Register preset for hook detection (`auto`, `academic`, `technical`, `informal`). |
+| `validator_lang` | `auto` | Language preset for hook detection (`auto`, `en`, `es`). |
+| `style_profile_path` | `""` (disabled) | Optional statistical voice baseline JSON path (resolved relative to `workspace_root`; rejected fail-closed if inside `personal/`). |
+| `custom_validator_rules_path` | `""` (disabled) | Optional JSON file with ReDoS-guarded `hard_rules` and `slop_tics`. |
 | `use_embeddings` | `false` | Enables optional vector scoring through the embedding endpoint. FTS5 remains the default. |
 | `allow_personal_read` | `false` | Gate for reading the isolated personal DB (MCP + library). |
 | `allow_personal_write` | `false` | Gate for writing into the personal inbox. |
@@ -61,6 +67,7 @@ file (the "config base"). All other relative paths below (`memory_dir`,
 | `MNEMOSINE_CONFIG` | Config file path (see resolution order). |
 | `MNEMOSINE_STATE_DIR` | Overrides the runtime state directory (queue, L5 state, sessions, telemetry). |
 | `MNEMOSINE_VALIDATOR_PROFILE` | Overrides `validator_profile`. |
+| `MNEMOSINE_VALIDATOR_DETECT_IN_HOOKS` | Overrides `validator_detect_in_hooks` (`1`/`true`/`yes`/`on`). |
 | `MNEMOSINE_USE_EMBEDDINGS` | Overrides `use_embeddings` (`1`/`true`/`yes`/`on`). |
 | `MNEMOSINE_ALLOW_PERSONAL_READ` | Overrides `allow_personal_read`. |
 | `MNEMOSINE_ALLOW_PERSONAL_WRITE` | Overrides `allow_personal_write`. |

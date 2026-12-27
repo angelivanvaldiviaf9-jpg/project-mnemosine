@@ -6,6 +6,58 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+### Added
+
+- Bilingual (EN/ES) deterministic anti-slop and stylometry engine in
+  `src/mnemosine/style_detect.py` (zero external dependencies): strips
+  zero-width characters, skips YAML frontmatter, fenced code blocks, HTML
+  comments, Markdown table separators, headers/footers, TOC dot lines, inline
+  code spans, and URLs; protects abbreviations/versions in sentence splitting;
+  measures sentence burstiness CV, paragraph CV/monotony, repeated openers,
+  O(N) MATTR lexical diversity, forced triads, stacked hedging, serial symmetry,
+  repeated connectors, and repeated content trigrams.
+- Register presets (`academic`, `technical`, `informal`, `auto`) and language
+  detection (`auto`, `en`, `es`, `mixed`) returning composite `0-100` scores
+  (`NATURAL`, `REVIEW_RHYTHM`, `AI_TEMPLATE`, or `INSUFFICIENT_TEXT`).
+- Statistical voice baselines (`--build-style-profile`, `--out`,
+  `--style-profile`) storing raw-text-free metrics with strict `personal/`
+  isolation (including symlink and renamed compartment directory checks).
+- Custom JSON rules (`--custom-rules`) supporting `hard_rules` and `slop_tics`
+  with caps (`<= 100` rules, `<= 256` chars), `ignore_case`, finite weights, and
+  a static anti-ReDoS guard (nested/consecutive quantifiers, backreferences,
+  empty or prefix-overlapping alternations).
+- Structural OOXML checks under `validator_profile: "academic"`:
+  `docx_fake_toc`, `docx_callout_overuse`, and `pptx_language_mismatch`.
+- Revision comparator (`--compare BEFORE AFTER`) with exit code `1` on
+  regression or failed `after` validation, plus `--max-hints` compact output.
+- Optional config keys `validator_detect_in_hooks` (default `false`),
+  `validator_min_score` (`70.0`), `validator_register` (`"auto"`),
+  `validator_lang` (`"auto"`), `style_profile_path` (fail-closed if inside
+  `personal/`), and `custom_validator_rules_path`; env var
+  `MNEMOSINE_VALIDATOR_DETECT_IN_HOOKS`.
+- Register-aware L5 guidance (`get_task_guidance(..., register=...)` in engine,
+  `--register` CLI flag, and optional `register` enum on MCP tool
+  `get_task_guidance`, keeping `MCP_TOOLS` at `972` est. tokens <= `1000`).
+- Opt-in anti-slop mode in `post_write_check.py`: warns without L5 penalty on
+  `REVIEW_RHYTHM`, fails and updates public L5 utility on `AI_TEMPLATE` /
+  below `validator_min_score`, and applies `custom_validator_rules_path`
+  `hard_rules` when `profile == "academic"`.
+- Calibration corpus (`8` bilingual multi-paragraph docs, `55.9` pt gap between
+  human and slop), hostile adversarial suites, and `4` new Suite C checks in
+  `benchmark.py`.
+
+### Fixed
+
+- ReDoS alternation guard now tracks exact group start indices (including
+  non-capturing `(?:...)`) so patterns like `(|foo)+` and `(a|aa)+` are always
+  rejected.
+- `repeated_opener` reports the first sentence snippet of the run instead of
+  the sentence that broke the run.
+- `load_style_profile` rejects non-finite or boolean values inside `mattr` and
+  `punct_per_100w`.
+
 ## [0.4.4] - 2026-12-27
 
 ### Added
