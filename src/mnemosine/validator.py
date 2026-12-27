@@ -9,6 +9,8 @@ comment /* ... */ and string literal stripping).
 
 import argparse
 import json
+import math
+import os
 import posixpath
 import re
 import sys
@@ -32,16 +34,21 @@ if hasattr(sys.stderr, "reconfigure"):
 
 EMOJI_RE = re.compile(
     "["
+    "\U0001F0CF"
+    "\U0001F170-\U0001F18E"
     "\U0001F191-\U0001F19A"
     "\U0001F1E6-\U0001F1FF"
     "\U0001F300-\U0001F6FF"
-    "\U0001F7E0-\U0001F7EB"
+    "\U0001F7E0-\U0001F7F0"
     "\U0001F900-\U0001F9FF"
     "\U0001FA00-\U0001FAFF"
+    "\u20E3"
     "\u231A-\u231B"
+    "\u2328"
     "\u23E9-\u23FA"
     "\u2600-\u26FF"
     "\u2700-\u27BF"
+    "\u2B05-\u2B07"
     "\u2B50\u2B55"
     "]"
 )
@@ -61,7 +68,6 @@ BLACKLIST_PATTERNS = [
 MAX_ZIP_ENTRIES = 500
 MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
 MAX_XML_MEMBER_BYTES = 10 * 1024 * 1024
-_UNSAFE_XML_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.I)
 
 
 class UnverifiableFileError(ValueError):
@@ -92,26 +98,6 @@ def _validate_zip_limits(zf: zipfile.ZipFile) -> None:
             raise UnverifiableFileError(f"ZIP uncompressed size limit exceeded (> {MAX_ZIP_UNCOMPRESSED_BYTES} bytes)")
 
 
-_UNSAFE_XML_TEXT_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.I)
-
-
-def _decode_xml_for_safety_scan(raw: bytes) -> str:
-    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
-        return raw.decode("utf-32", errors="replace")
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16", errors="replace")
-    if b"\x00" in raw[:64]:
-        # UTF-16/UTF-32 without BOM: try UTF-16LE/BE before falling back to UTF-8
-        for enc in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
-            try:
-                dec = raw.decode(enc)
-                if "<" in dec:
-                    return dec
-            except UnicodeDecodeError:
-                continue
-    return raw.decode("utf-8", errors="replace")
-
-
 def _assert_safe_xml_expat(raw: bytes, member_name: str) -> None:
     """Rejects DTD/DOCTYPE/ENTITY declarations across any encoding supported by Expat."""
     ep = expat.ParserCreate()
@@ -126,8 +112,12 @@ def _assert_safe_xml_expat(raw: bytes, member_name: str) -> None:
     ep.NotationDeclHandler = _forbid
     try:
         ep.Parse(raw, True)
+    except UnverifiableFileError:
+        raise
     except expat.ExpatError as exc:
         raise ET.ParseError(str(exc)) from None
+    except ValueError as exc:
+        raise UnverifiableFileError(f"Unsupported XML encoding in {member_name}: {exc}") from None
 
 
 def _safe_read_xml_member(
@@ -135,7 +125,10 @@ def _safe_read_xml_member(
     member_name: str,
     budget: list[int] | None = None,
 ) -> ET.Element:
-    norm_name = posixpath.normpath(member_name.replace("\\", "/")).lstrip("/")
+    raw_m = (member_name or "").replace("\\", "/")
+    if not raw_m or raw_m.startswith("/") or ".." in raw_m.split("/"):
+        raise UnverifiableFileError(f"Unsafe ZIP member path: {member_name}")
+    norm_name = posixpath.normpath(raw_m).lstrip("/")
     if not norm_name or norm_name.startswith("..") or "/../" in f"/{norm_name}/":
         raise UnverifiableFileError(f"Unsafe ZIP member path: {member_name}")
     with zf.open(norm_name, "r") as fh:
@@ -183,7 +176,7 @@ def _analyze_docx_structure(path: Path) -> list[dict]:
         _validate_zip_limits(zf)
         if "word/document.xml" not in zf.namelist():
             return findings
-        root = _safe_read_xml_member(zf, "word/document.xml")
+        root = _safe_read_xml_member(zf, "word/document.xml", budget=[0])
 
     body = root.find("w:body", ns)
     if body is None:
@@ -314,7 +307,7 @@ def _load_slide_inheritance(
     layout_path = None
     try:
         rels_root = _safe_read_xml_member(zf, rels_name, budget=budget)
-    except (UnverifiableFileError, ET.ParseError, KeyError):
+    except (ET.ParseError, KeyError):
         return info
     for rel in rels_root:
         if "slidelayout" in (rel.get("Type") or "").lower():
@@ -330,7 +323,7 @@ def _load_slide_inheritance(
     else:
         try:
             layout_root = _safe_read_xml_member(zf, layout_path, budget=budget)
-        except (UnverifiableFileError, ET.ParseError, KeyError):
+        except (ET.ParseError, KeyError):
             return info
         layout_ph: dict = {}
         for sp in layout_root.findall(".//p:sp", ns):
@@ -359,7 +352,7 @@ def _load_slide_inheritance(
                         if cand in names and not cand.startswith(".."):
                             master_path = cand
                         break
-            except (UnverifiableFileError, ET.ParseError, KeyError):
+            except (ET.ParseError, KeyError):
                 master_path = None
         info["layout_ph"] = layout_ph
         if layout_cache is not None:
@@ -374,7 +367,7 @@ def _load_slide_inheritance(
 
     try:
         master_root = _safe_read_xml_member(zf, master_path, budget=budget)
-    except (UnverifiableFileError, ET.ParseError, KeyError):
+    except (ET.ParseError, KeyError):
         return info
     tx_styles = master_root.find("p:txStyles", ns)
     master_map = {"title": {}, "body": {}, "other": {}}
@@ -657,6 +650,10 @@ _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]{1,31}:")
 _MD_OPT_TITLE_RE = re.compile(r"""\s+(?:"[^"]*"|'[^']*')\s*$""")
 
 
+def _mask_escaped_dollars(line: str) -> str:
+    return re.sub(r"(?<!\\)((?:\\\\)*)\\\$", r"\1  ", line)
+
+
 def _check_local_target_exists(base_dir: Path, raw_target: str, is_tex_cmd: str = "") -> bool:
     stripped = raw_target.strip()
     is_angle = stripped.startswith("<") and stripped.endswith(">")
@@ -665,24 +662,25 @@ def _check_local_target_exists(base_dir: Path, raw_target: str, is_tex_cmd: str 
         return True
     if t.startswith("#") or (_URI_SCHEME_RE.match(t) and not re.match(r"^[a-zA-Z]:[/\\]", t)):
         return True
-    if any(ch in t for ch in ("$", "{", "}", "*")):
+    if t.startswith(("/", "\\\\", "//")) or re.match(r"^[a-zA-Z]:[/\\]", t):
+        return False
+    if "{" in t and "}" in t:
         return True
-    candidates = [t]
     if not is_angle and not is_tex_cmd and " " in t:
-        no_title = _MD_OPT_TITLE_RE.sub("", t).strip()
-        candidates = [no_title, t.split(" ", 1)[0]] if no_title else [t.split(" ", 1)[0]]
-    for raw_c in candidates:
-        cleaned = unquote(raw_c.split("#", 1)[0].split("?", 1)[0]).strip()
-        if not cleaned:
+        t = _MD_OPT_TITLE_RE.sub("", t).strip()
+    cleaned = unquote(t.split("#", 1)[0].split("?", 1)[0]).strip()
+    if not cleaned:
+        return True
+    if any(ch in cleaned for ch in ("*", "<", ">", "\x00")):
+        return False
+    cand = base_dir / cleaned
+    if cand.exists():
+        return True
+    if is_tex_cmd == "input" and not cand.suffix and cand.with_suffix(".tex").exists():
+        return True
+    if is_tex_cmd == "includegraphics" and not cand.suffix:
+        if any(cand.with_suffix(ext).exists() for ext in (".png", ".jpg", ".jpeg", ".pdf", ".svg", ".eps")):
             return True
-        cand = base_dir / cleaned
-        if cand.exists():
-            return True
-        if is_tex_cmd == "input" and not cand.suffix and cand.with_suffix(".tex").exists():
-            return True
-        if is_tex_cmd == "includegraphics" and not cand.suffix:
-            if any(cand.with_suffix(ext).exists() for ext in (".png", ".jpg", ".jpeg", ".pdf", ".svg", ".eps")):
-                return True
     return False
 
 
@@ -692,7 +690,7 @@ def _analyze_markup_structure(path: Path | None, text: str, ext: str) -> list[di
     lines = text.splitlines()
     is_tex, is_md = (ext == ".tex"), (ext in (".md", ".rmd"))
     base_dir = path.parent if path is not None else None
-    in_fence, fence_char, fence_len, fence_line = False, "", 0, 0
+    in_fence, in_comment, fence_char, fence_len, fence_line = False, False, "", 0, 0
     math_count, last_math_line = 0, 0
     labels: set[str] = set()
     refs: list[tuple[int, str]] = []
@@ -701,11 +699,17 @@ def _analyze_markup_structure(path: Path | None, text: str, ext: str) -> list[di
     has_tex_markers = is_tex or ("\\label{" in text or "\\begin{" in text or "$$" in text)
 
     for ln_no, raw_line in enumerate(lines, start=1):
-        line = _strip_tex_comment(raw_line) if is_tex else style_detect.strip_zero_width(raw_line)
-        s = line.strip()
         if is_md:
+            line = style_detect.strip_zero_width(raw_line)
+            if in_comment:
+                end_c = line.find("-->")
+                if end_c == -1:
+                    continue
+                in_comment = False
+                line = line[end_c + 3 :]
+            s = line.strip()
             m_f = re.match(r"^(`{3,}|~{3,})(.*)$", s)
-            if m_f:
+            if m_f and not (m_f.group(1)[0] == "`" and "`" in m_f.group(2)):
                 f_tok, f_rest = m_f.group(1), m_f.group(2)
                 if not in_fence:
                     in_fence, fence_char, fence_len, fence_line = True, f_tok[0], len(f_tok), ln_no
@@ -715,8 +719,12 @@ def _analyze_markup_structure(path: Path | None, text: str, ext: str) -> list[di
                     continue
             if in_fence:
                 continue
+            line = re.sub(r"<!--.*?-->", " ", line)
+            if "<!--" in line:
+                line = line.split("<!--", 1)[0]
+                in_comment = True
             scrub_inline, _ = style_detect._strip_inline_code(line)
-            scrub_esc = scrub_inline.replace(r"\$", "  ")
+            scrub_esc = _mask_escaped_dollars(scrub_inline)
             hits_dd = scrub_esc.count("$$")
             if hits_dd:
                 math_count += hits_dd
@@ -732,39 +740,54 @@ def _analyze_markup_structure(path: Path | None, text: str, ext: str) -> list[di
                 for mrf in _TEX_REF_RE.finditer(scrub_inline):
                     refs.append((ln_no, mrf.group(1).strip()))
         elif is_tex:
-            if verbatim_env:
-                end_m = re.search(rf"\\end\{{{re.escape(verbatim_env)}\}}", line)
-                if end_m:
+            pos = 0
+            while pos < len(raw_line):
+                if verbatim_env:
+                    end_m = re.search(rf"\\end\{{{re.escape(verbatim_env)}\}}", raw_line[pos:])
+                    if not end_m:
+                        break
                     if env_stack and env_stack[-1][1] == verbatim_env:
                         env_stack.pop()
                     verbatim_env = ""
-                continue
-            scrub_esc = line.replace(r"\$", "  ")
-            hits_dd = scrub_esc.count("$$")
-            if hits_dd:
-                math_count += hits_dd
-                last_math_line = ln_no
-            if base_dir is not None:
-                for mi in _TEX_INPUT_RE.finditer(line):
-                    cmd, tgt = mi.group(1), mi.group(2)
-                    if not _check_local_target_exists(base_dir, tgt, is_tex_cmd=cmd):
-                        findings.append({"category": "markup_broken_link", "rule": f"Broken LaTeX \\{cmd} target: {tgt[:80]}", "location": f"line {ln_no}", "snippet": raw_line.strip()[:140]})
-            for mlb in _TEX_LABEL_RE.finditer(line):
-                labels.add(mlb.group(1).strip())
-            for mrf in _TEX_REF_RE.finditer(line):
-                refs.append((ln_no, mrf.group(1).strip()))
-            for me in _TEX_ENV_RE.finditer(line):
-                kind, env_name = me.group(1), me.group(2)
-                if kind == "begin":
-                    env_stack.append((ln_no, env_name))
-                    if env_name in _VERBATIM_TEX_ENVS:
-                        if not re.search(rf"\\end\{{{re.escape(env_name)}\}}", line[me.end():]):
-                            verbatim_env = env_name
-                            break
-                elif not env_stack or env_stack[-1][1] != env_name:
-                    findings.append({"category": "latex_unclosed_env", "rule": f"Mismatched \\end{{{env_name}}}", "location": f"line {ln_no}", "snippet": raw_line.strip()[:140]})
-                else:
-                    env_stack.pop()
+                    pos += end_m.end()
+                    continue
+                seg = _strip_tex_comment(raw_line[pos:])
+                if not seg:
+                    break
+                # Stop before any verbatim \begin so trailing text after \end is processed on raw_line.
+                next_verb = None
+                for me_v in _TEX_ENV_RE.finditer(seg):
+                    if me_v.group(1) == "begin" and me_v.group(2) in _VERBATIM_TEX_ENVS:
+                        next_verb = me_v
+                        break
+                chunk = seg[: next_verb.start()] if next_verb else seg
+                scrub_esc = _mask_escaped_dollars(chunk)
+                hits_dd = scrub_esc.count("$$")
+                if hits_dd:
+                    math_count += hits_dd
+                    last_math_line = ln_no
+                if base_dir is not None:
+                    for mi in _TEX_INPUT_RE.finditer(chunk):
+                        cmd, tgt = mi.group(1), mi.group(2)
+                        if not _check_local_target_exists(base_dir, tgt, is_tex_cmd=cmd):
+                            findings.append({"category": "markup_broken_link", "rule": f"Broken LaTeX \\{cmd} target: {tgt[:80]}", "location": f"line {ln_no}", "snippet": raw_line.strip()[:140]})
+                for mlb in _TEX_LABEL_RE.finditer(chunk):
+                    labels.add(mlb.group(1).strip())
+                for mrf in _TEX_REF_RE.finditer(chunk):
+                    refs.append((ln_no, mrf.group(1).strip()))
+                for me in _TEX_ENV_RE.finditer(chunk):
+                    kind, env_name = me.group(1), me.group(2)
+                    if kind == "begin":
+                        env_stack.append((ln_no, env_name))
+                    elif not env_stack or env_stack[-1][1] != env_name:
+                        findings.append({"category": "latex_unclosed_env", "rule": f"Mismatched \\end{{{env_name}}}", "location": f"line {ln_no}", "snippet": raw_line.strip()[:140]})
+                    else:
+                        env_stack.pop()
+                if next_verb is None:
+                    break
+                env_stack.append((ln_no, next_verb.group(2)))
+                verbatim_env = next_verb.group(2)
+                pos += next_verb.end()
 
     if in_fence:
         findings.append({"category": "markup_unclosed_fence", "rule": f"Unclosed code fence ({fence_char * 3})", "location": f"line {fence_line}", "snippet": f"Opened at line {fence_line}"})
@@ -799,7 +822,9 @@ def validate_xlsx(path: Path, *, custom_hard_rules: list | None = None) -> dict:
                 for rel in rels_root:
                     rid = rel.get("Id") or ""
                     tgt = rel.get("Target") or ""
-                    if rid and tgt:
+                    r_type = (rel.get("Type") or "").lower()
+                    t_mode = (rel.get("TargetMode") or "").lower()
+                    if rid and tgt and "worksheet" in r_type and t_mode != "external":
                         rels_map[rid] = _resolve_rel_target("xl/workbook.xml", tgt)
             sheets: list[tuple[str, str]] = []
             for sh in wb_root.findall(f".//{s_ns}sheet"):
@@ -846,7 +871,10 @@ def validate_xlsx(path: Path, *, custom_hard_rules: list | None = None) -> dict:
                             elif s_val.strip():
                                 text_blocks.append((f"{s_name}!{c_ref}", s_val))
                     elif is_txt:
-                        text_blocks.append((f"{s_name}!{c_ref}", is_txt))
+                        if is_txt in _XLSX_ERROR_VALUES:
+                            findings.append({"category": "xlsx_formula_error", "rule": f"Formula/cell error '{is_txt}'", "location": f"{s_name}!{c_ref}", "snippet": f"{s_name}!{c_ref}: {is_txt}"})
+                        else:
+                            text_blocks.append((f"{s_name}!{c_ref}", is_txt))
                     elif c_type == "str" and v_txt:
                         text_blocks.append((f"{s_name}!{c_ref}", v_txt))
                 if not has_data:
@@ -936,8 +964,11 @@ def _apply_detect_result(
         explain=explain,
     )
     res["detect"] = det
-    if min_score is not None and not det.get("insufficient_text") and det.get("score") is not None:
-        if float(det["score"]) < float(min_score):
+    if min_score is not None:
+        ms = float(min_score)
+        if not math.isfinite(ms):
+            raise ValueError(f"min_score must be a finite number; got {min_score!r}")
+        if not det.get("insufficient_text") and det.get("score") is not None and float(det["score"]) < ms:
             res["ok"] = False
             res["status"] = "FAIL"
     return res
@@ -1102,7 +1133,9 @@ def main() -> None:
                 from mnemosine.config import load_config
 
                 active_cfg = load_config()
-            except Exception:
+            except Exception as cfg_exc:
+                if os.environ.get("MNEMOSINE_CONFIG") or (Path.cwd() / "mnemosine.config.json").exists():
+                    raise ValueError(f"Failed to load config for personal-path check (fail-closed): {cfg_exc}") from None
                 active_cfg = None
         if args.build_style_profile:
             prof = style_detect.build_style_profile([Path(args.build_style_profile)], cfg=active_cfg)
