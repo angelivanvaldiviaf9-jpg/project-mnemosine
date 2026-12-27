@@ -143,7 +143,43 @@ def main() -> None:
                         except Exception as cfg_exc:
                             sys.stderr.write(f"[post_write_check] Config fallback to minimal: {cfg_exc}\n")
 
-                        res = validator.validate_file(str(p), profile=profile)
+                        target_comps = _l5_compartments_for_deliverable(p, cfg) if cfg is not None else None
+                        use_detect = (
+                            cfg is not None
+                            and profile == "academic"
+                            and bool(cfg.get("validator_detect_in_hooks", False))
+                            and target_comps is not None
+                            and p.suffix.lower() != ".java"
+                        )
+                        if use_detect:
+                            from mnemosine import style_detect
+
+                            loaded_prof = None
+                            loaded_rules = None
+                            sp_str = str(cfg.get("style_profile_path") or "").strip()
+                            if sp_str and Path(sp_str).exists():
+                                try:
+                                    loaded_prof = style_detect.load_style_profile(Path(sp_str))
+                                except Exception as sp_exc:
+                                    sys.stderr.write(f"[post_write_check] style_profile skipped: {sp_exc}\n")
+                            cr_str = str(cfg.get("custom_validator_rules_path") or "").strip()
+                            if cr_str and Path(cr_str).exists():
+                                try:
+                                    loaded_rules = style_detect.load_custom_rules(Path(cr_str))
+                                except Exception as cr_exc:
+                                    sys.stderr.write(f"[post_write_check] custom_rules skipped: {cr_exc}\n")
+                            res = validator.validate_file(
+                                str(p),
+                                profile=profile,
+                                detect=True,
+                                lang=str(cfg.get("validator_lang") or "auto"),
+                                register=str(cfg.get("validator_register") or "auto"),
+                                min_score=float(cfg.get("validator_min_score", 70.0)),
+                                style_profile=loaded_prof,
+                                custom_rules=loaded_rules,
+                            )
+                        else:
+                            res = validator.validate_file(str(p), profile=profile)
                         status = res.get("status") or ("PASS" if res.get("ok") else "FAIL")
                         findings = res.get("findings", []) or []
                         if status == "SKIPPED":
@@ -151,21 +187,24 @@ def main() -> None:
                             sys.stdout.flush()
                             return
 
+                        det = res.get("detect") or {}
+                        is_warn_only = bool(res.get("ok")) and det.get("level") == "REVIEW_RHYTHM"
                         log_path = _resolve_log_path()
                         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         safe_p = str(p).replace("\r", " ").replace("\n", " ")
-                        line = f"[{ts}] {safe_p} -> {status} ({len(findings)} findings)\n"
+                        det_tag = f" detect={det.get('score')}/{det.get('level')}" if det and det.get("score") is not None else ""
+                        line = f"[{ts}] {safe_p} -> {status} ({len(findings)} findings{det_tag})\n"
                         fsio.locked_append_text(log_path, line)
                         if (
                             cfg is not None
                             and not res.get("error")
                             and status not in ("UNVERIFIABLE", "SKIPPED")
+                            and not is_warn_only
                             and os.environ.get("MNEMOSINE_NO_HOOK_STATE") != "1"
                         ):
                             try:
                                 from mnemosine import engine
 
-                                target_comps = _l5_compartments_for_deliverable(p, cfg)
                                 if target_comps:
                                     engine.apply_recent_l5_feedback(
                                         ok=bool(res.get("ok")),
@@ -177,12 +216,19 @@ def main() -> None:
                             except Exception as l5_exc:
                                 sys.stderr.write(f"[post_write_check] L5 feedback skipped: {l5_exc}\n")
                         if not res.get("ok"):
-                            sys.stderr.write(f"[post_write_check] {p.name} -> {status} ({len(findings)} findings)\n")
-                            summary = [f"[Mnemosine PostToolUse] {p.name}: {status} ({len(findings)} findings)"]
+                            sys.stderr.write(f"[post_write_check] {p.name} -> {status} ({len(findings)} findings{det_tag})\n")
+                            summary = [f"[Mnemosine PostToolUse] {p.name}: {status} ({len(findings)} findings{det_tag})"]
                             if res.get("error"):
                                 summary.append(f"- Error: {str(res['error'])[:140]}")
                             for item in findings[:3]:
                                 summary.append(f"- {item.get('location', '?')}: {item.get('rule', 'violation')}")
+                            for s_item in (det.get("slop_findings") or [])[:3]:
+                                summary.append(f"- [{s_item.get('type', 'slop')}] {s_item.get('location', '?')}: {s_item.get('hint', s_item.get('rule', ''))}")
+                            out_obj = {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(summary)}}]}
+                        elif is_warn_only:
+                            summary = [f"[Mnemosine PostToolUse] {p.name}: WARN detect={det.get('score')}/100 ({det.get('level')})"]
+                            for s_item in (det.get("slop_findings") or [])[:2]:
+                                summary.append(f"- [{s_item.get('type', 'slop')}] {s_item.get('hint', s_item.get('rule', ''))}")
                             out_obj = {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(summary)}}]}
     except Exception as exc:
         sys.stderr.write(f"[post_write_check] Error: {type(exc).__name__}: {exc}\n")
