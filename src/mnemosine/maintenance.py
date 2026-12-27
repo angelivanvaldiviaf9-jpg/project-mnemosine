@@ -129,7 +129,7 @@ def _prune_orphan_runtime_dirs(cfg: dict, *, dry_run: bool) -> dict:
             queue_fp = child / "consolidation_queue.jsonl"
             has_active_queue = queue_fp.exists() and queue_fp.stat().st_size > 0
             is_orphan = False
-            if meta_fp.exists():
+            if meta_fp.exists() and not has_active_queue:
                 try:
                     meta = json.loads(meta_fp.read_text(encoding="utf-8"))
                     db_str = str(meta.get("db_path") or "").strip()
@@ -137,7 +137,7 @@ def _prune_orphan_runtime_dirs(cfg: dict, *, dry_run: bool) -> dict:
                         is_orphan = True
                 except (OSError, json.JSONDecodeError):
                     is_orphan = False
-            elif not has_active_queue:
+            elif not meta_fp.exists() and not has_active_queue:
                 entries = [p.name for p in child.iterdir() if not p.name.endswith(".lock")]
                 if entries and all(name in _EPHEMERAL_STATE_FILES for name in entries):
                     is_orphan = True
@@ -175,7 +175,7 @@ def run_gc(
     near_dups: list[dict] = []
     if pub_db.exists():
         cutoff = (datetime.now().date() - timedelta(days=max(1, int(stale_days)))).isoformat()
-        conn = engine.connect_db(pub_db, timeout=15.0, verify=False)
+        conn = engine.connect_db_readonly(pub_db) if dry_run else engine.connect_db(pub_db, timeout=15.0, verify=False)
         try:
             cand_rows = conn.execute(
                 """
@@ -308,8 +308,11 @@ def check_memory_symlinks(cfg: dict) -> dict:
             violations.append(f"{item.name} escapes memory_dir")
             return
         rel_t = target.relative_to(mem_dir).as_posix()
-        probe = f"{rel_t}/_probe.md" if (is_dir_entry and rel_t and rel_t != ".") else rel_t
-        if probe and security.classify_compartment(probe, cfg) == "personal":
+        if not rel_t or rel_t == ".":
+            violations.append(f"{item.name} loops to memory_dir root")
+            return
+        probe = f"{rel_t}/_probe.md" if is_dir_entry else rel_t
+        if security.is_personal_rel_path(probe, cfg):
             violations.append(f"{item.name} targets personal/")
 
     if mem_dir.exists():
@@ -324,24 +327,16 @@ def check_memory_symlinks(cfg: dict) -> dict:
                     rel_d = d_path.relative_to(mem_dir).as_posix()
                 except ValueError:
                     continue
-                is_pers_dir = security.classify_compartment(f"{rel_d}/_probe.md", cfg) == "personal"
                 if security.is_link_or_junction(d_path):
-                    if not is_pers_dir:
-                        _inspect(d_path, True)
+                    _inspect(d_path, True)
                     continue
-                if is_pers_dir:
+                if security.is_personal_rel_path(f"{rel_d}/_probe.md", cfg):
                     continue
                 kept.append(d)
             dirnames[:] = kept
             for fn in sorted(filenames):
                 fp = root_p / fn
                 if not security.is_link_or_junction(fp):
-                    continue
-                try:
-                    rel_f = fp.relative_to(mem_dir).as_posix()
-                except ValueError:
-                    continue
-                if security.classify_compartment(rel_f, cfg) == "personal":
                     continue
                 _inspect(fp, False)
     return {"ok": len(violations) == 0, "violations": violations}
