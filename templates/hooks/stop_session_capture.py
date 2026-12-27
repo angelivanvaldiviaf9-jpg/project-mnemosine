@@ -213,6 +213,7 @@ def main() -> None:
                     json.dumps(ses_rec, ensure_ascii=False) + "\n",
                     timeout=2.0,
                 )
+                engine._write_runtime_meta(runtime_dir, cfg=cfg)
     except Exception as exc:
         sys.stderr.write(f"[stop_session_capture] Error: {type(exc).__name__}: {exc}\n")
 

@@ -1,5 +1,6 @@
 """Portable SessionStart hook: injects active Layer 1 summary and high-priority public task counts."""
 
+import hashlib
 import json
 import re
 import sys
@@ -66,9 +67,18 @@ def _count_pending_queue(
                     any(pk in low for pk in _PERSONAL_SKIP_HINTS)
                     or _PERSONAL_PATH_RE.search(low)
                     or _PRIV_UID_RE.search(low)
+                    or (cfg is not None and any(
+                        (pat := (normalize_fn(str(rp).replace("\\", "/").strip()) if normalize_fn else str(rp).replace("\\", "/").strip().lower()))
+                        and pat in low
+                        for rp in (cfg.get("compartments") or {}).get("personal") or ()
+                    ))
                 ):
                     continue
-            fp = fp_fn(obj, s) if fp_fn is not None else (str(obj.get("hash") or "").strip() or s)
+            if fp_fn is not None:
+                fp = fp_fn(obj, s)
+            else:
+                h_val = str(obj.get("hash") or "").strip()
+                fp = f"h:{h_val}" if h_val else f"l:{hashlib.sha256(s.encode('utf-8', errors='replace')).hexdigest()[:24]}"
             seen_fps.add(fp)
     except Exception as exc:
         sys.stderr.write(f"[session_start] Queue scan skipped (fail-soft): {type(exc).__name__}: {exc}\n")
@@ -151,19 +161,40 @@ def main() -> None:
     config_failed = not pkg_ok
     if pkg_ok:
         try:
-            from mnemosine.config import load_config
-            from mnemosine import consolidator as mn_consolidator, engine as mn_engine
+            from mnemosine import security as mn_security
+            from mnemosine.config import load_config, resolve_runtime_dir
+
             cfg = load_config()
             tasks_file = Path(cfg["tasks_path"])
             inbox_map = cfg.get("inbox_by_compartment") or {}
             # Never touch `personal` inbox in SessionStart
             public_inboxes = [Path(inbox_map[c]) for c in ("style", "technical", "academic") if c in inbox_map]
             queue_threshold = max(1, int(cfg.get("consolidation_queue_threshold", 8)))
-            queue_file = mn_engine.resolve_runtime_dir(cfg) / "consolidation_queue.jsonl"
-            normalize_fn = mn_engine.normalize_text
-            strip_zw_fn = mn_engine.strip_zero_width
-            personal_check_fn = mn_consolidator._is_personal_queue_entry
-            fp_fn = mn_consolidator._queue_entry_fingerprint
+            queue_file = resolve_runtime_dir(cfg) / "consolidation_queue.jsonl"
+            normalize_fn = mn_security.normalize_text
+            strip_zw_fn = mn_security.strip_zero_width
+
+            def _fast_personal_check(obj: dict, text: str, cfg: dict | None = None) -> bool:
+                if str(obj.get("compartment") or "").strip().lower() == "personal" or bool(obj.get("is_personal")):
+                    return True
+                path_val = str(obj.get("path") or obj.get("file") or "").replace("\\", "/").strip()
+                if path_val:
+                    p_low = mn_security.normalize_text(path_val)
+                    if _PERSONAL_PATH_RE.search(p_low) or any(pref in p_low for pref in mn_security._PERSONAL_STEM_PREFIXES):
+                        return True
+                low = mn_security.normalize_text(text)
+                if any(pk in low for pk in _PERSONAL_SKIP_HINTS) or _PERSONAL_PATH_RE.search(low) or _PRIV_UID_RE.search(low):
+                    return True
+                if any(pref in low for pref in mn_security._PERSONAL_STEM_PREFIXES):
+                    return True
+                if cfg:
+                    for raw_pat in (cfg.get("compartments") or {}).get("personal") or ():
+                        pat = mn_security.normalize_text(str(raw_pat).replace("\\", "/").strip())
+                        if pat and pat in low:
+                            return True
+                return False
+
+            personal_check_fn = _fast_personal_check
         except Exception as exc:
             config_failed = True
             sys.stderr.write(f"[session_start] Config load error (skipping examples fallback): {type(exc).__name__}: {exc}\n")
