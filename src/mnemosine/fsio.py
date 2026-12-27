@@ -38,8 +38,8 @@ def file_lock(target_path: Path, timeout: float = 15.0) -> Iterator[None]:
     """
     target = Path(target_path)
     lock_path = _lock_file_for(target)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     deadline = time.monotonic() + max(0.1, float(timeout))
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     locked = False
     try:
         while True:

@@ -40,8 +40,20 @@ _DEFAULT_COMPARTMENTS = {
     "technical": ["technical/"],
 }
 _EXCLUDED_DIR_PARTS = {"backups", "trash", "papelera", "benchmarks_out", "__pycache__"}
-_PERSONAL_STEM_PREFIXES = ("personal-", "personal_", "private-", "private_", "inbox-personal")
+_PERSONAL_STEM_PREFIXES = (
+    "personal-", "personal_", "private-", "private_", "privado-", "privado_",
+    "inbox-personal", "inbox-privado",
+)
+_COMPARTMENT_KEY_ALIASES = {"estilo": "style", "tecnico": "technical", "escuela": "academic", "privado": "personal"}
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def is_link_or_junction(p: Path) -> bool:
+    """Returns True for symlinks and Windows NTFS junctions."""
+    if p.is_symlink():
+        return True
+    fn = getattr(p, "is_junction", None)
+    return bool(fn()) if callable(fn) else False
 
 _SECRET_PATTERNS = (
     (
@@ -204,38 +216,74 @@ def classify_compartment(rel_to_memory: str, cfg: dict) -> str | None:
         return None
 
     stem = Path(parts[-1]).stem
-    if "personal" in parts[:-1] or stem == "personal" or stem.startswith(_PERSONAL_STEM_PREFIXES):
+    if (
+        "personal" in parts[:-1]
+        or "privado" in parts[:-1]
+        or stem in ("personal", "privado")
+        or stem.startswith(_PERSONAL_STEM_PREFIXES)
+    ):
         return "personal"
 
-    comp_map = cfg.get("compartments") or _DEFAULT_COMPARTMENTS
-    dir_map: dict[str, set[str]] = {}
-    file_map: dict[str, set[str]] = {}
-    for comp_name in ("personal", "style", "academic", "technical"):
-        dirs: set[str] = set()
-        files: set[str] = set()
-        for raw_pat in comp_map.get(comp_name, []):
+    inbox_priv = (cfg.get("inbox_by_compartment") or {}).get("personal")
+    mem_dir_cfg = cfg.get("memory_dir")
+    if inbox_priv and mem_dir_cfg:
+        try:
+            mem_res = Path(mem_dir_cfg).resolve(strict=False)
+            inb_p = Path(inbox_priv)
+            if inb_p.is_absolute():
+                inb_res = inb_p.resolve(strict=False)
+            else:
+                ws_cfg = cfg.get("workspace_root")
+                base_inb = Path(ws_cfg).resolve(strict=False) if ws_cfg else mem_res
+                inb_res = (base_inb / inb_p).resolve(strict=False)
+            if inb_res.is_relative_to(mem_res):
+                rel_inb = inb_res.relative_to(mem_res).as_posix().lower().strip("/")
+                if rel_inb and p_low == rel_inb:
+                    return "personal"
+        except OSError:
+            pass
+
+    raw_comp_map = cfg.get("compartments") or _DEFAULT_COMPARTMENTS
+    dir_map: dict[str, set[str]] = {c: set() for c in ("personal", "style", "academic", "technical")}
+    file_map: dict[str, set[str]] = {c: set() for c in ("personal", "style", "academic", "technical")}
+    for raw_k, raw_pats in raw_comp_map.items():
+        norm_k = normalize_text(str(raw_k)).strip()
+        comp_name = _COMPARTMENT_KEY_ALIASES.get(norm_k, norm_k)
+        if comp_name not in dir_map or not isinstance(raw_pats, (list, tuple, set)):
+            continue
+        for raw_pat in raw_pats:
             pat = str(raw_pat).replace("\\", "/").strip().lower()
             if not pat:
                 continue
             if pat.endswith("/"):
                 seg = pat.strip("/")
                 if seg:
-                    dirs.add(seg)
+                    dir_map[comp_name].add(seg)
             else:
-                files.add(pat)
-        dir_map[comp_name] = dirs
-        file_map[comp_name] = files
+                norm_f = pat.strip("/")
+                if norm_f:
+                    file_map[comp_name].add(norm_f)
 
-    if len(parts) >= 2:
-        top_seg = parts[0]
-        for comp_name in ("personal", "style", "academic", "technical"):
-            if top_seg in dir_map.get(comp_name, ()):
-                return comp_name
-        return None
+    # Personal exact file or directory prefix always takes precedence over public compartments.
+    if p_low in file_map["personal"] or (len(parts) == 1 and parts[0] in file_map["personal"]):
+        return "personal"
+    if any(p_low == d or p_low.startswith(d + "/") for d in dir_map["personal"]):
+        return "personal"
 
-    for comp_name in ("personal", "style", "academic", "technical"):
-        if parts[-1] in file_map.get(comp_name, ()):
+    for comp_name in ("style", "academic", "technical"):
+        if p_low in file_map[comp_name] or (len(parts) == 1 and parts[0] in file_map[comp_name]):
             return comp_name
+
+    best_match: tuple[int, str] | None = None
+    for comp_name in ("style", "academic", "technical"):
+        for d in dir_map[comp_name]:
+            if p_low == d or p_low.startswith(d + "/"):
+                if best_match is None or len(d) > best_match[0]:
+                    best_match = (len(d), comp_name)
+    if best_match is not None:
+        return best_match[1]
+    if len(parts) >= 2:
+        return None
     return "technical"
 
 

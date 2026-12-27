@@ -1,9 +1,11 @@
 """Portable configuration loader for Project Mnemosine."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VALIDATOR_PROFILES = ("none", "minimal", "academic")
@@ -41,6 +43,43 @@ DEFAULT_CONFIG: dict = {
         "technical": ["technical/"],
     },
 }
+
+
+def assert_distinct_db_paths(db_path: Path | str, personal_db_path: Path | str) -> None:
+    """Ensures public and personal SQLite databases never resolve to the same file."""
+    pub_norm = os.path.normcase(str(Path(db_path).resolve(strict=False)))
+    priv_norm = os.path.normcase(str(Path(personal_db_path).resolve(strict=False)))
+    if pub_norm == priv_norm:
+        raise ValueError("Configuration error: db_path and personal_db_path must resolve to distinct files.")
+
+
+def resolve_runtime_dir(cfg: dict | None = None, db_path: Path | None = None) -> Path:
+    """Returns a runtime state directory outside the workspace (honors MNEMOSINE_STATE_DIR).
+
+    When the target DB lives inside a temporary subdirectory (tests/benchmarks),
+    places runtime state under that temp root so TemporaryDirectory cleans it up.
+    """
+    env_dir = os.environ.get("MNEMOSINE_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if db_path is not None:
+        target_db = Path(db_path)
+    elif cfg is not None and cfg.get("db_path"):
+        target_db = Path(cfg["db_path"])
+    else:
+        target_db = Path(load_config()["db_path"])
+    resolved_db = target_db.resolve()
+    base_name = f"mnemosine_state_{os.getuid()}" if hasattr(os, "getuid") else "mnemosine_state"
+    db_hash = hashlib.sha256(str(resolved_db).encode("utf-8")).hexdigest()[:16]
+    try:
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        if resolved_db.is_relative_to(tmp_root):
+            rel_parts = resolved_db.relative_to(tmp_root).parts
+            if len(rel_parts) >= 2 and rel_parts[0].lower() not in (base_name.lower(), "mnemosine_state", "mnemosine_logs"):
+                return tmp_root / rel_parts[0] / ".mnemosine_runtime" / db_hash
+    except OSError:
+        pass
+    return Path(tempfile.gettempdir()) / base_name / db_hash
 
 
 def _resolve_path(base: Path, value: str) -> Path:
@@ -189,6 +228,7 @@ def load_config(config_path: str | Path | None = None) -> dict:
         if raw.get("personal_db_path")
         else default_priv_db
     )
+    assert_distinct_db_paths(db_path, personal_db_path)
 
     raw_inboxes = raw.get("inbox_by_compartment") or {}
     inbox_by_compartment = {}
@@ -266,7 +306,13 @@ def load_config(config_path: str | Path | None = None) -> dict:
     custom_rules_resolved = ""
     raw_cr = str(raw.get("custom_validator_rules_path") or "").strip()
     if raw_cr:
-        custom_rules_resolved = str(_resolve_path(ws_base, raw_cr))
+        cand_cr = _resolve_path(ws_base, raw_cr)
+        from mnemosine.style_detect import is_personal_file_path
+
+        if is_personal_file_path(cand_cr, cfg={"memory_dir": memory_dir, "compartments": comp_map}):
+            sys.stderr.write("[mnemosine] Rejected custom_validator_rules_path inside personal compartment (fail-closed).\n")
+        else:
+            custom_rules_resolved = str(cand_cr)
     raw_extra = raw.get("drift_extra_roots") or []
     drift_extra_roots: list[str] = []
     if isinstance(raw_extra, list):
