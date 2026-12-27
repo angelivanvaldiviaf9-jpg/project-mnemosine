@@ -158,7 +158,7 @@ def main() -> None:
                                 try:
                                     from mnemosine import style_detect
 
-                                    loaded_rules = style_detect.load_custom_rules(Path(cr_str))
+                                    loaded_rules = style_detect.load_custom_rules(Path(cr_str), cfg=cfg)
                                 except Exception as cr_exc:
                                     sys.stderr.write(f"[post_write_check] custom_rules skipped: {cr_exc}\n")
                         if use_detect:
@@ -168,7 +168,7 @@ def main() -> None:
                             sp_str = str(cfg.get("style_profile_path") or "").strip()
                             if sp_str and Path(sp_str).exists():
                                 try:
-                                    loaded_prof = style_detect.load_style_profile(Path(sp_str))
+                                    loaded_prof = style_detect.load_style_profile(Path(sp_str), cfg=cfg)
                                 except Exception as sp_exc:
                                     sys.stderr.write(f"[post_write_check] style_profile skipped: {sp_exc}\n")
                             res = validator.validate_file(
@@ -192,12 +192,21 @@ def main() -> None:
 
                         det = res.get("detect") or {}
                         is_warn_only = bool(res.get("ok")) and det.get("level") == "REVIEW_RHYTHM"
+                        is_personal_target = False
+                        if cfg is not None:
+                            try:
+                                from mnemosine import style_detect
+
+                                is_personal_target = style_detect.is_personal_file_path(p, cfg=cfg)
+                            except Exception:
+                                is_personal_target = False
                         log_path = _resolve_log_path()
                         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        safe_p = str(p).replace("\r", " ").replace("\n", " ")
+                        safe_p = "[REDACTED_PERSONAL_PATH]" if is_personal_target else str(p).replace("\r", " ").replace("\n", " ")
                         det_tag = f" detect={det.get('score')}/{det.get('level')}" if det and det.get("score") is not None else ""
                         line = f"[{ts}] {safe_p} -> {status} ({len(findings)} findings{det_tag})\n"
-                        fsio.locked_append_text(log_path, line)
+                        if not is_personal_target:
+                            fsio.locked_append_text(log_path, line)
                         if (
                             cfg is not None
                             and not res.get("error")

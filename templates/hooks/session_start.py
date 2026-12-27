@@ -174,27 +174,7 @@ def main() -> None:
             normalize_fn = mn_security.normalize_text
             strip_zw_fn = mn_security.strip_zero_width
 
-            def _fast_personal_check(obj: dict, text: str, cfg: dict | None = None) -> bool:
-                if str(obj.get("compartment") or "").strip().lower() == "personal" or bool(obj.get("is_personal")):
-                    return True
-                path_val = str(obj.get("path") or obj.get("file") or "").replace("\\", "/").strip()
-                if path_val:
-                    p_low = mn_security.normalize_text(path_val)
-                    if _PERSONAL_PATH_RE.search(p_low) or any(pref in p_low for pref in mn_security._PERSONAL_STEM_PREFIXES):
-                        return True
-                low = mn_security.normalize_text(text)
-                if any(pk in low for pk in _PERSONAL_SKIP_HINTS) or _PERSONAL_PATH_RE.search(low) or _PRIV_UID_RE.search(low):
-                    return True
-                if any(pref in low for pref in mn_security._PERSONAL_STEM_PREFIXES):
-                    return True
-                if cfg:
-                    for raw_pat in (cfg.get("compartments") or {}).get("personal") or ():
-                        pat = mn_security.normalize_text(str(raw_pat).replace("\\", "/").strip())
-                        if pat and pat in low:
-                            return True
-                return False
-
-            personal_check_fn = _fast_personal_check
+            personal_check_fn = lambda obj, txt, cfg=None: mn_security.is_personal_queue_entry(obj, txt, cfg=cfg, extra_hints=_PERSONAL_SKIP_HINTS)
         except Exception as exc:
             config_failed = True
             sys.stderr.write(f"[session_start] Config load error (skipping examples fallback): {type(exc).__name__}: {exc}\n")

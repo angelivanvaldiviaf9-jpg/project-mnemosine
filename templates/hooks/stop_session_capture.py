@@ -167,8 +167,8 @@ def main() -> None:
                     or payload.get("reason")
                     or ""
                 )
-                msg_raw = _extract_user_text(last_in, max_chars=4096)
-                # Scrub secrets BEFORE truncating to 450 chars so split prefixes never leak.
+                msg_raw = _extract_user_text(last_in, max_chars=100_000)
+                # Scrub secrets on the full extracted turn BEFORE truncating to 450 chars so split tokens never leak.
                 msg_scrubbed, _ = (
                     security.scrub_secrets(security.strip_zero_width(msg_raw))
                     if msg_raw
