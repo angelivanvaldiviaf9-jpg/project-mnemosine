@@ -14,7 +14,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-SUPPORTED_EXTS = (".java", ".pptx", ".docx", ".md", ".txt")
+SUPPORTED_EXTS = (".java", ".pptx", ".docx", ".xlsx", ".tex", ".md", ".txt")
 _INTERNAL_FILENAMES = {
     "readme.md",
     "readme.es.md",

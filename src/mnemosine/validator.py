@@ -12,6 +12,7 @@ import json
 import posixpath
 import re
 import sys
+from urllib.parse import unquote
 import zipfile
 import zlib
 import xml.etree.ElementTree as ET
@@ -595,6 +596,208 @@ def validate_java(path: Path | None = None, code: str | None = None) -> dict:
     return {"file": str(path) if path else "<inline>", "type": "java", "ok": len(findings) == 0, "findings": findings}
 
 
+_XLSX_ERROR_VALUES = frozenset({"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"})
+_MD_LINK_VALID_RE = re.compile(r"!?\[[^\]\n]{0,200}\]\(([^)\n]{1,400})\)")
+_TEX_INPUT_RE = re.compile(r"\\(includegraphics|input)(?:\[[^\]]*\])?\{([^}\n]{1,240})\}")
+_TEX_LABEL_RE = re.compile(r"\\label\{([^}\n]{1,120})\}")
+_TEX_REF_RE = re.compile(r"\\(?:ref|eqref|autoref)\{([^}\n]{1,120})\}")
+_TEX_ENV_RE = re.compile(r"\\(begin|end)\{([A-Za-z0-9*]+)\}")
+
+
+def _strip_tex_comment(line: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(line):
+        if line[i] == "\\" and i + 1 < len(line):
+            out.append(line[i : i + 2]); i += 2; continue
+        if line[i] == "%":
+            break
+        out.append(line[i]); i += 1
+    return "".join(out)
+
+
+def _check_local_target_exists(base_dir: Path, raw_target: str, is_tex_cmd: str = "") -> bool:
+    t = raw_target.strip().strip("<>").strip()
+    if not t:
+        return True
+    if not is_tex_cmd and " " in t and not t.startswith('"'):
+        t = t.split(" ", 1)[0]
+    low = t.lower()
+    if low.startswith(("http://", "https://", "mailto:", "file://", "conversation://", "#")):
+        return True
+    if any(ch in t for ch in ("$", "{", "}", "*")):
+        return True
+    t = unquote(t.split("#", 1)[0].split("?", 1)[0]).strip()
+    if not t:
+        return True
+    cand = (base_dir / t)
+    if cand.exists():
+        return True
+    if is_tex_cmd == "input" and not cand.suffix and cand.with_suffix(".tex").exists():
+        return True
+    if is_tex_cmd == "includegraphics" and not cand.suffix:
+        return any(cand.with_suffix(ext).exists() for ext in (".png", ".jpg", ".jpeg", ".pdf", ".svg", ".eps"))
+    return False
+
+
+def _analyze_markup_structure(path: Path | None, text: str, ext: str) -> list[dict]:
+    """Detects unclosed code fences/math/LaTeX envs, orphan refs, and broken local links."""
+    findings: list[dict] = []
+    lines = text.splitlines()
+    is_tex = ext == ".tex"
+    is_md = ext in (".md", ".rmd")
+    base_dir = path.parent if path is not None else None
+    in_fence = False
+    fence_char = ""
+    fence_line = 0
+    math_count = 0
+    last_math_line = 0
+    labels: set[str] = set()
+    refs: list[tuple[int, str]] = []
+    env_stack: list[tuple[int, str]] = []
+    has_tex_markers = is_tex or ("\\label{" in text or "\\begin{" in text or "$$" in text)
+
+    for ln_no, raw_line in enumerate(lines, start=1):
+        line = _strip_tex_comment(raw_line) if is_tex else style_detect.strip_zero_width(raw_line)
+        s = line.strip()
+        if is_md:
+            m_f = re.match(r"^(```|~~~)", s)
+            if m_f:
+                ch = m_f.group(1)[0]
+                if not in_fence:
+                    in_fence, fence_char, fence_line = True, ch, ln_no
+                elif ch == fence_char:
+                    in_fence = False
+                continue
+            if in_fence:
+                continue
+            scrub_inline = re.sub(r"`[^`\n]*`", " ", line)
+            scrub_esc = scrub_inline.replace(r"\$", "  ")
+            hits_dd = scrub_esc.count("$$")
+            if hits_dd:
+                math_count += hits_dd
+                last_math_line = ln_no
+            if base_dir is not None:
+                for ml in _MD_LINK_VALID_RE.finditer(scrub_inline):
+                    tgt = ml.group(1)
+                    if not _check_local_target_exists(base_dir, tgt):
+                        findings.append({"category": "markup_broken_link", "rule": f"Broken local link/image target: {tgt[:80]}", "location": f"line {ln_no}", "snippet": raw_line.strip()[:140]})
+            if has_tex_markers:
+                for mlb in _TEX_LABEL_RE.finditer(scrub_inline):
+                    labels.add(mlb.group(1).strip())
+                for mrf in _TEX_REF_RE.finditer(scrub_inline):
+                    refs.append((ln_no, mrf.group(1).strip()))
+        elif is_tex:
+            scrub_esc = line.replace(r"\$", "  ")
+            hits_dd = scrub_esc.count("$$")
+            if hits_dd:
+                math_count += hits_dd
+                last_math_line = ln_no
+            if base_dir is not None:
+                for mi in _TEX_INPUT_RE.finditer(line):
+                    cmd, tgt = mi.group(1), mi.group(2)
+                    if not _check_local_target_exists(base_dir, tgt, is_tex_cmd=cmd):
+                        findings.append({"category": "markup_broken_link", "rule": f"Broken LaTeX \\{cmd} target: {tgt[:80]}", "location": f"line {ln_no}", "snippet": raw_line.strip()[:140]})
+            for mlb in _TEX_LABEL_RE.finditer(line):
+                labels.add(mlb.group(1).strip())
+            for mrf in _TEX_REF_RE.finditer(line):
+                refs.append((ln_no, mrf.group(1).strip()))
+            for me in _TEX_ENV_RE.finditer(line):
+                kind, env_name = me.group(1), me.group(2)
+                if kind == "begin":
+                    env_stack.append((ln_no, env_name))
+                elif not env_stack or env_stack[-1][1] != env_name:
+                    findings.append({"category": "latex_unclosed_env", "rule": f"Mismatched \\end{{{env_name}}}", "location": f"line {ln_no}", "snippet": raw_line.strip()[:140]})
+                else:
+                    env_stack.pop()
+
+    if in_fence:
+        findings.append({"category": "markup_unclosed_fence", "rule": f"Unclosed code fence ({fence_char * 3})", "location": f"line {fence_line}", "snippet": f"Opened at line {fence_line}"})
+    if math_count % 2 == 1:
+        findings.append({"category": "markup_unclosed_math", "rule": "Unclosed display math block ($$)", "location": f"line {last_math_line}", "snippet": f"Unmatched $$ at line {last_math_line}"})
+    for ln_no, env_name in env_stack:
+        findings.append({"category": "latex_unclosed_env", "rule": f"Unclosed LaTeX environment \\begin{{{env_name}}}", "location": f"line {ln_no}", "snippet": f"\\begin{{{env_name}}}"})
+    for ln_no, ref_key in refs:
+        if ref_key not in labels:
+            findings.append({"category": "latex_orphan_ref", "rule": f"Orphan reference '\\ref{{{ref_key}}}' without matching \\label", "location": f"line {ln_no}", "snippet": ref_key})
+    return findings
+
+
+def validate_xlsx(path: Path, *, custom_hard_rules: list | None = None) -> dict:
+    """Validates XLSX OOXML safety, empty sheets, cached formula errors, and text compliance."""
+    findings: list[dict] = []
+    text_blocks: list[tuple[str, str]] = []
+    sheet_count = 0
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            _validate_zip_limits(zf)
+            names = set(zf.namelist())
+            if "xl/workbook.xml" not in names:
+                raise UnverifiableFileError("Missing required xl/workbook.xml in XLSX package")
+            wb_root = _safe_read_xml_member(zf, "xl/workbook.xml")
+            s_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+            r_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+            rels_map: dict[str, str] = {}
+            if "xl/_rels/workbook.xml.rels" in names:
+                rels_root = _safe_read_xml_member(zf, "xl/_rels/workbook.xml.rels")
+                for rel in rels_root:
+                    rid = rel.get("Id") or ""
+                    tgt = rel.get("Target") or ""
+                    if rid and tgt:
+                        rels_map[rid] = _resolve_rel_target("xl/workbook.xml", tgt)
+            sheets: list[tuple[str, str]] = []
+            for sh in wb_root.findall(f".//{s_ns}sheet"):
+                s_name = sh.get("name") or "Sheet"
+                rid = sh.get(f"{r_ns}id") or ""
+                tgt = rels_map.get(rid, "")
+                if tgt in names:
+                    sheets.append((s_name, tgt))
+            if not sheets:
+                for n in sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n)):
+                    sheets.append((Path(n).stem, n))
+            sheet_count = len(sheets)
+            if sheet_count == 0:
+                raise UnverifiableFileError("XLSX contains no worksheets")
+
+            shared: list[str] = []
+            if "xl/sharedStrings.xml" in names:
+                ss_root = _safe_read_xml_member(zf, "xl/sharedStrings.xml")
+                for si in ss_root.findall(f".//{s_ns}si"):
+                    shared.append("".join(t.text or "" for t in si.findall(f".//{s_ns}t")))
+
+            for s_name, s_path in sheets:
+                s_root = _safe_read_xml_member(zf, s_path)
+                has_data = False
+                for cell in s_root.findall(f".//{s_ns}c"):
+                    c_ref = cell.get("r") or "?"
+                    c_type = cell.get("t") or ""
+                    v_el = cell.find(f"{s_ns}v")
+                    f_el = cell.find(f"{s_ns}f")
+                    is_el = cell.find(f"{s_ns}is")
+                    v_txt = (v_el.text or "").strip() if v_el is not None else ""
+                    f_txt = (f_el.text or "").strip() if f_el is not None else ""
+                    is_txt = "".join(t.text or "" for t in is_el.findall(f".//{s_ns}t")).strip() if is_el is not None else ""
+                    if v_txt or f_txt or is_txt:
+                        has_data = True
+                    if c_type == "e" or v_txt in _XLSX_ERROR_VALUES:
+                        findings.append({"category": "xlsx_formula_error", "rule": f"Formula/cell error '{v_txt or 'ERROR'}'", "location": f"{s_name}!{c_ref}", "snippet": f"{s_name}!{c_ref}: {v_txt or c_type}"})
+                    elif c_type == "s" and v_txt.isdigit():
+                        idx = int(v_txt)
+                        if 0 <= idx < len(shared) and shared[idx].strip():
+                            text_blocks.append((f"{s_name}!{c_ref}", shared[idx]))
+                    elif is_txt:
+                        text_blocks.append((f"{s_name}!{c_ref}", is_txt))
+                    elif c_type == "str" and v_txt:
+                        text_blocks.append((f"{s_name}!{c_ref}", v_txt))
+                if not has_data:
+                    findings.append({"category": "xlsx_empty_sheet", "rule": f"Empty worksheet '{s_name}'", "location": s_name, "snippet": s_name})
+    except _OOXML_ERRORS as exc:
+        return {"file": str(path), "type": "xlsx", "profile": "academic", "ok": False, "status": "UNVERIFIABLE", "error": str(exc), "findings": []}
+
+    findings.extend(analyze_text_blocks(text_blocks, custom_hard_rules=custom_hard_rules))
+    return {"file": str(path), "type": "xlsx", "profile": "academic", "sheets": sheet_count, "ok": len(findings) == 0, "status": "PASS" if len(findings) == 0 else "FAIL", "findings": findings}
+
+
 def _validate_ooxml_minimal(path: Path, ext: str) -> dict:
     kind = ext.lstrip(".")
     try:
@@ -606,6 +809,14 @@ def _validate_ooxml_minimal(path: Path, ext: str) -> dict:
                     raise UnverifiableFileError("Missing required word/document.xml in DOCX package")
                 targets = ["word/document.xml"]
                 targets.extend(sorted(n for n in names if re.match(r"word/(?:header|footer)\d*\.xml$", n)))
+            elif ext == ".xlsx":
+                if "xl/workbook.xml" not in names:
+                    raise UnverifiableFileError("Missing required xl/workbook.xml in XLSX package")
+                targets = ["xl/workbook.xml"]
+                sheets = sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
+                if not sheets:
+                    raise UnverifiableFileError("XLSX contains no worksheets")
+                targets.extend(sheets)
             else:
                 targets = sorted(
                     [n for n in names if re.match(r"ppt/slides/slide\d+\.xml$", n)],
@@ -683,7 +894,7 @@ def validate_file(
         return {"file": path_str, "ok": False, "error": "File not found", "findings": [], "profile": prof}
     ext = p.suffix.lower()
     if prof == "minimal":
-        if ext in (".docx", ".pptx"):
+        if ext in (".docx", ".pptx", ".xlsx"):
             return _validate_ooxml_minimal(p, ext)
         try:
             with p.open("rb") as fh:
@@ -699,6 +910,8 @@ def validate_file(
         if detect and res.get("status") != "UNVERIFIABLE":
             _apply_detect_result(res, prose_blocks, file_ext=ext, lang=lang, register=register, min_score=min_score, style_profile=style_profile, custom_slop_tics=slop_custom, explain=explain)
         return res
+    if ext == ".xlsx":
+        return validate_xlsx(p, custom_hard_rules=hard_custom)
     if ext == ".java":
         res = validate_java(path=p)
         res["profile"] = "academic"
@@ -734,6 +947,8 @@ def validate_file(
     blocks = [(f"line {i}", l) for i, l in enumerate(text.splitlines(), start=1)]
     non_empty = [(loc, l) for loc, l in blocks if l.strip()]
     f = analyze_text_blocks(non_empty, custom_hard_rules=hard_custom)
+    if ext in (".md", ".rmd", ".tex"):
+        f.extend(_analyze_markup_structure(p, text, ext))
     res = {
         "file": str(p),
         "type": ext.lstrip(".") or "txt",
