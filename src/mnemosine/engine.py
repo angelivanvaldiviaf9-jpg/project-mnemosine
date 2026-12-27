@@ -924,22 +924,16 @@ def list_source_files(cfg: dict, include_personal: bool = True) -> list[tuple[Pa
         return candidates
     mem_resolved = mem_dir.resolve()
     ws_resolved = ws_root.resolve()
-    comp_map = cfg.get("compartments") or _DEFAULT_COMPARTMENTS
-    personal_dirs = {"personal"}
-    for raw_pat in comp_map.get("personal", []):
-        pat = str(raw_pat).replace("\\", "/").strip().lower()
-        if pat.endswith("/") and pat.strip("/"):
-            personal_dirs.add(pat.strip("/").split("/")[0])
 
     for root_str, dirnames, filenames in os.walk(mem_dir, topdown=True):
         root_path = Path(root_str)
-        is_mem_root = root_path == mem_dir
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             d_low = d.lower()
             if d_low in _EXCLUDED_DIR_PARTS:
                 continue
-            if not include_personal and (d_low == "personal" or (is_mem_root and d_low in personal_dirs)):
+            rel_d = (root_path / d).relative_to(mem_dir).as_posix()
+            if not include_personal and security.is_personal_rel_path(f"{rel_d}/_probe.md", cfg):
                 continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs

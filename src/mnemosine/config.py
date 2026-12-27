@@ -46,11 +46,16 @@ DEFAULT_CONFIG: dict = {
 
 
 def assert_distinct_db_paths(db_path: Path | str, personal_db_path: Path | str) -> None:
-    """Ensures public and personal SQLite databases never resolve to the same file."""
-    pub_norm = os.path.normcase(str(Path(db_path).resolve(strict=False)))
-    priv_norm = os.path.normcase(str(Path(personal_db_path).resolve(strict=False)))
-    if pub_norm == priv_norm:
+    """Ensures public and personal SQLite databases never resolve to the same file or hardlink."""
+    pub = Path(db_path).resolve(strict=False)
+    priv = Path(personal_db_path).resolve(strict=False)
+    if os.path.normcase(str(pub)) == os.path.normcase(str(priv)):
         raise ValueError("Configuration error: db_path and personal_db_path must resolve to distinct files.")
+    try:
+        if pub.exists() and priv.exists() and os.path.samefile(pub, priv):
+            raise ValueError("Configuration error: db_path and personal_db_path refer to the same file (hardlink).")
+    except OSError:
+        pass
 
 
 def resolve_runtime_dir(cfg: dict | None = None, db_path: Path | None = None) -> Path:
@@ -293,13 +298,19 @@ def load_config(config_path: str | Path | None = None) -> dict:
             "technical": ["technical/"],
         },
     )
+    guard_cfg = {
+        "memory_dir": memory_dir,
+        "workspace_root": ws_base,
+        "compartments": comp_map,
+        "inbox_by_compartment": inbox_by_compartment,
+    }
     style_profile_resolved = ""
     raw_sp = str(raw.get("style_profile_path") or "").strip()
     if raw_sp:
         cand_sp = _resolve_path(ws_base, raw_sp)
         from mnemosine.style_detect import is_personal_file_path
 
-        if is_personal_file_path(cand_sp, cfg={"memory_dir": memory_dir, "compartments": comp_map}):
+        if is_personal_file_path(cand_sp, cfg=guard_cfg):
             sys.stderr.write("[mnemosine] Rejected style_profile_path inside personal compartment (fail-closed).\n")
         else:
             style_profile_resolved = str(cand_sp)
@@ -309,7 +320,7 @@ def load_config(config_path: str | Path | None = None) -> dict:
         cand_cr = _resolve_path(ws_base, raw_cr)
         from mnemosine.style_detect import is_personal_file_path
 
-        if is_personal_file_path(cand_cr, cfg={"memory_dir": memory_dir, "compartments": comp_map}):
+        if is_personal_file_path(cand_cr, cfg=guard_cfg):
             sys.stderr.write("[mnemosine] Rejected custom_validator_rules_path inside personal compartment (fail-closed).\n")
         else:
             custom_rules_resolved = str(cand_cr)

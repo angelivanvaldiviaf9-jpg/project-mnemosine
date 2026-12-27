@@ -1,6 +1,7 @@
 """Shared compartment constants, secret scrubbing, sanitization, and URL validation."""
 
 import os
+import posixpath
 from pathlib import Path
 import re
 import unicodedata
@@ -15,7 +16,7 @@ ALLOWED_VALIDITIES = ("active", "historical", "superseded", "pending")
 ALLOWED_FACT_TYPES = ("fact", "preference", "decision", "antibody", "quote")
 ALLOWED_EPISODE_STATES = ("active", "historical", "superseded")
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff\u00ad\u034f]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad\u034f\ufe0e\ufe0f]")
 _UNICODE_BREAKS_RE = re.compile(r"[\r\n\x0b\x0c\x1c-\x1e\u0085\u2028\u2029]+")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _META_KEY_NAMES = frozenset(
@@ -48,12 +49,158 @@ _COMPARTMENT_KEY_ALIASES = {"estilo": "style", "tecnico": "technical", "escuela"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+_PERSONAL_QUEUE_PATH_RE = re.compile(r"(?:^|[\s\"'`(\[/\\])(?:personal|privado)[/\\]", re.I)
+_PRIV_QUEUE_UID_RE = re.compile(r"\bpriv:[a-f0-9]{16}(?::\d+)?\b", re.I)
+
+
 def is_link_or_junction(p: Path) -> bool:
-    """Returns True for symlinks and Windows NTFS junctions."""
+    """Returns True for symlinks and Windows NTFS junctions (Python 3.10+)."""
     if p.is_symlink():
         return True
     fn = getattr(p, "is_junction", None)
-    return bool(fn()) if callable(fn) else False
+    if callable(fn):
+        return bool(fn())
+    if os.name == "nt":
+        try:
+            st = os.lstat(p)
+            attrs = getattr(st, "st_file_attributes", 0)
+            tag = getattr(st, "st_reparse_tag", 0)
+            if (attrs & 0x0400) and (tag == 0xA0000003 or tag == 0):
+                return True
+        except OSError:
+            return False
+    return False
+
+
+def _normalize_rel_mem_path(rel_to_memory: str) -> str | None:
+    raw_p = str(rel_to_memory or "").replace("\\", "/").strip("/")
+    if not raw_p:
+        return None
+    raw_parts = [seg for seg in raw_p.split("/") if seg]
+    if not raw_parts or ".." in raw_parts:
+        return None
+    norm = posixpath.normpath("/".join(raw_parts)).strip("/").lower()
+    if not norm or norm == "." or norm.startswith(".."):
+        return None
+    return norm
+
+
+def is_personal_rel_path(rel_to_memory: str, cfg: dict | None = None) -> bool:
+    """Extension-agnostic personal compartment check for symlink/junction audits."""
+    p_low = _normalize_rel_mem_path(rel_to_memory)
+    if not p_low:
+        return False
+    parts = [seg for seg in p_low.split("/") if seg]
+    stem = Path(parts[-1]).stem
+    if (
+        "personal" in parts[:-1]
+        or "privado" in parts[:-1]
+        or stem in ("personal", "privado")
+        or stem.startswith(_PERSONAL_STEM_PREFIXES)
+    ):
+        return True
+    if not cfg:
+        return False
+    inbox_priv = (cfg.get("inbox_by_compartment") or {}).get("personal")
+    mem_dir_cfg = cfg.get("memory_dir")
+    if inbox_priv and mem_dir_cfg:
+        try:
+            mem_res = Path(mem_dir_cfg).resolve(strict=False)
+            inb_p = Path(inbox_priv)
+            if inb_p.is_absolute():
+                inb_res = inb_p.resolve(strict=False)
+            else:
+                ws_cfg = cfg.get("workspace_root")
+                base_inb = Path(ws_cfg).resolve(strict=False) if ws_cfg else mem_res
+                inb_res = (base_inb / inb_p).resolve(strict=False)
+            if inb_res.is_relative_to(mem_res):
+                rel_inb = _normalize_rel_mem_path(inb_res.relative_to(mem_res).as_posix())
+                if rel_inb and p_low == rel_inb:
+                    return True
+        except OSError:
+            pass
+    raw_comp_map = cfg.get("compartments") or _DEFAULT_COMPARTMENTS
+    for raw_k, raw_pats in raw_comp_map.items():
+        norm_k = normalize_text(str(raw_k)).strip()
+        if _COMPARTMENT_KEY_ALIASES.get(norm_k, norm_k) != "personal" or not isinstance(raw_pats, (list, tuple, set)):
+            continue
+        for raw_pat in raw_pats:
+            pat = str(raw_pat).replace("\\", "/").strip().lower()
+            if not pat:
+                continue
+            norm_pat = _normalize_rel_mem_path(pat)
+            if not norm_pat:
+                continue
+            if pat.endswith("/") and (p_low == norm_pat or p_low.startswith(norm_pat + "/")):
+                return True
+            if not pat.endswith("/") and (p_low == norm_pat or (len(parts) == 1 and parts[0] == norm_pat)):
+                return True
+    return False
+
+
+def is_personal_queue_entry(
+    obj: dict | None,
+    text: str,
+    cfg: dict | None = None,
+    extra_hints: tuple[str, ...] = (),
+) -> bool:
+    """Shared fail-closed personal filter for consolidation queue and SessionStart hook."""
+    if isinstance(obj, dict):
+        raw_comp = normalize_text(strip_zero_width(str(obj.get("compartment") or ""))).strip()
+        if _COMPARTMENT_KEY_ALIASES.get(raw_comp, raw_comp) == "personal" or bool(obj.get("is_personal")):
+            return True
+        path_val = strip_zero_width(str(obj.get("path") or obj.get("file") or "")).replace("\\", "/").strip()
+        if path_val:
+            p_low = normalize_text(path_val)
+            if _PERSONAL_QUEUE_PATH_RE.search(p_low) or any(pref in p_low for pref in _PERSONAL_STEM_PREFIXES):
+                return True
+            if is_personal_rel_path(path_val, cfg):
+                return True
+            if cfg:
+                for raw_k, raw_pats in (cfg.get("compartments") or {}).items():
+                    nk = normalize_text(str(raw_k)).strip()
+                    if _COMPARTMENT_KEY_ALIASES.get(nk, nk) != "personal" or not isinstance(raw_pats, (list, tuple, set)):
+                        continue
+                    for rp in raw_pats:
+                        pat = normalize_text(str(rp).replace("\\", "/").strip())
+                        if pat and pat in p_low:
+                            return True
+    norm_txt = normalize_text(strip_zero_width(text))
+    if not norm_txt:
+        return False
+    if extra_hints and any(pk in norm_txt for pk in extra_hints):
+        return True
+    if _PERSONAL_QUEUE_PATH_RE.search(norm_txt) or _PRIV_QUEUE_UID_RE.search(norm_txt):
+        return True
+    if any(pref in norm_txt for pref in _PERSONAL_STEM_PREFIXES):
+        return True
+    if cfg:
+        inbox_priv = (cfg.get("inbox_by_compartment") or {}).get("personal")
+        if inbox_priv:
+            inb_p = str(inbox_priv).replace("\\", "/")
+            mem_cfg = cfg.get("memory_dir")
+            candidates_inb = [Path(inb_p).name]
+            if mem_cfg:
+                try:
+                    mem_r = Path(mem_cfg).resolve(strict=False)
+                    inb_r = Path(inbox_priv).resolve(strict=False)
+                    if inb_r.is_relative_to(mem_r):
+                        candidates_inb.append(inb_r.relative_to(mem_r).as_posix())
+                except OSError:
+                    pass
+            for cand_i in candidates_inb:
+                ni = normalize_text(cand_i).strip()
+                if ni and len(ni) >= 4 and ni != "inbox.md" and ni in norm_txt:
+                    return True
+        for raw_k, raw_pats in (cfg.get("compartments") or {}).items():
+            nk = normalize_text(str(raw_k)).strip()
+            if _COMPARTMENT_KEY_ALIASES.get(nk, nk) != "personal" or not isinstance(raw_pats, (list, tuple, set)):
+                continue
+            for rp in raw_pats:
+                pat = normalize_text(str(rp).replace("\\", "/").strip())
+                if pat and pat in norm_txt:
+                    return True
+    return False
 
 _SECRET_PATTERNS = (
     (
@@ -203,8 +350,7 @@ def sanitize_free_text(
 
 
 def classify_compartment(rel_to_memory: str, cfg: dict) -> str | None:
-    p = rel_to_memory.replace("\\", "/").strip("/")
-    p_low = p.lower()
+    p_low = _normalize_rel_mem_path(rel_to_memory)
     if not p_low:
         return None
     if p_low.endswith((".db", ".db-wal", ".db-shm", ".docx", ".pdf", ".pyc", ".png", ".jpg", ".html", ".log", ".lock", ".tmp")):
@@ -214,34 +360,8 @@ def classify_compartment(rel_to_memory: str, cfg: dict) -> str | None:
         return None
     if any(seg in _EXCLUDED_DIR_PARTS for seg in parts[:-1]) or parts[-1] == "consolidator_state.json":
         return None
-
-    stem = Path(parts[-1]).stem
-    if (
-        "personal" in parts[:-1]
-        or "privado" in parts[:-1]
-        or stem in ("personal", "privado")
-        or stem.startswith(_PERSONAL_STEM_PREFIXES)
-    ):
+    if is_personal_rel_path(p_low, cfg):
         return "personal"
-
-    inbox_priv = (cfg.get("inbox_by_compartment") or {}).get("personal")
-    mem_dir_cfg = cfg.get("memory_dir")
-    if inbox_priv and mem_dir_cfg:
-        try:
-            mem_res = Path(mem_dir_cfg).resolve(strict=False)
-            inb_p = Path(inbox_priv)
-            if inb_p.is_absolute():
-                inb_res = inb_p.resolve(strict=False)
-            else:
-                ws_cfg = cfg.get("workspace_root")
-                base_inb = Path(ws_cfg).resolve(strict=False) if ws_cfg else mem_res
-                inb_res = (base_inb / inb_p).resolve(strict=False)
-            if inb_res.is_relative_to(mem_res):
-                rel_inb = inb_res.relative_to(mem_res).as_posix().lower().strip("/")
-                if rel_inb and p_low == rel_inb:
-                    return "personal"
-        except OSError:
-            pass
 
     raw_comp_map = cfg.get("compartments") or _DEFAULT_COMPARTMENTS
     dir_map: dict[str, set[str]] = {c: set() for c in ("personal", "style", "academic", "technical")}
@@ -255,14 +375,13 @@ def classify_compartment(rel_to_memory: str, cfg: dict) -> str | None:
             pat = str(raw_pat).replace("\\", "/").strip().lower()
             if not pat:
                 continue
+            norm_pat = _normalize_rel_mem_path(pat)
+            if not norm_pat:
+                continue
             if pat.endswith("/"):
-                seg = pat.strip("/")
-                if seg:
-                    dir_map[comp_name].add(seg)
+                dir_map[comp_name].add(norm_pat)
             else:
-                norm_f = pat.strip("/")
-                if norm_f:
-                    file_map[comp_name].add(norm_f)
+                file_map[comp_name].add(norm_pat)
 
     # Personal exact file or directory prefix always takes precedence over public compartments.
     if p_low in file_map["personal"] or (len(parts) == 1 and parts[0] in file_map["personal"]):
