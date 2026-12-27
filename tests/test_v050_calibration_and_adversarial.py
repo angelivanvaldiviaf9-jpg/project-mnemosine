@@ -174,6 +174,64 @@ class TestV050CalibrationAndAdversarial(unittest.TestCase):
                 self.assertEqual(p_bad.returncode, 2, f"{flag}: {p_bad.stderr}")
                 self.assertNotIn("Traceback", p_bad.stderr)
 
+    def test_corpus_36_docs_and_explain_mode(self) -> None:
+        from tests import fixtures_v050_corpus as corp
+
+        self.assertEqual(corp.ALL_CORPUS_COUNT, 36)
+        clean_scores: list[float] = []
+        acad_human_scores: list[float] = []
+        slop_scores: list[float] = []
+
+        for label, txt in corp.HUMAN_ES_DOCS + corp.HUMAN_EN_DOCS:
+            r = style_detect.analyze_prose(_blocks(txt), lang="auto", register="academic")
+            self.assertNotEqual(r["level"], "AI_TEMPLATE", f"{label}: {r}")
+            self.assertGreaterEqual(r["score"], 76.0, f"{label}: {r}")
+            clean_scores.append(r["score"])
+            acad_human_scores.append(r["score"])
+
+        for label, txt in corp.SLOP_ES_DOCS + corp.SLOP_EN_DOCS:
+            r = style_detect.analyze_prose(_blocks(txt), lang="auto", register="academic")
+            self.assertEqual(r["level"], "AI_TEMPLATE", f"{label}: {r}")
+            self.assertLess(r["score"], 65.0, f"{label}: {r}")
+            slop_scores.append(r["score"])
+
+        for label, txt in corp.HEAVY_TECH_DOCS + corp.SPANGLISH_TECH_DOCS:
+            r = style_detect.analyze_prose(_blocks(txt), lang="auto", register="auto", file_ext=".md")
+            self.assertNotEqual(r["level"], "AI_TEMPLATE", f"{label}: {r}")
+            self.assertGreaterEqual(r["score"], 76.0, f"{label}: {r}")
+            clean_scores.append(r["score"])
+
+        for label, is_clean, txt in corp.SHORT_SUMMARY_DOCS:
+            r = style_detect.analyze_prose(_blocks(txt), lang="auto", register="academic")
+            if is_clean:
+                self.assertNotEqual(r["level"], "AI_TEMPLATE", f"{label}: {r}")
+                self.assertGreaterEqual(r["score"], 76.0, f"{label}: {r}")
+                clean_scores.append(r["score"])
+            else:
+                self.assertEqual(r["level"], "AI_TEMPLATE", f"{label}: {r}")
+                self.assertLess(r["score"], 65.0, f"{label}: {r}")
+                slop_scores.append(r["score"])
+
+        self.assertGreaterEqual(sum(acad_human_scores) / len(acad_human_scores), 86.0)
+        self.assertGreaterEqual((sum(clean_scores) / len(clean_scores)) - (sum(slop_scores) / len(slop_scores)), 35.0)
+        self.assertGreaterEqual(min(acad_human_scores) - max(slop_scores), 20.0)
+
+        # --explain mode surfaces exact offending sentence and 4 component breakdown
+        p_exp = subprocess.run(
+            [sys.executable, str(SRC_DIR / "mnemosine" / "validator.py"), "--text", corp.SLOP_EN_DOCS[0][1], "--detect", "--explain"],
+            text=True, capture_output=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(p_exp.returncode, 0, p_exp.stderr)
+        self.assertIn("[EXPLAIN]", p_exp.stdout)
+        self.assertIn("Shortest", p_exp.stdout)
+        self.assertIn("pts]", p_exp.stdout)
+        r_exp = style_detect.analyze_prose(_blocks(corp.SLOP_ES_DOCS[0][1]), explain=True)
+        self.assertIn("explain", r_exp)
+        self.assertEqual(r_exp["explain"]["score_components"]["tics_max"], 64.0)
+        self.assertGreater(len(r_exp["explain"]["penalties"]), 0)
+        self.assertIn("sentence", r_exp["explain"]["penalties"][0])
+        self.assertIn("points_lost_est", r_exp["explain"]["penalties"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
