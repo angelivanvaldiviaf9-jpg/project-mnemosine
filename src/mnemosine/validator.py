@@ -645,10 +645,12 @@ def _apply_detect_result(
     min_score: float | None,
     style_profile: dict | None,
     custom_slop_tics: list | None,
+    explain: bool = False,
 ) -> dict:
     det = style_detect.analyze_prose(
         blocks, lang=lang, register=register, file_ext=file_ext,
         style_profile=style_profile, custom_slop_tics=custom_slop_tics,
+        explain=explain,
     )
     res["detect"] = det
     if min_score is not None and not det.get("insufficient_text") and det.get("score") is not None:
@@ -668,6 +670,7 @@ def validate_file(
     min_score: float | None = None,
     style_profile: dict | None = None,
     custom_rules: tuple[list, list] | None = None,
+    explain: bool = False,
 ) -> dict:
     prof = str(profile or "academic").strip().lower()
     if prof not in VALIDATOR_PROFILES:
@@ -694,7 +697,7 @@ def validate_file(
         res = validate_pptx(p, custom_hard_rules=hard_custom, collect_prose=detect)
         prose_blocks = res.pop("_prose_blocks", [])
         if detect and res.get("status") != "UNVERIFIABLE":
-            _apply_detect_result(res, prose_blocks, file_ext=ext, lang=lang, register=register, min_score=min_score, style_profile=style_profile, custom_slop_tics=slop_custom)
+            _apply_detect_result(res, prose_blocks, file_ext=ext, lang=lang, register=register, min_score=min_score, style_profile=style_profile, custom_slop_tics=slop_custom, explain=explain)
         return res
     if ext == ".java":
         res = validate_java(path=p)
@@ -725,7 +728,7 @@ def validate_file(
             "findings": f,
         }
         if detect:
-            _apply_detect_result(res, blocks, file_ext=ext, lang=lang, register=register, min_score=min_score, style_profile=style_profile, custom_slop_tics=slop_custom)
+            _apply_detect_result(res, blocks, file_ext=ext, lang=lang, register=register, min_score=min_score, style_profile=style_profile, custom_slop_tics=slop_custom, explain=explain)
         return res
     text = p.read_text(encoding="utf-8", errors="replace")
     blocks = [(f"line {i}", l) for i, l in enumerate(text.splitlines(), start=1)]
@@ -740,7 +743,7 @@ def validate_file(
         "findings": f,
     }
     if detect:
-        _apply_detect_result(res, blocks, file_ext=ext, lang=lang, register=register, min_score=min_score, style_profile=style_profile, custom_slop_tics=slop_custom)
+        _apply_detect_result(res, blocks, file_ext=ext, lang=lang, register=register, min_score=min_score, style_profile=style_profile, custom_slop_tics=slop_custom, explain=explain)
     return res
 
 
@@ -768,6 +771,21 @@ def _print_detect_summary(res: dict, max_hints: int) -> None:
         print(f"  - [{item['type']}] {item['rule']} ({item['location']}) -> '{item['match']}' | Hint: {item['hint']}")
     if max_hints > 0 and len(hits) > max_hints:
         print(f"  ... ({len(hits) - max_hints} more hints; pass --max-hints 0 to show all)")
+    exp = d.get("explain")
+    if exp:
+        sc = exp["score_components"]
+        print(
+            f"[EXPLAIN] tics={sc['tics']}/{sc['tics_max']} (w={sc['weighted_tics_total']}) | "
+            f"burstiness={sc['burstiness']}/{sc['burstiness_max']} (target_cv={sc['target_cv']}) | "
+            f"trigrams={sc['trigrams']}/{sc['trigrams_max']} | mattr={sc['mattr']}/{sc['mattr_max']} (target={sc['mattr_target']})"
+        )
+        ext_r = exp.get("rhythm_extremes")
+        if ext_r:
+            print(f"  Shortest ({ext_r['shortest_sentence']['words']}w): {ext_r['shortest_sentence']['text']}")
+            print(f"  Longest ({ext_r['longest_sentence']['words']}w): {ext_r['longest_sentence']['text']}")
+        pen = exp.get("penalties") or []
+        for p_item in (pen if max_hints == 0 else pen[:max_hints]):
+            print(f"  - [-{p_item['points_lost_est']} pts] [{p_item['type']}] ({p_item['location']}) match='{p_item['match']}' | sentence: {p_item['sentence']}")
 
 
 def main() -> None:
@@ -786,6 +804,7 @@ def main() -> None:
     parser.add_argument("--custom-rules", help="Path to custom hard_rules/slop_tics JSON file")
     parser.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"), help="Compare two drafts with --detect metrics")
     parser.add_argument("--max-hints", type=int, default=5, help="Max detect hints printed (0 = all)")
+    parser.add_argument("--explain", action="store_true", help="Show score breakdown and exact offending sentences")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
@@ -835,7 +854,7 @@ def main() -> None:
                 f = analyze_text_blocks(non_empty, custom_hard_rules=hard_c)
                 res = {"file": "<inline>", "type": "text", "profile": "academic", "ok": len(f) == 0, "status": "PASS" if len(f) == 0 else "FAIL", "findings": f}
                 if args.detect:
-                    _apply_detect_result(res, blocks, file_ext=".md", lang=args.lang, register=args.register, min_score=args.min_score, style_profile=loaded_profile, custom_slop_tics=slop_c)
+                    _apply_detect_result(res, blocks, file_ext=".md", lang=args.lang, register=args.register, min_score=args.min_score, style_profile=loaded_profile, custom_slop_tics=slop_c, explain=args.explain)
         elif args.java_text is not None:
             if args.profile == "none":
                 res = {"file": "<inline>", "type": "java", "profile": "none", "ok": True, "status": "SKIPPED", "findings": []}
@@ -849,6 +868,7 @@ def main() -> None:
                 args.path, profile=args.profile, detect=args.detect,
                 lang=args.lang, register=args.register, min_score=args.min_score,
                 style_profile=loaded_profile, custom_rules=loaded_rules,
+                explain=args.explain,
             )
         else:
             parser.error("Provide a file path, --text, --java-text, --compare, or --build-style-profile")
