@@ -34,7 +34,7 @@ _CLI_PATH_RE = re.compile(
 )
 _INFORMAL_ES_RE = re.compile(r"\b(?:bueno|pues|la verdad|o sea|digamos|checar|armar|jalar|onda|neta|tipo|chido|nomas|igual y|pa')\b", re.I)
 _INFORMAL_EN_RE = re.compile(r"\b(?:honestly|pretty much|kind of|sort of|tbh|btw|stuff|things|cool|yeah|nope|wanna|gonna|actually|just)\b|\b(?:don't|can't|won't|isn't|aren't|it's|that's|i'm|we're|you're)\b", re.I)
-_HTML_COMMENT_FULL_RE = re.compile(r"<!--[^>]{0,400}-->")
+_HTML_COMMENT_FULL_RE = re.compile(r"<!--.*?-->")
 _LINE_NUM_RE = re.compile(r"(\d+)")
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _QUOTE_PREFIX_RE = re.compile(r"^\s*>\s*")
@@ -129,6 +129,8 @@ def _strip_inline_code(line: str) -> tuple[str, int]:
     out: list[str] = []
     i, n, hits = 0, len(line), 0
     while i < n:
+        if line[i] == "\\" and i + 1 < n and line[i + 1] == "`":
+            out.append(line[i : i + 2]); i += 2; continue
         if line[i] != "`":
             out.append(line[i]); i += 1; continue
         j = i
@@ -198,15 +200,27 @@ def extract_prose_blocks(blocks: list[tuple[str, str]]) -> dict:
         if not seen_first_line:
             seen_first_line = True
             if stripped == "---" and is_line_block and cur_line_num == 1:
-                in_frontmatter = True
-                continue
+                if any(strip_zero_width(t).strip() == "---" for _, t in blocks[1:80]):
+                    in_frontmatter = True
+                    continue
         elif in_frontmatter:
             if stripped == "---":
                 in_frontmatter = False
             continue
 
+        if in_comment:
+            end_c = stripped.find("-->")
+            if end_c == -1:
+                prev_line_num = cur_line_num
+                continue
+            in_comment = False
+            stripped = stripped[end_c + 3 :].strip()
+            if not stripped:
+                prev_line_num = cur_line_num
+                continue
+
         m_f = _FENCE_RE.match(stripped)
-        if m_f:
+        if m_f and not (m_f.group(1)[0] == "`" and "`" in m_f.group(2)):
             f_tok, f_rest = m_f.group(1), m_f.group(2)
             if not in_fence:
                 flush_para()
@@ -221,17 +235,14 @@ def extract_prose_blocks(blocks: list[tuple[str, str]]) -> dict:
         if in_fence:
             prev_line_num = cur_line_num
             continue
-        if in_comment:
-            if "-->" in stripped:
-                in_comment = False
-            prev_line_num = cur_line_num
-            continue
-        if stripped.startswith("<!--"):
-            flush_para()
-            in_comment = "-->" not in stripped
-            prev_line_num = cur_line_num
-            continue
         stripped = _HTML_COMMENT_FULL_RE.sub(" ", stripped).strip()
+        if "<!--" in stripped:
+            flush_para()
+            stripped = stripped.split("<!--", 1)[0].strip()
+            in_comment = True
+            if not stripped:
+                prev_line_num = cur_line_num
+                continue
         if not stripped or _TABLE_SEP_RE.match(stripped) or _TOC_DOTS_RE.search(stripped):
             flush_para()
             prev_line_num = cur_line_num
@@ -637,40 +648,49 @@ def _split_top_level_branches(body: str) -> list[str]:
     branches.append("".join(buf)); return branches
 
 
-def _branch_has_wildcard(branch: str) -> bool:
+def _branch_is_plain_literal(branch: str) -> bool:
+    """Allows only literal characters (and escaped punctuation like \\.) inside quantified alternations."""
     i, n = 0, len(branch)
     while i < n:
         c = branch[i]
-        if c == "\\" and i + 1 < n:
-            if branch[i + 1] in _WILDCARD_ESCAPES:
-                return True
+        if c == "\\":
+            if i + 1 >= n or branch[i + 1] not in ".+-*?^$()[]{}|\\/:":
+                return False
             i += 2; continue
-        if c in (".", "["):
-            return True
+        if c in "({[^$.+*?":
+            return False
         i += 1
-    return False
+    return True
 
 
-def _parse_group_open(pattern: str, i: int, ignore_case: bool) -> tuple[int, list[object] | None]:
+def _parse_group_open(pattern: str, i: int, cur_fold_i: bool) -> tuple[int, list[object] | None, bool | None]:
     if i + 1 >= len(pattern) or pattern[i + 1] != "?":
-        return i + 1, [False, False, i + 1, False, ignore_case]
+        return i + 1, [False, False, i + 1, False, cur_fold_i], None
     rest = pattern[i:]
     if rest.startswith("(?#"):
         end_c = pattern.find(")", i + 3)
         if end_c == -1:
             raise ValueError("Invalid custom rule regex: unclosed comment group.")
-        return end_c + 1, None
+        return end_c + 1, None, None
     for pfx, is_look in (("(?:", False), ("(?=", True), ("(?!", True), ("(?<=", True), ("(?<!", True)):
         if rest.startswith(pfx):
-            return i + len(pfx), [False, False, i + len(pfx), is_look, ignore_case]
+            return i + len(pfx), [False, False, i + len(pfx), is_look, cur_fold_i], None
     m_ng = _NAMED_GROUP_RE.match(rest)
     if m_ng:
         nxt = i + len(m_ng.group(0))
-        return nxt, [False, False, nxt, False, ignore_case]
+        return nxt, [False, False, nxt, False, cur_fold_i], None
     m_fl = _INLINE_FLAG_GROUP_RE.match(rest)
     if m_fl:
+        flags_raw = m_fl.group(1)
+        pos_flags = flags_raw.split("-", 1)[0]
+        neg_flags = flags_raw.split("-", 1)[1] if "-" in flags_raw else ""
+        if "x" in pos_flags:
+            raise ValueError("Unsupported regex verbose flag (?x) in custom rule.")
+        new_fold = True if "i" in pos_flags else (False if "i" in neg_flags else cur_fold_i)
         nxt = i + len(m_fl.group(0))
-        return nxt, None if m_fl.group(2) == ")" else [False, False, nxt, False, ignore_case or ("i" in m_fl.group(1))]
+        if m_fl.group(2) == ")":
+            return nxt, None, new_fold
+        return nxt, [False, False, nxt, False, new_fold], None
     raise ValueError("Unsupported regex group construct in custom rule.")
 
 
@@ -681,28 +701,31 @@ def _check_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
         raise ValueError(f"Custom rule pattern exceeds {_MAX_CUSTOM_PATTERN_LEN} characters.")
     if _BACKREF_RE.search(pattern) or _NAMED_BACKREF_RE.search(pattern):
         raise ValueError("Custom rule pattern must not use backreferences.")
-    # Static nested-quantifier, lookaround-quantifier, and ambiguous-alternation guard against ReDoS.
+    # Static nested/polynomial quantifier, lookaround-quantifier, and literal-only alternation guard.
     stack: list[list[object]] = []
     in_class, cls_start, i, n, prev_was_quant = False, -1, 0, len(pattern), False
+    cur_fold_i, unbounded_run, last_atom = ignore_case, 0, ""
     while i < n:
         ch = pattern[i]
         if ch == "\\":
-            i += 2; prev_was_quant = False; continue
+            last_atom = pattern[i : i + 2]; i += 2; prev_was_quant = False; continue
         if in_class:
             if ch == "]" and i > cls_start:
-                in_class = False
+                in_class = False; last_atom = "[]"
             i += 1; continue
         if ch == "[":
             in_class = True; cls_start = i + 2 if (i + 1 < n and pattern[i + 1] == "^") else i + 1; prev_was_quant = False; i += 1; continue
         if ch == "(":
-            i, frame = _parse_group_open(pattern, i, ignore_case)
+            i, frame, flag_upd = _parse_group_open(pattern, i, cur_fold_i)
+            if flag_upd is not None:
+                cur_fold_i = flag_upd
             if frame is not None:
                 stack.append(frame)
-            prev_was_quant = False; continue
+            prev_was_quant = False; unbounded_run = 0; continue
         if ch == "|" and stack:
-            stack[-1][1] = True; prev_was_quant = False; i += 1; continue
+            stack[-1][1] = True; prev_was_quant = False; unbounded_run = 0; i += 1; continue
         if ch == ")":
-            has_q, has_alt, inner_start, is_look, fold_i = (lambda f: (bool(f[0]), bool(f[1]), int(f[2]), bool(f[3]), bool(f[4])))(stack.pop() if stack else [False, False, i, False, ignore_case])
+            has_q, has_alt, inner_start, is_look, fold_i = (lambda f: (bool(f[0]), bool(f[1]), int(f[2]), bool(f[3]), bool(f[4])))(stack.pop() if stack else [False, False, i, False, cur_fold_i])
             nxt_idx = i + 1
             is_rep, span, is_opt = _is_repeating_quant_at(pattern, nxt_idx) if nxt_idx < n else (False, 0, False)
             if is_rep:
@@ -712,8 +735,8 @@ def _check_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
                     raise ValueError("Unsafe regex: nested quantifier detected.")
                 if has_alt:
                     raw_branches = _split_top_level_branches(pattern[inner_start:i])
-                    if any(_branch_has_wildcard(b) for b in raw_branches):
-                        raise ValueError("Unsafe regex: wildcard or class alternation with quantifier.")
+                    if not all(_branch_is_plain_literal(b) for b in raw_branches):
+                        raise ValueError("Unsafe regex: non-literal alternation with quantifier.")
                     branches = [b.strip().lower() if fold_i else b.strip() for b in raw_branches]
                     if any(not b for b in branches) or len(branches) != len(set(branches)):
                         raise ValueError("Unsafe regex: overlapping or empty alternation with quantifier.")
@@ -724,16 +747,22 @@ def _check_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
                 for open_f in stack:
                     open_f[0] = True
                 prev_was_quant = True; i = nxt_idx + span; continue
-            prev_was_quant = False; i += 1; continue
+            prev_was_quant = False; unbounded_run = 0; i += 1; continue
         is_rep, span, is_opt = _is_repeating_quant_at(pattern, i)
         if span > 0:
             if is_rep and prev_was_quant:
                 raise ValueError("Unsafe regex: consecutive quantifiers detected.")
+            if is_rep and (pattern[i] in ("*", "+") or (pattern[i] == "{" and ",}" in pattern[i : i + span])):
+                unbounded_run += 1
+                if unbounded_run >= 3:
+                    raise ValueError("Unsafe regex: adjacent unbounded quantifiers detected.")
             if is_opt:
                 for open_f in stack:
                     open_f[0] = True
             prev_was_quant = True; i += span; continue
-        prev_was_quant = False; i += 1
+        if ch != last_atom and not (i + 1 < n and pattern[i + 1] in ("*", "+", "?")):
+            unbounded_run = 0
+        last_atom = ch; prev_was_quant = False; i += 1
     try:
         return re.compile(pattern, re.I if ignore_case else 0)
     except re.error as exc:
