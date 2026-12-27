@@ -1,9 +1,13 @@
 """Bilingual (EN/ES) deterministic anti-slop, rhythm, and stylometry analyzer."""
 
 from collections import Counter
+import json
 import math
+from pathlib import Path
 import re
 import unicodedata
+
+from mnemosine import security
 
 VALID_LANGS = ("auto", "en", "es")
 VALID_REGISTERS = ("auto", "academic", "technical", "informal")
@@ -471,5 +475,287 @@ def analyze_prose(
         "slop_findings": findings, "punct_per_100w": punct,
     }
     if style_profile is not None:
-        raise NotImplementedError("style_profile comparison is enabled in Phase 2.")
+        result["voice_drift"] = compare_against_style_profile(result, style_profile)
     return result
+
+
+_MAX_CUSTOM_RULES = 100
+_MAX_CUSTOM_PATTERN_LEN = 256
+_BACKREF_RE = re.compile(r"(?<!\\)\\[1-9]")
+_QUANT_REPEAT_RE = re.compile(r"^\{\s*(\d*)\s*(?:,\s*(\d*)\s*)?\}")
+
+
+def is_personal_file_path(path: Path, cfg: dict | None = None) -> bool:
+    """Returns True if path (resolved through symlinks) targets the personal compartment."""
+    resolved = path.resolve()
+    parts_low = [seg.lower() for seg in resolved.parts]
+    stem_low = resolved.stem.lower()
+    if "personal" in parts_low[:-1] or stem_low == "personal" or stem_low.startswith(security._PERSONAL_STEM_PREFIXES):
+        return True
+    if cfg is not None and cfg.get("memory_dir"):
+        mem_dir = Path(cfg["memory_dir"]).resolve()
+        if resolved.is_relative_to(mem_dir):
+            rel = resolved.relative_to(mem_dir).as_posix()
+            if rel and security.classify_compartment(rel, cfg) == "personal":
+                return True
+    return False
+
+
+def _is_repeating_quant_at(pattern: str, idx: int) -> tuple[bool, int]:
+    ch = pattern[idx]
+    if ch in ("+", "*"):
+        return True, 1
+    if ch == "{":
+        m = _QUANT_REPEAT_RE.match(pattern[idx:])
+        if m:
+            lo, hi = m.group(1), m.group(2)
+            is_rep = ("," in m.group(0) and (hi == "" or int(hi) > 1)) or ("," not in m.group(0) and lo.isdigit() and int(lo) > 1)
+            return is_rep, len(m.group(0))
+    return False, 0
+
+
+def _check_safe_regex(pattern: str) -> re.Pattern:
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise ValueError("Custom rule pattern must be a non-empty string.")
+    if len(pattern) > _MAX_CUSTOM_PATTERN_LEN:
+        raise ValueError(f"Custom rule pattern exceeds {_MAX_CUSTOM_PATTERN_LEN} characters.")
+    if _BACKREF_RE.search(pattern):
+        raise ValueError("Custom rule pattern must not use backreferences.")
+    # Static nested-quantifier and ambiguous-alternation guard against ReDoS.
+    stack: list[list[object]] = []
+    in_class = False
+    i = 0
+    n = len(pattern)
+    prev_was_quant = False
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2; prev_was_quant = False; continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1; continue
+        if ch == "[":
+            in_class = True; prev_was_quant = False; i += 1; continue
+        if ch == "(":
+            stack.append([False, False, []]); prev_was_quant = False; i += 1; continue
+        if ch == "|" and stack:
+            stack[-1][1] = True; prev_was_quant = False; i += 1; continue
+        if ch == ")":
+            has_q, has_alt = (bool(stack[-1][0]), bool(stack[-1][1])) if stack else (False, False)
+            inner_start = stack.pop()[2] if stack else []
+            nxt_idx = i + 1
+            is_rep, span = _is_repeating_quant_at(pattern, nxt_idx) if nxt_idx < n else (False, 0)
+            if is_rep:
+                if has_q:
+                    raise ValueError("Unsafe regex: nested quantifier detected.")
+                body = pattern[inner_start[0] : i] if inner_start else ""
+                if has_alt:
+                    branches = [b.strip().lower() for b in body.split("|")]
+                    if len(branches) != len(set(branches)) or any(".*" in b or ".+" in b for b in branches):
+                        raise ValueError("Unsafe regex: overlapping or greedy alternation with quantifier.")
+                for frame in stack:
+                    frame[0] = True
+                prev_was_quant = True
+                i = nxt_idx + span
+                continue
+            prev_was_quant = False
+            i += 1
+            continue
+        is_rep, span = _is_repeating_quant_at(pattern, i)
+        if is_rep:
+            if prev_was_quant:
+                raise ValueError("Unsafe regex: consecutive quantifiers detected.")
+            for frame in stack:
+                frame[0] = True
+            prev_was_quant = True
+            i += span
+            continue
+        if stack and not stack[-1][2]:
+            stack[-1][2].append(i)
+        prev_was_quant = False
+        i += 1
+    try:
+        return re.compile(pattern, re.I)
+    except re.error as exc:
+        raise ValueError(f"Invalid custom rule regex: {exc}") from None
+
+
+def load_custom_rules(path: Path) -> tuple[list[tuple[str, str, re.Pattern]], list[tuple[str, float, str, re.Pattern, str, str]]]:
+    """Loads validated user-defined hard_rules and slop_tics from JSON with ReDoS checks."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, dict):
+        raise ValueError("Custom rules file must be a JSON object.")
+    raw_hard = raw.get("hard_rules", [])
+    raw_tics = raw.get("slop_tics", [])
+    if not isinstance(raw_hard, list) or not isinstance(raw_tics, list):
+        raise ValueError("Custom rules keys 'hard_rules' and 'slop_tics' must be lists.")
+    if len(raw_hard) + len(raw_tics) > _MAX_CUSTOM_RULES:
+        raise ValueError(f"Custom rules exceed maximum of {_MAX_CUSTOM_RULES} total entries.")
+
+    hard_rules: list[tuple[str, str, re.Pattern]] = []
+    for item in raw_hard:
+        if not isinstance(item, dict):
+            raise ValueError("Each hard_rules entry must be an object.")
+        cat = str(item.get("category") or "custom_rule").strip()[:48]
+        rule = str(item.get("rule") or "Custom rule violation").strip()[:160]
+        pat = _check_safe_regex(item.get("pattern", ""))
+        hard_rules.append((cat, rule, pat))
+
+    slop_tics: list[tuple[str, float, str, re.Pattern, str, str]] = []
+    for item in raw_tics:
+        if not isinstance(item, dict):
+            raise ValueError("Each slop_tics entry must be an object.")
+        t_type = str(item.get("type") or "custom_tic").strip()[:48]
+        try:
+            weight = float(item.get("weight", 3.0))
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid slop tic weight: {item.get('weight')!r}") from None
+        weight = max(0.5, min(10.0, weight))
+        rule = str(item.get("rule") or "Custom style tic").strip()[:160]
+        hint = str(item.get("hint") or "Rewrite with direct wording.").strip()[:160]
+        t_lang = str(item.get("lang") or "all").strip().lower()
+        if t_lang not in ("all", "en", "es"):
+            raise ValueError(f"Invalid slop tic lang {t_lang!r}; expected all, en, or es.")
+        pat = _check_safe_regex(item.get("pattern", ""))
+        slop_tics.append((t_type, weight, rule, pat, hint, t_lang))
+    return hard_rules, slop_tics
+
+
+def build_style_profile(paths: list[Path], cfg: dict | None = None) -> dict:
+    """Builds a raw-text-free statistical voice baseline from approved public samples."""
+    if not paths:
+        raise ValueError("Provide at least one sample file or directory.")
+    sample_files: list[Path] = []
+    for raw_p in paths:
+        p = Path(raw_p)
+        if not p.exists():
+            raise FileNotFoundError(f"Style sample path not found: {p}")
+        if is_personal_file_path(p, cfg=cfg):
+            raise PermissionError("Refusing to build public style profile from personal compartment.")
+        if p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if not child.is_file() or child.suffix.lower() not in (".md", ".txt"):
+                    continue
+                if child.name.lower().startswith("inbox"):
+                    continue
+                if child.is_symlink() and is_personal_file_path(child, cfg=cfg):
+                    raise PermissionError("Refusing to build public style profile from personal compartment.")
+                if is_personal_file_path(child, cfg=cfg):
+                    continue
+                sample_files.append(child)
+        elif p.is_file():
+            sample_files.append(p)
+
+    if not sample_files:
+        raise ValueError("No eligible .md/.txt sample files found.")
+
+    sent_lengths: list[int] = []
+    para_lengths: list[int] = []
+    all_tokens: list[str] = []
+    punct_totals = {"comma": 0, "semicolon": 0, "colon": 0, "paren": 0, "question": 0, "exclamation": 0}
+    for fp in sample_files:
+        raw_txt = fp.read_text(encoding="utf-8", errors="replace")
+        blocks = [(f"line {i}", ln) for i, ln in enumerate(raw_txt.splitlines(), start=1)]
+        info = extract_prose_blocks(blocks)
+        for _, txt in info["paragraphs"]:
+            pw = _WORD_RE.findall(txt)
+            all_tokens.extend(w.lower() for w in pw)
+            if len(pw) >= 15:
+                para_lengths.append(len(pw))
+            for s in split_sentences(txt):
+                sw = _WORD_RE.findall(s)
+                if len(sw) >= 4:
+                    sent_lengths.append(len(sw))
+            punct_totals["comma"] += txt.count(","); punct_totals["semicolon"] += txt.count(";")
+            punct_totals["colon"] += txt.count(":"); punct_totals["paren"] += txt.count("(") + txt.count(")")
+            punct_totals["question"] += txt.count("?"); punct_totals["exclamation"] += txt.count("!")
+
+    total_words = len(all_tokens)
+    if total_words < 60:
+        raise ValueError(f"Style profile needs at least 60 prose words; found {total_words}.")
+    denom = total_words / 100.0
+    mattr = compute_mattr(all_tokens, window=50)
+    return {
+        "version": 1, "sample_count": len(sample_files), "total_words": total_words,
+        "total_sentences": len(sent_lengths),
+        "avg_sentence_words": round((sum(sent_lengths) / len(sent_lengths)) if sent_lengths else 0.0, 2),
+        "sentence_cv": round(_cv(sent_lengths), 3),
+        "avg_paragraph_words": round((sum(para_lengths) / len(para_lengths)) if para_lengths else 0.0, 2),
+        "paragraph_cv": round(_cv(para_lengths) if len(para_lengths) >= 4 else 0.0, 3),
+        "mattr": round(mattr, 3) if mattr is not None else None,
+        "punct_per_100w": {
+            "comma": round(punct_totals["comma"] / denom, 2), "semicolon": round(punct_totals["semicolon"] / denom, 2),
+            "colon": round(punct_totals["colon"] / denom, 2), "paren": round((punct_totals["paren"] / 2.0) / denom, 2),
+            "question": round(punct_totals["question"] / denom, 2), "exclamation": round(punct_totals["exclamation"] / denom, 2),
+        },
+    }
+
+
+def load_style_profile(path: Path) -> dict:
+    """Loads and validates a statistical voice profile JSON file."""
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("Style profile must be a JSON object.")
+    if data.get("version") != 1:
+        raise ValueError(f"Unsupported style profile version: {data.get('version')!r}")
+    for key in ("avg_sentence_words", "sentence_cv", "punct_per_100w"):
+        if key not in data:
+            raise ValueError(f"Style profile missing required key: {key}")
+    if not isinstance(data["punct_per_100w"], dict):
+        raise ValueError("Style profile 'punct_per_100w' must be an object.")
+    for key in ("avg_sentence_words", "sentence_cv"):
+        val = data[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ValueError(f"Style profile '{key}' must be a finite number.")
+    return data
+
+
+def compare_against_style_profile(detect_result: dict, profile: dict) -> dict:
+    """Computes voice drift match_score (0-100) and metric deviations against a profile."""
+    deviations: list[dict] = []
+    penalty = 0.0
+    checks = [
+        ("avg_sentence_words", detect_result.get("avg_sentence_words"), profile.get("avg_sentence_words"), 6.0, 2.2, "Shift sentence length closer to your baseline."),
+        ("sentence_cv", detect_result.get("sentence_cv"), profile.get("sentence_cv"), 0.14, 75.0, "Match your usual variation between short and long sentences."),
+        ("mattr", detect_result.get("mattr"), profile.get("mattr"), 0.08, 120.0, "Lexical variety diverges from your sample baseline."),
+    ]
+    for metric, actual, base, tol, p_scale, note in checks:
+        if actual is None or base is None:
+            continue
+        delta = round(float(actual) - float(base), 3)
+        if abs(delta) > tol:
+            penalty += min(25.0, (abs(delta) - tol) * p_scale)
+            deviations.append({"metric": metric, "actual": actual, "baseline": base, "delta": delta, "note": note})
+
+    act_punct = detect_result.get("punct_per_100w") or {}
+    base_punct = profile.get("punct_per_100w") or {}
+    for pk, tol, p_scale in (("semicolon", 1.2, 8.0), ("comma", 4.0, 2.5), ("colon", 1.8, 5.0), ("paren", 1.5, 6.0)):
+        if pk not in act_punct or pk not in base_punct:
+            continue
+        delta = round(float(act_punct[pk]) - float(base_punct[pk]), 2)
+        if abs(delta) > tol:
+            penalty += min(15.0, (abs(delta) - tol) * p_scale)
+            deviations.append({"metric": f"punct.{pk}", "actual": act_punct[pk], "baseline": base_punct[pk], "delta": delta, "note": f"{pk} rate differs from your baseline."})
+
+    return {"match_score": round(max(0.0, min(100.0, 100.0 - penalty)), 1), "deviations": deviations}
+
+
+def compare_detect_results(before: dict, after: dict) -> dict:
+    """Computes before/after revision deltas between two analyze_prose results."""
+    b_sc, a_sc = before.get("score"), after.get("score")
+    if b_sc is None or a_sc is None:
+        return {"score_delta": None, "cv_delta": None, "mattr_delta": None, "tics_delta": None, "resolved_types": [], "introduced_types": [], "verdict": "INCOMPARABLE"}
+    b_types = {f["type"] for f in (before.get("slop_findings") or [])}
+    a_types = {f["type"] for f in (after.get("slop_findings") or [])}
+    score_delta = round(float(a_sc) - float(b_sc), 1)
+    cv_delta = round(float(after.get("sentence_cv") or 0.0) - float(before.get("sentence_cv") or 0.0), 3)
+    b_m, a_m = before.get("mattr"), after.get("mattr")
+    mattr_delta = round(float(a_m) - float(b_m), 3) if (b_m is not None and a_m is not None) else None
+    tics_delta = round(float(after.get("tics_per_100w") or 0.0) - float(before.get("tics_per_100w") or 0.0), 2)
+    verdict = "IMPROVED" if score_delta > 0.5 else ("REGRESSED" if score_delta < -0.5 else "UNCHANGED")
+    return {
+        "score_delta": score_delta, "cv_delta": cv_delta, "mattr_delta": mattr_delta,
+        "tics_delta": tics_delta, "resolved_types": sorted(b_types - a_types),
+        "introduced_types": sorted(a_types - b_types), "verdict": verdict,
+    }
