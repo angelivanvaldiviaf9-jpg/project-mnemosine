@@ -356,7 +356,7 @@ def analyze_prose(
             para_openers.append((loc, " ".join(_norm_basic(w) for w in pw[:2]), txt[:140]))
 
         sents = split_sentences(txt)
-        prev_first, run_len, run_loc = "", 0, loc
+        prev_first, run_len, run_loc, run_snip = "", 0, loc, ""
         for s in sents:
             sw = _WORD_RE.findall(s)
             if len(sw) >= 4:
@@ -367,11 +367,11 @@ def analyze_prose(
                 else:
                     if run_len >= 3:
                         weighted_tics += 2.5 * scale
-                        findings.append({"location": run_loc, "type": "repeated_opener", "rule": f"3+ consecutive sentences start with '{prev_first}'", "match": prev_first, "snippet": s[:140], "hint": "Vary the opening word or combine two short sentences."})
-                    prev_first, run_len, run_loc = first, 1, loc
+                        findings.append({"location": run_loc, "type": "repeated_opener", "rule": f"3+ consecutive sentences start with '{prev_first}'", "match": prev_first, "snippet": run_snip, "hint": "Vary the opening word or combine two short sentences."})
+                    prev_first, run_len, run_loc, run_snip = first, 1, loc, s[:140]
         if run_len >= 3:
             weighted_tics += 2.5 * scale
-            findings.append({"location": run_loc, "type": "repeated_opener", "rule": f"3+ consecutive sentences start with '{prev_first}'", "match": prev_first, "snippet": txt[:140], "hint": "Vary the opening word across consecutive sentences."})
+            findings.append({"location": run_loc, "type": "repeated_opener", "rule": f"3+ consecutive sentences start with '{prev_first}'", "match": prev_first, "snippet": run_snip or txt[:140], "hint": "Vary the opening word across consecutive sentences."})
 
         semi_cnt = txt.count(";")
         if semi_cnt >= int(rp["semicolon_min"]):
@@ -496,7 +496,8 @@ def is_personal_file_path(path: Path, cfg: dict | None = None) -> bool:
         mem_dir = Path(cfg["memory_dir"]).resolve()
         if resolved.is_relative_to(mem_dir):
             rel = resolved.relative_to(mem_dir).as_posix()
-            if rel and security.classify_compartment(rel, cfg) == "personal":
+            probe = f"{rel}/_probe.md" if (resolved.is_dir() and rel and rel != ".") else rel
+            if probe and security.classify_compartment(probe, cfg) == "personal":
                 return True
     return False
 
@@ -514,7 +515,7 @@ def _is_repeating_quant_at(pattern: str, idx: int) -> tuple[bool, int]:
     return False, 0
 
 
-def _check_safe_regex(pattern: str) -> re.Pattern:
+def _check_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
     if not isinstance(pattern, str) or not pattern.strip():
         raise ValueError("Custom rule pattern must be a non-empty string.")
     if len(pattern) > _MAX_CUSTOM_PATTERN_LEN:
@@ -551,9 +552,12 @@ def _check_safe_regex(pattern: str) -> re.Pattern:
                     raise ValueError("Unsafe regex: nested quantifier detected.")
                 body = pattern[inner_start[0] : i] if inner_start else ""
                 if has_alt:
-                    branches = [b.strip().lower() for b in body.split("|")]
-                    if len(branches) != len(set(branches)) or any(".*" in b or ".+" in b for b in branches):
+                    branches = [b.strip().lower() if ignore_case else b.strip() for b in body.split("|")]
+                    if any(not b for b in branches) or len(branches) != len(set(branches)) or any(".*" in b or ".+" in b for b in branches):
                         raise ValueError("Unsafe regex: overlapping or greedy alternation with quantifier.")
+                    sorted_b = sorted(branches, key=len)
+                    if any(sorted_b[b_j].startswith(sorted_b[b_i]) for b_i in range(len(sorted_b)) for b_j in range(b_i + 1, len(sorted_b))):
+                        raise ValueError("Unsafe regex: prefix-overlapping alternation with quantifier.")
                 for frame in stack:
                     frame[0] = True
                 prev_was_quant = True
@@ -576,7 +580,7 @@ def _check_safe_regex(pattern: str) -> re.Pattern:
         prev_was_quant = False
         i += 1
     try:
-        return re.compile(pattern, re.I)
+        return re.compile(pattern, re.I if ignore_case else 0)
     except re.error as exc:
         raise ValueError(f"Invalid custom rule regex: {exc}") from None
 
@@ -599,7 +603,7 @@ def load_custom_rules(path: Path) -> tuple[list[tuple[str, str, re.Pattern]], li
             raise ValueError("Each hard_rules entry must be an object.")
         cat = str(item.get("category") or "custom_rule").strip()[:48]
         rule = str(item.get("rule") or "Custom rule violation").strip()[:160]
-        pat = _check_safe_regex(item.get("pattern", ""))
+        pat = _check_safe_regex(item.get("pattern", ""), ignore_case=bool(item.get("ignore_case", True)))
         hard_rules.append((cat, rule, pat))
 
     slop_tics: list[tuple[str, float, str, re.Pattern, str, str]] = []
@@ -607,17 +611,22 @@ def load_custom_rules(path: Path) -> tuple[list[tuple[str, str, re.Pattern]], li
         if not isinstance(item, dict):
             raise ValueError("Each slop_tics entry must be an object.")
         t_type = str(item.get("type") or "custom_tic").strip()[:48]
+        raw_w = item.get("weight", 3.0)
+        if isinstance(raw_w, bool):
+            raise ValueError(f"Invalid slop tic weight: {raw_w!r}")
         try:
-            weight = float(item.get("weight", 3.0))
+            weight = float(raw_w)
         except (TypeError, ValueError):
-            raise ValueError(f"Invalid slop tic weight: {item.get('weight')!r}") from None
+            raise ValueError(f"Invalid slop tic weight: {raw_w!r}") from None
+        if not math.isfinite(weight):
+            raise ValueError(f"Invalid non-finite slop tic weight: {raw_w!r}")
         weight = max(0.5, min(10.0, weight))
         rule = str(item.get("rule") or "Custom style tic").strip()[:160]
         hint = str(item.get("hint") or "Rewrite with direct wording.").strip()[:160]
         t_lang = str(item.get("lang") or "all").strip().lower()
         if t_lang not in ("all", "en", "es"):
             raise ValueError(f"Invalid slop tic lang {t_lang!r}; expected all, en, or es.")
-        pat = _check_safe_regex(item.get("pattern", ""))
+        pat = _check_safe_regex(item.get("pattern", ""), ignore_case=bool(item.get("ignore_case", True)))
         slop_tics.append((t_type, weight, rule, pat, hint, t_lang))
     return hard_rules, slop_tics
 
@@ -708,6 +717,13 @@ def load_style_profile(path: Path) -> dict:
         val = data[key]
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
             raise ValueError(f"Style profile '{key}' must be a finite number.")
+    if data.get("mattr") is not None:
+        m_val = data["mattr"]
+        if isinstance(m_val, bool) or not isinstance(m_val, (int, float)) or not math.isfinite(m_val):
+            raise ValueError("Style profile 'mattr' must be a finite number or null.")
+    for pk, pv in data["punct_per_100w"].items():
+        if isinstance(pv, bool) or not isinstance(pv, (int, float)) or not math.isfinite(pv):
+            raise ValueError(f"Style profile 'punct_per_100w.{pk}' must be a finite number.")
     return data
 
 

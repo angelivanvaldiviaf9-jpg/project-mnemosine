@@ -151,23 +151,26 @@ def main() -> None:
                             and target_comps is not None
                             and p.suffix.lower() != ".java"
                         )
+                        loaded_rules = None
+                        if cfg is not None and profile == "academic":
+                            cr_str = str(cfg.get("custom_validator_rules_path") or "").strip()
+                            if cr_str and Path(cr_str).exists():
+                                try:
+                                    from mnemosine import style_detect
+
+                                    loaded_rules = style_detect.load_custom_rules(Path(cr_str))
+                                except Exception as cr_exc:
+                                    sys.stderr.write(f"[post_write_check] custom_rules skipped: {cr_exc}\n")
                         if use_detect:
                             from mnemosine import style_detect
 
                             loaded_prof = None
-                            loaded_rules = None
                             sp_str = str(cfg.get("style_profile_path") or "").strip()
                             if sp_str and Path(sp_str).exists():
                                 try:
                                     loaded_prof = style_detect.load_style_profile(Path(sp_str))
                                 except Exception as sp_exc:
                                     sys.stderr.write(f"[post_write_check] style_profile skipped: {sp_exc}\n")
-                            cr_str = str(cfg.get("custom_validator_rules_path") or "").strip()
-                            if cr_str and Path(cr_str).exists():
-                                try:
-                                    loaded_rules = style_detect.load_custom_rules(Path(cr_str))
-                                except Exception as cr_exc:
-                                    sys.stderr.write(f"[post_write_check] custom_rules skipped: {cr_exc}\n")
                             res = validator.validate_file(
                                 str(p),
                                 profile=profile,
@@ -179,7 +182,7 @@ def main() -> None:
                                 custom_rules=loaded_rules,
                             )
                         else:
-                            res = validator.validate_file(str(p), profile=profile)
+                            res = validator.validate_file(str(p), profile=profile, custom_rules=loaded_rules)
                         status = res.get("status") or ("PASS" if res.get("ok") else "FAIL")
                         findings = res.get("findings", []) or []
                         if status == "SKIPPED":

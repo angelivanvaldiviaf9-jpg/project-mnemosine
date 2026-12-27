@@ -160,7 +160,7 @@ class TestV050IntegrationL5Hooks(unittest.TestCase):
 
             slop_md = root / "essay.md"
             slop_md.write_text(
-                "In today's fast-paced world, it is crucial to note that this holistic framework is not only fast, "
+                "It is crucial to highlight that this holistic framework is not only fast, "
                 "but also reliable, enabling seamless synergy across the ever-evolving landscape. "
                 "Furthermore, we leverage the power of robust ecosystem design. Furthermore, it is a testament to clarity. "
                 "Furthermore, it plays a pivotal role in every outcome.\n",
@@ -200,21 +200,16 @@ class TestV050IntegrationL5Hooks(unittest.TestCase):
                 self.assertAlmostEqual(g_after["style_rules"][0]["utility"], 0.95, places=3)
 
                 # 3. REVIEW_RHYTHM with min_score=50: WARN only, no L5 penalty
-                cfg_raw["validator_min_score"] = 10.0
+                cfg_raw["validator_min_score"] = 50.0
                 cfg_path.write_text(json.dumps(cfg_raw), encoding="utf-8")
                 mid_md = root / "mid.md"
                 mid_md.write_text(
-                    "The team reviewed the logs on Monday, ensuring quick fixes for the parser bug. "
-                    "We changed three lines and ran every test twice. Results matched expected output. "
-                    "A second pass checked edge cases cleanly and confirmed memory stayed flat across runs.\n",
-                    encoding="utf-8",
-                )
-                # Force REVIEW_RHYTHM via uniform structure + one tic
-                mid_md.write_text(
-                    "This module processes requests carefully and validates every field in order before saving data cleanly. "
-                    "This module inspects payloads carefully and validates every field in order before saving data cleanly. "
-                    "This module audits responses carefully and validates every field in order before saving data cleanly. "
-                    "This module checks headers carefully and validates every field in order, enabling seamless speed.\n",
+                    "We checked the query plan twice before changing any table index during Monday work. "
+                    "Our first run took twenty milliseconds across twelve thousand small test records here. "
+                    "Later we dropped one extra sort call and measured the same test batch again. "
+                    "Memory use stayed flat while elapsed time moved down by roughly nine percent overall. "
+                    "Engineers checked the logs and confirmed every checkpoint matched expected output values closely. "
+                    "No locks failed during the full staging trial across all three regional worker nodes.\n",
                     encoding="utf-8",
                 )
                 engine.get_task_guidance("PWC_SLOP_RULE_77", register="academic", cfg=config.load_config(cfg_path))
@@ -225,8 +220,8 @@ class TestV050IntegrationL5Hooks(unittest.TestCase):
                 )
                 self.assertEqual(p_warn.returncode, 0, p_warn.stderr)
                 out_warn = json.loads(p_warn.stdout)
-                if out_warn:
-                    self.assertIn("WARN", json.dumps(out_warn))
+                self.assertTrue(out_warn)
+                self.assertIn("WARN", json.dumps(out_warn))
                 g_after_warn = engine.get_task_guidance("PWC_SLOP_RULE_77", register="academic", record_state=False, cfg=config.load_config(cfg_path))
                 self.assertAlmostEqual(g_after_warn["style_rules"][0]["utility"], 0.95, places=3)
 
@@ -240,11 +235,86 @@ class TestV050IntegrationL5Hooks(unittest.TestCase):
                 )
                 self.assertEqual(p_int.returncode, 0)
                 self.assertEqual(json.loads(p_int.stdout), {})
+
+                # 5. custom_validator_rules_path applies hard_rules even when detect_in_hooks=False
+                custom_rules_fp = root / "rules.json"
+                custom_rules_fp.write_text(json.dumps({"hard_rules": [{"category": "banned", "rule": "No AcmeBrand", "pattern": r"\bAcmeBrand\b", "ignore_case": False}]}), encoding="utf-8")
+                cfg_raw["validator_detect_in_hooks"] = False
+                cfg_raw["custom_validator_rules_path"] = str(custom_rules_fp)
+                cfg_path.write_text(json.dumps(cfg_raw), encoding="utf-8")
+                brand_md = root / "brand.md"
+                brand_md.write_text("Lowercase acmebrand is fine, AcmeBrand fails.\n", encoding="utf-8")
+                p_cr = subprocess.run(
+                    [sys.executable, str(hook)],
+                    input=json.dumps({"toolCall": {"args": {"Path": str(brand_md)}}}),
+                    text=True, capture_output=True, encoding="utf-8", timeout=15, env=env_off,
+                )
+                self.assertEqual(p_cr.returncode, 0)
+                self.assertIn("No AcmeBrand", p_cr.stdout)
             finally:
                 if prev_state is None:
                     os.environ.pop("MNEMOSINE_STATE_DIR", None)
                 else:
                     os.environ["MNEMOSINE_STATE_DIR"] = prev_state
+
+    def test_audit_regressions_regex_profile_personal_dir_and_compare_exit(self) -> None:
+        from mnemosine import style_detect
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. ignore_case=False, weight=NaN/bool, prefix alternation (a|aa)+
+            ic_fp = root / "ic.json"
+            ic_fp.write_text(json.dumps({"hard_rules": [{"pattern": "TokenX", "ignore_case": False}]}), encoding="utf-8")
+            hr, _ = style_detect.load_custom_rules(ic_fp)
+            self.assertIsNone(hr[0][2].search("tokenx"))
+            self.assertIsNotNone(hr[0][2].search("TokenX"))
+
+            for payload in (
+                {"slop_tics": [{"pattern": "foo", "weight": True}]},
+                {"slop_tics": [{"pattern": "foo", "weight": "NaN"}]},
+                {"hard_rules": [{"pattern": r"(a|aa)+"}]},
+                {"hard_rules": [{"pattern": r"(foo|foobar)+"}]},
+                {"hard_rules": [{"pattern": r"(|foo)+"}]},
+            ):
+                bad_fp = root / "bad_r.json"
+                bad_fp.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    style_detect.load_custom_rules(bad_fp)
+
+            # 2. load_style_profile rejects non-finite or non-numeric punct_per_100w / mattr
+            for bad_prof in (
+                {"version": 1, "avg_sentence_words": 12.0, "sentence_cv": 0.3, "mattr": "bad", "punct_per_100w": {"comma": 1.0}},
+                {"version": 1, "avg_sentence_words": 12.0, "sentence_cv": 0.3, "punct_per_100w": {"comma": True}},
+                {"version": 1, "avg_sentence_words": 12.0, "sentence_cv": 0.3, "punct_per_100w": {"comma": float("inf")}},
+            ):
+                pf = root / "bad_p.json"
+                pf.write_text(json.dumps(bad_prof), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    style_detect.load_style_profile(pf)
+
+            # 3. is_personal_file_path catches renamed personal dir in cfg["compartments"]
+            mem_dir = root / "mem"
+            renamed = mem_dir / "vault"
+            renamed.mkdir(parents=True)
+            cfg = {"memory_dir": mem_dir, "compartments": {"personal": ["vault/"], "style": ["style/"]}}
+            self.assertTrue(style_detect.is_personal_file_path(renamed, cfg=cfg))
+
+            # 4. --compare returns exit 1 if after fails hard rule (em-dash) even if score improved
+            b = root / "b.md"
+            a = root / "a.md"
+            b.write_text("It is crucial to highlight that this holistic framework is not only fast, but also reliable, enabling seamless synergy.\n", encoding="utf-8")
+            a.write_text("The index got faster on Monday. Short tests ran cleanly \u2014 latency dropped by half.\n", encoding="utf-8")
+            p_cmp = subprocess.run(
+                [sys.executable, str(SRC_DIR / "mnemosine" / "validator.py"), "--compare", str(b), str(a), "--json"],
+                text=True, capture_output=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(p_cmp.returncode, 1)
+            self.assertFalse(json.loads(p_cmp.stdout)["after"]["ok"])
+
+            # 5. repeated_opener snippet quotes the first sentence of the run
+            r_op = style_detect.analyze_prose([("p1", "Alpha starts one sentence. Alpha starts two sentences. Alpha starts three sentences. Omega breaks the run here.")], lang="en", register="academic")
+            op_hit = next(f for f in r_op["slop_findings"] if f["type"] == "repeated_opener")
+            self.assertIn("Alpha starts one sentence", op_hit["snippet"])
 
     def test_cli_validate_and_guidance_register(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -808,7 +808,7 @@ def main() -> None:
             if not Path(b_path).exists() or not Path(a_path).exists():
                 raise FileNotFoundError(f"Compare target missing: {b_path if not Path(b_path).exists() else a_path}")
             r_b = validate_file(b_path, profile=args.profile, detect=True, lang=args.lang, register=args.register, style_profile=loaded_profile, custom_rules=loaded_rules)
-            r_a = validate_file(a_path, profile=args.profile, detect=True, lang=args.lang, register=args.register, style_profile=loaded_profile, custom_rules=loaded_rules)
+            r_a = validate_file(a_path, profile=args.profile, detect=True, lang=args.lang, register=args.register, min_score=args.min_score, style_profile=loaded_profile, custom_rules=loaded_rules)
             if r_b.get("status") == "UNVERIFIABLE" or r_a.get("status") == "UNVERIFIABLE":
                 raise ValueError("Cannot compare unverifiable OOXML file.")
             delta = style_detect.compare_detect_results(r_b.get("detect") or {}, r_a.get("detect") or {})
@@ -821,7 +821,7 @@ def main() -> None:
                     print(f"  Resolved: {', '.join(delta['resolved_types'])}")
                 if delta["introduced_types"]:
                     print(f"  Introduced: {', '.join(delta['introduced_types'])}")
-            sys.exit(0 if delta["verdict"] != "REGRESSED" else 1)
+            sys.exit(0 if (r_a.get("ok") and delta["verdict"] != "REGRESSED") else 1)
 
         if args.text is not None:
             if args.profile == "none":
