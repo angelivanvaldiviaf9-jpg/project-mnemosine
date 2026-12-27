@@ -115,7 +115,7 @@ class TestV050BugfixesAndOptimizations(unittest.TestCase):
                 "# Mytool notes\n"
                 "Subproject ref: `tests/test_sub.py` inside mytool.\n"
                 "External repo ref: `src/mnemosine/engine.py`.\n"
-                "Genuinely missing: `src/does_not_exist_99.py`.\n",
+                "Broken ref: `src/does_not_exist_99.py`.\n",
                 encoding="utf-8",
             )
             cfg_path = ws / "mnemosine.config.json"
