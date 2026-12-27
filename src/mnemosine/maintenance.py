@@ -115,7 +115,7 @@ def _prune_orphan_runtime_dirs(cfg: dict, *, dry_run: bool) -> dict:
         if not root.exists() or not root.is_dir():
             continue
         for child in sorted(root.iterdir()):
-            if not child.is_dir() or child.is_symlink():
+            if not child.is_dir() or security.is_link_or_junction(child):
                 continue
             try:
                 child_res = child.resolve()
@@ -166,11 +166,10 @@ def run_gc(
     """Runs non-destructive GC: FTS5 optimize, VACUUM, low-utility L5 archival, dedup report, and temp pruning."""
     pub_db = Path(cfg["db_path"])
     priv_db = Path(cfg["personal_db_path"])
-    ws_root = Path(cfg["workspace_root"]).resolve()
     anti_path = Path(cfg["antibodies_path"]).resolve()
     dpo_path = Path(cfg["dpo_dataset_path"]).resolve()
-    anti_rel = anti_path.relative_to(ws_root).as_posix() if anti_path.is_relative_to(ws_root) else anti_path.name
-    dpo_rel = dpo_path.relative_to(ws_root).as_posix() if dpo_path.is_relative_to(ws_root) else dpo_path.name
+    anti_rel = engine._stored_rel_path(anti_path, cfg)
+    dpo_rel = engine._stored_rel_path(dpo_path, cfg)
 
     archived: list[dict] = []
     near_dups: list[dict] = []
@@ -198,7 +197,10 @@ def run_gc(
                 ids = [a["id"] for a in archived]
                 ph = ",".join("?" for _ in ids)
                 with engine.write_tx(conn):
-                    conn.execute(f"UPDATE chunks SET validity = 'historical' WHERE id IN ({ph})", ids)
+                    conn.execute(
+                        f"UPDATE chunks SET validity = 'historical', source = 'gc_archived' WHERE id IN ({ph})",
+                        ids,
+                    )
             near_dups = _find_near_duplicates(conn, float(dedup_threshold))
         finally:
             conn.close()
@@ -232,24 +234,38 @@ def watch_memory(
     priv_db = Path(cfg["personal_db_path"])
     interval = max(0.05, float(interval_sec))
     t0 = time.perf_counter()
-    cycles = pub_synced = pub_removed = priv_synced = 0
+    cycles = pub_synced = pub_removed = priv_synced = priv_removed = 0
     try:
         while max_cycles is None or cycles < max_cycles:
+            if Path(cfg["memory_dir"]).exists():
+                if not pub_db.exists():
+                    init_conn = engine.connect_db(pub_db)
+                    init_conn.close()
+                if include_personal and not priv_db.exists():
+                    init_p = engine.connect_db(priv_db)
+                    init_p.close()
             res_p = engine._sync_dirty_files_if_needed(pub_db, False, cfg, cooldown_sec=0.0)
             pub_synced += int(res_p.get("synced", 0))
             pub_removed += int(res_p.get("removed", 0))
+            res_pr = {"synced": 0, "removed": 0}
             if include_personal and priv_db.exists():
                 res_pr = engine._sync_dirty_files_if_needed(priv_db, True, cfg, cooldown_sec=0.0)
                 priv_synced += int(res_pr.get("synced", 0))
+                priv_removed += int(res_pr.get("removed", 0))
             cycles += 1
-            if on_sync and (res_p.get("synced") or res_p.get("removed")):
-                on_sync(cycles, res_p)
+            if on_sync and (res_p.get("synced") or res_p.get("removed") or res_pr.get("synced") or res_pr.get("removed")):
+                on_sync(cycles, {
+                    "synced": int(res_p.get("synced", 0)),
+                    "removed": int(res_p.get("removed", 0)),
+                    "personal_synced": int(res_pr.get("synced", 0)),
+                    "personal_removed": int(res_pr.get("removed", 0)),
+                })
             if max_cycles is not None and cycles >= max_cycles:
                 break
             time.sleep(interval)
     except KeyboardInterrupt:
         pass
-    return {"cycles": cycles, "public_synced": pub_synced, "public_removed": pub_removed, "personal_synced": priv_synced, "elapsed_sec": round(time.perf_counter() - t0, 3)}
+    return {"cycles": cycles, "public_synced": pub_synced, "public_removed": pub_removed, "personal_synced": priv_synced, "personal_removed": priv_removed, "elapsed_sec": round(time.perf_counter() - t0, 3)}
 
 
 def inspect_db_health(db_path: Path) -> dict:
@@ -257,7 +273,10 @@ def inspect_db_health(db_path: Path) -> dict:
     if not db_path.exists():
         return {"exists": False, "size_kb": 0.0, "ok": True, "quick_check": "missing", "fts_parity": True, "chunks": 0, "compartments": {}, "personal_chunks": 0}
     size_kb = round(db_path.stat().st_size / 1024.0, 1)
-    conn = engine.connect_db_readonly(db_path)
+    try:
+        conn = engine.connect_db_readonly(db_path)
+    except FileNotFoundError:
+        return {"exists": False, "size_kb": 0.0, "ok": True, "quick_check": "missing", "fts_parity": True, "chunks": 0, "compartments": {}, "personal_chunks": 0}
     try:
         qc_row = conn.execute("PRAGMA quick_check(1);").fetchone()
         qc = str(qc_row[0]) if qc_row else "unknown"
@@ -275,28 +294,56 @@ def inspect_db_health(db_path: Path) -> dict:
 
 
 def check_memory_symlinks(cfg: dict) -> dict:
-    """Detects symlinks in public memory compartments escaping memory_dir or targeting personal/."""
+    """Detects symlinks or NTFS junctions in public memory paths escaping memory_dir or targeting personal/."""
     mem_dir = Path(cfg["memory_dir"]).resolve()
     violations: list[str] = []
+
+    def _inspect(item: Path, is_dir_entry: bool) -> None:
+        try:
+            target = item.resolve(strict=True)
+        except OSError:
+            violations.append(f"{item.name} broken symlink/junction")
+            return
+        if not target.is_relative_to(mem_dir):
+            violations.append(f"{item.name} escapes memory_dir")
+            return
+        rel_t = target.relative_to(mem_dir).as_posix()
+        probe = f"{rel_t}/_probe.md" if (is_dir_entry and rel_t and rel_t != ".") else rel_t
+        if probe and security.classify_compartment(probe, cfg) == "personal":
+            violations.append(f"{item.name} targets personal/")
+
     if mem_dir.exists():
-        for comp in security.COMPARTMENTS_PUBLIC:
-            comp_dir = mem_dir / comp
-            if not comp_dir.exists():
-                continue
-            for item in comp_dir.rglob("*"):
-                if not item.is_symlink():
+        for root_str, dirnames, filenames in os.walk(mem_dir, topdown=True, followlinks=False):
+            root_p = Path(root_str)
+            kept: list[str] = []
+            for d in sorted(dirnames):
+                d_path = root_p / d
+                if d.lower() in security._EXCLUDED_DIR_PARTS:
                     continue
                 try:
-                    target = item.resolve()
-                    if not target.is_relative_to(mem_dir):
-                        violations.append(f"{item.name} escapes memory_dir")
-                    else:
-                        rel_t = target.relative_to(mem_dir).as_posix()
-                        probe = f"{rel_t}/_probe.md" if (target.is_dir() and rel_t and rel_t != ".") else rel_t
-                        if probe and security.classify_compartment(probe, cfg) == "personal":
-                            violations.append(f"{item.name} targets personal/")
-                except OSError:
-                    violations.append(f"{item.name} broken symlink")
+                    rel_d = d_path.relative_to(mem_dir).as_posix()
+                except ValueError:
+                    continue
+                is_pers_dir = security.classify_compartment(f"{rel_d}/_probe.md", cfg) == "personal"
+                if security.is_link_or_junction(d_path):
+                    if not is_pers_dir:
+                        _inspect(d_path, True)
+                    continue
+                if is_pers_dir:
+                    continue
+                kept.append(d)
+            dirnames[:] = kept
+            for fn in sorted(filenames):
+                fp = root_p / fn
+                if not security.is_link_or_junction(fp):
+                    continue
+                try:
+                    rel_f = fp.relative_to(mem_dir).as_posix()
+                except ValueError:
+                    continue
+                if security.classify_compartment(rel_f, cfg) == "personal":
+                    continue
+                _inspect(fp, False)
     return {"ok": len(violations) == 0, "violations": violations}
 
 

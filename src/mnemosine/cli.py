@@ -17,7 +17,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 import mnemosine
 from mnemosine import __version__, consolidator, engine, fsio, maintenance, mcp_server, validator
-from mnemosine.config import VALIDATOR_PROFILES, load_config
+from mnemosine.config import VALIDATOR_PROFILES, assert_distinct_db_paths, load_config
 
 _ENGINE_COMMANDS = (
     "index",
@@ -224,12 +224,17 @@ def _cmd_doctor(argv: list[str]) -> int:
             )
             is_err = bool(((denied or {}).get("result") or {}).get("isError"))
             defaults_safe = (not cfg.get("allow_personal_read", False)) and (not cfg.get("allow_personal_write", False))
-            iso_ok = defaults_safe and is_err
+            distinct_dbs = True
+            try:
+                assert_distinct_db_paths(cfg["db_path"], cfg["personal_db_path"])
+            except ValueError:
+                distinct_dbs = False
+            iso_ok = defaults_safe and is_err and distinct_dbs
             detail = (
                 f"allow_personal_read={cfg.get('allow_personal_read')} "
-                f"allow_personal_write={cfg.get('allow_personal_write')} denied={is_err}"
+                f"allow_personal_write={cfg.get('allow_personal_write')} denied={is_err} distinct_dbs={distinct_dbs}"
             )
-            fix = "" if iso_ok else "Keep allow_personal_read and allow_personal_write set to false by default."
+            fix = "" if iso_ok else "Keep allow_personal_read/write false and db_path != personal_db_path."
             add("personal_isolation", iso_ok, detail, fix)
         except Exception as exc:
             add("personal_isolation", False, f"{type(exc).__name__}: {exc}", "Verify mcp_server configuration.")
