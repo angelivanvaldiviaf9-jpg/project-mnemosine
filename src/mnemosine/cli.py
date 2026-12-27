@@ -16,7 +16,7 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 import mnemosine
-from mnemosine import __version__, consolidator, engine, fsio, mcp_server, validator
+from mnemosine import __version__, consolidator, engine, fsio, maintenance, mcp_server, validator
 from mnemosine.config import VALIDATOR_PROFILES, load_config
 
 _ENGINE_COMMANDS = (
@@ -255,16 +255,123 @@ def _cmd_doctor(argv: list[str]) -> int:
     else:
         add("mcp_initialize_ping", False, "Skipped because config_load failed", "Fix config_load first.")
 
+    summary: dict = {}
+    if cfg is not None:
+        pub_h = maintenance.inspect_db_health(Path(cfg["db_path"]))
+        priv_h = maintenance.inspect_db_health(Path(cfg["personal_db_path"]))
+        db_ok = pub_h["ok"] and priv_h["ok"] and (pub_h["personal_chunks"] == 0)
+        summary["public_db"] = pub_h
+        summary["personal_db"] = priv_h
+        add(
+            "db_health_and_fts5",
+            db_ok,
+            f"pub={pub_h['size_kb']}KB/{pub_h['chunks']}ch(fts={'ok' if pub_h['fts_parity'] else 'mismatch'}) "
+            f"priv={priv_h['size_kb']}KB/{priv_h['chunks']}ch(fts={'ok' if priv_h['fts_parity'] else 'mismatch'}) "
+            f"personal_in_pub={pub_h['personal_chunks']}",
+            "" if db_ok else "Run `mnemosine index --force` or `mnemosine gc` to repair/inspect stores.",
+        )
+
+        mcp_tok = len(json.dumps(mcp_server.MCP_TOOLS, ensure_ascii=False)) // 4
+        summary["mcp_tools_tokens_est"] = mcp_tok
+        add("mcp_tools_budget", mcp_tok <= 1000, f"{mcp_tok}/1000 est. tokens", "" if mcp_tok <= 1000 else "Compact MCP_TOOLS schemas.")
+
+        sym_res = maintenance.check_memory_symlinks(cfg)
+        summary["symlinks"] = sym_res
+        sym_ok = sym_res["ok"] and (pub_h["personal_chunks"] == 0)
+        add(
+            "memory_symlink_isolation",
+            sym_ok,
+            "no symlink escapes or personal cross-links" if sym_ok else "; ".join(sym_res["violations"][:3]),
+            "" if sym_ok else "Remove symlinks pointing outside memory_dir or into personal/.",
+        )
+
+        rt_res = maintenance.measure_hook_latency_and_state(cfg)
+        summary["runtime"] = rt_res
+        add(
+            "hook_latency_and_runtime_state",
+            rt_res["ok"],
+            f"guard={rt_res['guard_latency_ms']}ms queue={rt_res['queue_pending']} temp_state_dirs={rt_res['temp_state_dirs']}",
+            "" if rt_res["ok"] else "Inspect templates/hooks/guard_destructive.py.",
+        )
+    else:
+        for nm in ("db_health_and_fts5", "mcp_tools_budget", "memory_symlink_isolation", "hook_latency_and_runtime_state"):
+            add(nm, False, "Skipped because config_load failed", "Fix config_load first.")
+
     all_ok = all(c["ok"] for c in checks)
     if args.json:
-        print(json.dumps({"ok": all_ok, "version": __version__, "checks": checks}, indent=2))
+        print(json.dumps({"ok": all_ok, "version": __version__, "checks": checks, "summary": summary}, indent=2))
     else:
         for c in checks:
             tag = "PASS" if c["ok"] else "FAIL"
             print(f"[{tag}] {c['name']}: {c['detail']}")
             if not c["ok"] and c["fix"]:
                 print(f"       fix: {c['fix']}")
+        if summary:
+            pub_c = summary["public_db"].get("compartments") or {}
+            priv_c = summary["personal_db"].get("compartments") or {}
+            print("\n+-----------------+------------+---------+")
+            print("| Component       | Size / Val | Chunks  |")
+            print("+-----------------+------------+---------+")
+            print(f"| public_db       | {summary['public_db']['size_kb']:>7.1f} KB | {summary['public_db']['chunks']:>7} |")
+            print(f"| personal_db     | {summary['personal_db']['size_kb']:>7.1f} KB | {summary['personal_db']['chunks']:>7} |")
+            for comp in ("style", "technical", "academic"):
+                print(f"|   {comp:<13} | {'public':>10} | {pub_c.get(comp, 0):>7} |")
+            print(f"|   {'personal':<13} | {'isolated':>10} | {priv_c.get('personal', 0):>7} |")
+            print(f"| mcp_tools_tok   | {summary['mcp_tools_tokens_est']:>6}/1000 | {'ok':>7} |")
+            print(f"| guard_hook_ms   | {str(summary['runtime']['guard_latency_ms']):>7} ms | {'ok':>7} |")
+            print(f"| temp_state_dirs | {summary['runtime']['temp_state_dirs']:>10} | {'queue=' + str(summary['runtime']['queue_pending']):>7} |")
+            print("+-----------------+------------+---------+")
     return 0 if all_ok else 1
+
+
+def _cmd_gc(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="mnemosine gc", description="Non-destructive compaction, L5 archival, dedup report, and temp pruning.")
+    parser.add_argument("--config", default=None, help="Path to mnemosine.config.json")
+    parser.add_argument("--dry-run", action="store_true", help="Report actions without modifying DBs or temp state.")
+    parser.add_argument("--min-utility", type=float, default=0.55, help="Archive unused L5 rules at or below this utility (default: 0.55).")
+    parser.add_argument("--stale-days", type=int, default=45, help="Minimum days without access before L5 archival (default: 45).")
+    parser.add_argument("--dedup-threshold", type=float, default=0.82, help="Jaccard threshold for near-duplicate suggestions (default: 0.82).")
+    parser.add_argument("--prune-runtime-state", action="store_true", help="Remove orphaned temp mnemosine_state directories.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    args = parser.parse_args(argv)
+    cfg = load_config(args.config)
+    res = maintenance.run_gc(
+        cfg,
+        dry_run=args.dry_run,
+        min_utility=args.min_utility,
+        stale_days=args.stale_days,
+        dedup_threshold=args.dedup_threshold,
+        prune_runtime_state=args.prune_runtime_state,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        mode = "DRY-RUN" if res["dry_run"] else "APPLIED"
+        pub, priv, rt = res["public_db"], res["personal_db"], res["runtime_state"]
+        print(f"[GC {mode}] public_saved={pub['bytes_saved']}B personal_saved={priv['bytes_saved']}B l5_archived={res['l5_archived_count']} near_dups={len(res['near_duplicates'])} orphans={rt['orphan_runtime_dirs_pruned']}/{rt['orphan_runtime_dirs_found']}")
+    return 0
+
+
+def _cmd_watch(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="mnemosine watch", description="Zero-dependency polling watcher for incremental reindexing.")
+    parser.add_argument("--config", default=None, help="Path to mnemosine.config.json")
+    parser.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds (default: 2.0).")
+    parser.add_argument("--max-cycles", type=int, default=None, help="Stop after N polling cycles (default: run until Ctrl+C).")
+    parser.add_argument("--personal", action="store_true", help="Also watch isolated personal DB (requires read gate).")
+    parser.add_argument("--allow-personal-read", action="store_true", help="Explicitly opt into personal read for this watcher run.")
+    args = parser.parse_args(argv)
+    cfg = load_config(args.config)
+    if args.allow_personal_read:
+        cfg["allow_personal_read"] = True
+    res = maintenance.watch_memory(
+        cfg,
+        interval_sec=args.interval,
+        max_cycles=args.max_cycles,
+        include_personal=args.personal,
+        on_sync=lambda cyc, info: print(f"[watch] cycle={cyc} synced={info.get('synced', 0)} removed={info.get('removed', 0)}", flush=True),
+    )
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
 
 
 def _delegate(prog: str, fn, argv: list[str]) -> int:
@@ -326,7 +433,7 @@ def _main_impl(argv: list[str] | None = None) -> None:
         print(
             f"project-mnemosine {__version__}\n"
             "Usage: mnemosine [--version] <command> [args...]\n"
-            "Commands: init, doctor, index, search, search-index, details, "
+            "Commands: init, doctor, gc, watch, index, search, search-index, details, "
             "guidance, drift, stats, save, episode, validate, consolidate"
         )
         return
@@ -339,6 +446,10 @@ def _main_impl(argv: list[str] | None = None) -> None:
         sys.exit(_cmd_init(rest))
     if cmd == "doctor":
         sys.exit(_cmd_doctor(rest))
+    if cmd == "gc":
+        sys.exit(_cmd_gc(rest))
+    if cmd == "watch":
+        sys.exit(_cmd_watch(rest))
     if cmd == "validate":
         sys.exit(_delegate("mnemosine-validator", validator.main, rest))
     if cmd == "consolidate":
