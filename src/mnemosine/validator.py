@@ -17,6 +17,8 @@ import zlib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from mnemosine import fsio, style_detect
+
 VALIDATOR_PROFILES = ("none", "minimal", "academic")
 
 if hasattr(sys.stdin, "reconfigure"):
@@ -139,12 +141,86 @@ def _extract_docx_blocks(path: Path) -> list[tuple[str, str]]:
     return blocks
 
 
-def analyze_text_blocks(blocks: list[tuple[str, str]]) -> list[dict]:
+def _analyze_docx_structure(path: Path) -> list[dict]:
+    """Detects table-simulated TOC without native Word TOC and gray left-bar callout overuse."""
+    findings: list[dict] = []
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    with zipfile.ZipFile(path, "r") as zf:
+        _validate_zip_limits(zf)
+        if "word/document.xml" not in zf.namelist():
+            return findings
+        root = _safe_read_xml_member(zf, "word/document.xml")
+
+    body = root.find("w:body", ns)
+    if body is None:
+        return findings
+
+    has_toc = any("TOC" in (el.text or "") for el in root.findall(".//w:instrText", ns))
+    if not has_toc:
+        for sdt in root.findall(".//w:sdt", ns):
+            gal = sdt.find(".//w:docPartGallery", ns)
+            if gal is not None and "table of contents" in (gal.get(f"{w_ns}val") or "").lower():
+                has_toc = True
+                break
+
+    children = list(body)
+    toc_titles = {"indice", "tabla de contenido", "contenido", "table of contents", "contents"}
+    if not has_toc:
+        for i, child in enumerate(children):
+            if child.tag != f"{w_ns}p":
+                continue
+            txt = "".join(t.text or "" for t in child.findall(".//w:t", ns)).strip()
+            tnorm = style_detect._norm_basic(txt).rstrip(":")
+            if tnorm in toc_titles:
+                for off in (1, 2):
+                    if i + off < len(children) and children[i + off].tag == f"{w_ns}tbl":
+                        rows = children[i + off].findall("w:tr", ns)
+                        if len(rows) >= 3:
+                            findings.append({"category": "docx_fake_toc", "rule": "Simulated TOC using a table instead of a native Word TOC field", "location": f"block {i + 1}", "snippet": f"{txt} -> table ({len(rows)} rows)"})
+                            break
+                break
+
+    callouts: list[tuple[int, str]] = []
+    for idx, child in enumerate(children, start=1):
+        if child.tag != f"{w_ns}p":
+            continue
+        ppr = child.find("w:pPr", ns)
+        if ppr is None:
+            continue
+        pbdr, shd = ppr.find("w:pBdr", ns), ppr.find("w:shd", ns)
+        if pbdr is None or shd is None:
+            continue
+        left, right = pbdr.find("w:left", ns), pbdr.find("w:right", ns)
+        l_val = (left.get(f"{w_ns}val") or "").lower() if left is not None else ""
+        r_val = (right.get(f"{w_ns}val") or "").lower() if right is not None else ""
+        fill = (shd.get(f"{w_ns}fill") or "").lower()
+        if l_val and l_val not in ("none", "nil") and (not r_val or r_val in ("none", "nil")) and fill and fill not in ("auto", "ffffff"):
+            txt = "".join(t.text or "" for t in child.findall(".//w:t", ns)).strip()
+            callouts.append((idx, txt[:100]))
+    if len(callouts) >= 3:
+        findings.append({"category": "docx_callout_overuse", "rule": f"Overuse of shaded left-border callout boxes ({len(callouts)} paragraphs)", "location": f"paragraphs {', '.join(str(c[0]) for c in callouts[:5])}", "snippet": callouts[0][1] or "Shaded left-border box"})
+    return findings
+
+
+def _has_clear_spanish(text: str) -> bool:
+    if re.search(r"[áéíóúüñÁÉÍÓÚÜÑ]", text):
+        return True
+    toks = re.findall(r"[A-Za-z]{2,}", text.lower())
+    return sum(1 for w in toks if w in style_detect.STOPWORDS_ES) >= 2
+
+
+def analyze_text_blocks(blocks: list[tuple[str, str]], custom_hard_rules: list[tuple[str, str, re.Pattern]] | None = None) -> list[dict]:
     findings = []
-    for location, text in blocks:
+    for location, raw_text in blocks:
+        text = style_detect.strip_zero_width(raw_text)
         for cat, desc, regex in BLACKLIST_PATTERNS:
             if regex.search(text):
                 findings.append({"category": cat, "rule": desc, "location": location, "snippet": text[:140]})
+        if custom_hard_rules:
+            for cat, desc, regex in custom_hard_rules:
+                if regex.search(text):
+                    findings.append({"category": cat, "rule": desc, "location": location, "snippet": text[:140]})
         if EMOJI_RE.search(text):
             findings.append({"category": "emoji", "rule": "Emoji found in deliverable", "location": location, "snippet": text[:140]})
     return findings
@@ -276,9 +352,10 @@ def _load_slide_inheritance(
     return info
 
 
-def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
+def validate_pptx(path: Path, min_pt: float = 16.0, *, custom_hard_rules: list | None = None, collect_prose: bool = False) -> dict:
     findings = []
     text_blocks = []
+    prose_blocks = []
     sizes_seen = []
     inherited_runs = 0
     resolved_inherited_runs = 0
@@ -304,6 +381,7 @@ def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
                 snum = int(re.search(r"(\d+)", sname).group(1))
                 root = _safe_read_xml_member(zf, sname)
                 inheritance = _load_slide_inheritance(zf, sname, ns, layout_cache, master_cache)
+                lang_flagged = False
                 shapes = root.findall(".//p:sp", ns)
                 containers = shapes if shapes else [root]
                 p_idx = 0
@@ -348,6 +426,15 @@ def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
                                 continue
                             parts.append(t_val)
                             rpr = r.find("a:rPr", ns)
+                            if (
+                                not lang_flagged
+                                and rpr is not None
+                                and (rpr.get("lang") or "").lower().startswith("en-")
+                                and len(t_val.strip()) > 15
+                                and _has_clear_spanish(t_val)
+                            ):
+                                lang_flagged = True
+                                findings.append({"category": "pptx_language_mismatch", "rule": f"Run language '{rpr.get('lang')}' set on Spanish text; use es-MX/es", "location": f"slide {snum}, p {p_idx}", "snippet": t_val.strip()[:120]})
                             sz_val = def_sz
                             from_inherited = False
                             if rpr is not None and rpr.get("sz") and rpr.get("sz").isdigit():
@@ -375,6 +462,8 @@ def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
                         joined = "".join(parts).strip()
                         if joined:
                             text_blocks.append((f"slide {snum}", joined))
+                            if collect_prose:
+                                prose_blocks.append((f"slide {snum} p {p_idx}", joined))
     except _OOXML_ERRORS as exc:
         return {
             "file": str(path),
@@ -386,8 +475,8 @@ def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
             "findings": [],
         }
 
-    findings.extend(analyze_text_blocks(text_blocks))
-    return {
+    findings.extend(analyze_text_blocks(text_blocks, custom_hard_rules=custom_hard_rules))
+    out = {
         "file": str(path),
         "type": "pptx",
         "profile": "academic",
@@ -400,6 +489,9 @@ def validate_pptx(path: Path, min_pt: float = 16.0) -> dict:
         "status": "PASS" if len(findings) == 0 else "FAIL",
         "findings": findings,
     }
+    if collect_prose:
+        out["_prose_blocks"] = prose_blocks
+    return out
 
 
 def _strip_java_comments_and_strings(src: str) -> list[str]:
@@ -543,7 +635,40 @@ def _validate_ooxml_minimal(path: Path, ext: str) -> dict:
     }
 
 
-def validate_file(path_str: str, profile: str = "academic") -> dict:
+def _apply_detect_result(
+    res: dict,
+    blocks: list[tuple[str, str]],
+    *,
+    file_ext: str,
+    lang: str,
+    register: str,
+    min_score: float | None,
+    style_profile: dict | None,
+    custom_slop_tics: list | None,
+) -> dict:
+    det = style_detect.analyze_prose(
+        blocks, lang=lang, register=register, file_ext=file_ext,
+        style_profile=style_profile, custom_slop_tics=custom_slop_tics,
+    )
+    res["detect"] = det
+    if min_score is not None and not det.get("insufficient_text") and det.get("score") is not None:
+        if float(det["score"]) < float(min_score):
+            res["ok"] = False
+            res["status"] = "FAIL"
+    return res
+
+
+def validate_file(
+    path_str: str,
+    profile: str = "academic",
+    *,
+    detect: bool = False,
+    lang: str = "auto",
+    register: str = "auto",
+    min_score: float | None = None,
+    style_profile: dict | None = None,
+    custom_rules: tuple[list, list] | None = None,
+) -> dict:
     prof = str(profile or "academic").strip().lower()
     if prof not in VALIDATOR_PROFILES:
         raise ValueError(f"Invalid validator profile {profile!r}; expected one of {VALIDATOR_PROFILES}")
@@ -564,8 +689,13 @@ def validate_file(path_str: str, profile: str = "academic") -> dict:
             return {"file": str(p), "type": ext.lstrip(".") or "txt", "profile": "minimal", "ok": False, "status": "UNVERIFIABLE", "error": str(exc), "findings": []}
         return {"file": str(p), "type": ext.lstrip(".") or "txt", "profile": "minimal", "ok": True, "status": "PASS", "findings": []}
 
+    hard_custom, slop_custom = custom_rules if custom_rules is not None else (None, None)
     if ext == ".pptx":
-        return validate_pptx(p)
+        res = validate_pptx(p, custom_hard_rules=hard_custom, collect_prose=detect)
+        prose_blocks = res.pop("_prose_blocks", [])
+        if detect and res.get("status") != "UNVERIFIABLE":
+            _apply_detect_result(res, prose_blocks, file_ext=ext, lang=lang, register=register, min_score=min_score, style_profile=style_profile, custom_slop_tics=slop_custom)
+        return res
     if ext == ".java":
         res = validate_java(path=p)
         res["profile"] = "academic"
@@ -573,6 +703,7 @@ def validate_file(path_str: str, profile: str = "academic") -> dict:
     if ext == ".docx":
         try:
             blocks = _extract_docx_blocks(p)
+            struct_findings = _analyze_docx_structure(p)
         except _OOXML_ERRORS as exc:
             return {
                 "file": str(p),
@@ -583,8 +714,8 @@ def validate_file(path_str: str, profile: str = "academic") -> dict:
                 "error": str(exc),
                 "findings": [],
             }
-        f = analyze_text_blocks(blocks)
-        return {
+        f = analyze_text_blocks(blocks, custom_hard_rules=hard_custom) + struct_findings
+        res = {
             "file": str(p),
             "type": "docx",
             "profile": "academic",
@@ -593,10 +724,14 @@ def validate_file(path_str: str, profile: str = "academic") -> dict:
             "status": "PASS" if len(f) == 0 else "FAIL",
             "findings": f,
         }
+        if detect:
+            _apply_detect_result(res, blocks, file_ext=ext, lang=lang, register=register, min_score=min_score, style_profile=style_profile, custom_slop_tics=slop_custom)
+        return res
     text = p.read_text(encoding="utf-8", errors="replace")
-    blocks = [(f"line {i}", l) for i, l in enumerate(text.splitlines(), start=1) if l.strip()]
-    f = analyze_text_blocks(blocks)
-    return {
+    blocks = [(f"line {i}", l) for i, l in enumerate(text.splitlines(), start=1)]
+    non_empty = [(loc, l) for loc, l in blocks if l.strip()]
+    f = analyze_text_blocks(non_empty, custom_hard_rules=hard_custom)
+    res = {
         "file": str(p),
         "type": ext.lstrip(".") or "txt",
         "profile": "academic",
@@ -604,39 +739,123 @@ def validate_file(path_str: str, profile: str = "academic") -> dict:
         "status": "PASS" if len(f) == 0 else "FAIL",
         "findings": f,
     }
+    if detect:
+        _apply_detect_result(res, blocks, file_ext=ext, lang=lang, register=register, min_score=min_score, style_profile=style_profile, custom_slop_tics=slop_custom)
+    return res
+
+
+def _print_detect_summary(res: dict, max_hints: int) -> None:
+    d = res.get("detect")
+    if not d:
+        return
+    if d.get("insufficient_text"):
+        print(f"[DETECT] INSUFFICIENT_TEXT | lang={d['detected_lang']} | register={d['register']} | words={d['words_analyzed']}")
+        return
+    mattr_s = f"{d['mattr']:.3f}" if d.get("mattr") is not None else "n/a"
+    print(
+        f"[DETECT] Score: {d['score']}/100 ({d['level']}) | lang={d['detected_lang']} | "
+        f"register={d['register']} | words={d['words_analyzed']} | sent_cv={d['sentence_cv']} | "
+        f"para_cv={d['paragraph_cv']} | mattr={mattr_s} | tics/100w={d['tics_per_100w']}"
+    )
+    if d.get("voice_drift"):
+        vd = d["voice_drift"]
+        print(f"[VOICE] Match: {vd['match_score']}/100 | deviations={len(vd['deviations'])}")
+        for dev in vd["deviations"][: (max_hints if max_hints > 0 else len(vd["deviations"]))]:
+            print(f"  - [{dev['metric']}] actual={dev['actual']} baseline={dev['baseline']} (delta={dev['delta']:+}): {dev['note']}")
+    hits = d.get("slop_findings") or []
+    shown = hits if max_hints == 0 else hits[:max_hints]
+    for item in shown:
+        print(f"  - [{item['type']}] {item['rule']} ({item['location']}) -> '{item['match']}' | Hint: {item['hint']}")
+    if max_hints > 0 and len(hits) > max_hints:
+        print(f"  ... ({len(hits) - max_hints} more hints; pass --max-hints 0 to show all)")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Project Mnemosine Style Compliance Validator (V4.1)")
+    parser = argparse.ArgumentParser(description="Project Mnemosine Style Compliance Validator (v0.5.0)")
     parser.add_argument("path", nargs="?", help="File path (.docx, .pptx, .java, .md, .txt)")
     parser.add_argument("--text", help="Inline text to scan for style compliance")
     parser.add_argument("--java-text", help="Inline Java code to validate Allman style")
     parser.add_argument("--profile", choices=VALIDATOR_PROFILES, default="academic", help="Validation preset (default: academic)")
+    parser.add_argument("--detect", action="store_true", help="Run bilingual anti-slop, burstiness, and rhythm analysis")
+    parser.add_argument("--lang", choices=style_detect.VALID_LANGS, default="auto", help="Language for --detect (default: auto)")
+    parser.add_argument("--register", choices=style_detect.VALID_REGISTERS, default="auto", help="Register preset for --detect (default: auto)")
+    parser.add_argument("--min-score", type=float, default=None, help="Fail when --detect score is below this threshold")
+    parser.add_argument("--style-profile", help="Path to a voice baseline JSON built with --build-style-profile")
+    parser.add_argument("--build-style-profile", help="Sample file or directory to build a statistical voice profile")
+    parser.add_argument("--out", help="Output JSON path for --build-style-profile")
+    parser.add_argument("--custom-rules", help="Path to custom hard_rules/slop_tics JSON file")
+    parser.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"), help="Compare two drafts with --detect metrics")
+    parser.add_argument("--max-hints", type=int, default=5, help="Max detect hints printed (0 = all)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
-    if args.text is not None:
-        if args.profile == "none":
-            res = {"file": "<inline>", "type": "text", "profile": "none", "ok": True, "status": "SKIPPED", "findings": []}
-        elif args.profile == "minimal":
-            res = {"file": "<inline>", "type": "text", "profile": "minimal", "ok": True, "status": "PASS", "findings": []}
+    try:
+        if args.build_style_profile:
+            prof = style_detect.build_style_profile([Path(args.build_style_profile)])
+            payload = json.dumps(prof, ensure_ascii=False, indent=2) + "\n"
+            if args.out:
+                fsio.atomic_write_text(Path(args.out), payload)
+                print(f"[OK] Wrote style profile: {args.out} ({prof['sample_count']} samples, {prof['total_words']} words)")
+            else:
+                print(payload, end="")
+            sys.exit(0)
+
+        loaded_profile = style_detect.load_style_profile(Path(args.style_profile)) if args.style_profile else None
+        loaded_rules = style_detect.load_custom_rules(Path(args.custom_rules)) if args.custom_rules else None
+
+        if args.compare:
+            b_path, a_path = args.compare
+            if not Path(b_path).exists() or not Path(a_path).exists():
+                raise FileNotFoundError(f"Compare target missing: {b_path if not Path(b_path).exists() else a_path}")
+            r_b = validate_file(b_path, profile=args.profile, detect=True, lang=args.lang, register=args.register, style_profile=loaded_profile, custom_rules=loaded_rules)
+            r_a = validate_file(a_path, profile=args.profile, detect=True, lang=args.lang, register=args.register, style_profile=loaded_profile, custom_rules=loaded_rules)
+            if r_b.get("status") == "UNVERIFIABLE" or r_a.get("status") == "UNVERIFIABLE":
+                raise ValueError("Cannot compare unverifiable OOXML file.")
+            delta = style_detect.compare_detect_results(r_b.get("detect") or {}, r_a.get("detect") or {})
+            out = {"before": r_b, "after": r_a, "compare": delta}
+            if args.json:
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            else:
+                print(f"[COMPARE] {delta['verdict']} | score_delta={delta['score_delta']} | cv_delta={delta['cv_delta']} | mattr_delta={delta['mattr_delta']} | tics_delta={delta['tics_delta']}")
+                if delta["resolved_types"]:
+                    print(f"  Resolved: {', '.join(delta['resolved_types'])}")
+                if delta["introduced_types"]:
+                    print(f"  Introduced: {', '.join(delta['introduced_types'])}")
+            sys.exit(0 if delta["verdict"] != "REGRESSED" else 1)
+
+        if args.text is not None:
+            if args.profile == "none":
+                res = {"file": "<inline>", "type": "text", "profile": "none", "ok": True, "status": "SKIPPED", "findings": []}
+            elif args.profile == "minimal":
+                res = {"file": "<inline>", "type": "text", "profile": "minimal", "ok": True, "status": "PASS", "findings": []}
+            else:
+                blocks = [(f"line {i}", l) for i, l in enumerate(args.text.splitlines(), start=1)]
+                non_empty = [(loc, l) for loc, l in blocks if l.strip()]
+                hard_c, slop_c = loaded_rules if loaded_rules is not None else (None, None)
+                f = analyze_text_blocks(non_empty, custom_hard_rules=hard_c)
+                res = {"file": "<inline>", "type": "text", "profile": "academic", "ok": len(f) == 0, "status": "PASS" if len(f) == 0 else "FAIL", "findings": f}
+                if args.detect:
+                    _apply_detect_result(res, blocks, file_ext=".md", lang=args.lang, register=args.register, min_score=args.min_score, style_profile=loaded_profile, custom_slop_tics=slop_c)
+        elif args.java_text is not None:
+            if args.profile == "none":
+                res = {"file": "<inline>", "type": "java", "profile": "none", "ok": True, "status": "SKIPPED", "findings": []}
+            elif args.profile == "minimal":
+                res = {"file": "<inline>", "type": "java", "profile": "minimal", "ok": True, "status": "PASS", "findings": []}
+            else:
+                res = validate_java(code=args.java_text)
+                res["profile"] = "academic"
+        elif args.path:
+            res = validate_file(
+                args.path, profile=args.profile, detect=args.detect,
+                lang=args.lang, register=args.register, min_score=args.min_score,
+                style_profile=loaded_profile, custom_rules=loaded_rules,
+            )
         else:
-            blocks = [(f"line {i}", l) for i, l in enumerate(args.text.splitlines(), start=1) if l.strip()]
-            f = analyze_text_blocks(blocks)
-            res = {"file": "<inline>", "type": "text", "profile": "academic", "ok": len(f) == 0, "findings": f}
-    elif args.java_text is not None:
-        if args.profile == "none":
-            res = {"file": "<inline>", "type": "java", "profile": "none", "ok": True, "status": "SKIPPED", "findings": []}
-        elif args.profile == "minimal":
-            res = {"file": "<inline>", "type": "java", "profile": "minimal", "ok": True, "status": "PASS", "findings": []}
-        else:
-            res = validate_java(code=args.java_text)
-            res["profile"] = "academic"
-    elif args.path:
-        res = validate_file(args.path, profile=args.profile)
-    else:
-        parser.error("Provide a file path, --text, or --java-text")
-        return
+            parser.error("Provide a file path, --text, --java-text, --compare, or --build-style-profile")
+            return
+    except (PermissionError, ValueError, FileNotFoundError, json.JSONDecodeError, OSError) as exc:
+        sys.stderr.write(f"[mnemosine-validator] {exc}\n")
+        sys.exit(2)
 
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -645,6 +864,8 @@ def main() -> None:
         print(f"[{status}] {res.get('file')} ({res.get('type')}) - Findings: {len(res.get('findings', []))}")
         for item in res.get("findings", []):
             print(f"  - [{item['category']}] {item['rule']} ({item['location']}): {item['snippet']}")
+        if args.detect:
+            _print_detect_summary(res, max(0, int(args.max_hints)))
 
     sys.exit(0 if res.get("ok") else 1)
 
