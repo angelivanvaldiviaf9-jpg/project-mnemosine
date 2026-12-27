@@ -115,7 +115,7 @@ def _prune_orphan_runtime_dirs(cfg: dict, *, dry_run: bool) -> dict:
         if not root.exists() or not root.is_dir():
             continue
         for child in sorted(root.iterdir()):
-            if not child.is_dir():
+            if not child.is_dir() or child.is_symlink():
                 continue
             try:
                 child_res = child.resolve()
@@ -290,8 +290,11 @@ def check_memory_symlinks(cfg: dict) -> dict:
                     target = item.resolve()
                     if not target.is_relative_to(mem_dir):
                         violations.append(f"{item.name} escapes memory_dir")
-                    elif security.classify_compartment(target.relative_to(mem_dir).as_posix(), cfg) == "personal":
-                        violations.append(f"{item.name} targets personal/")
+                    else:
+                        rel_t = target.relative_to(mem_dir).as_posix()
+                        probe = f"{rel_t}/_probe.md" if (target.is_dir() and rel_t and rel_t != ".") else rel_t
+                        if probe and security.classify_compartment(probe, cfg) == "personal":
+                            violations.append(f"{item.name} targets personal/")
                 except OSError:
                     violations.append(f"{item.name} broken symlink")
     return {"ok": len(violations) == 0, "violations": violations}

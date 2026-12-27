@@ -37,7 +37,7 @@ REPO_ROOT = SRC_DIR.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from mnemosine import consolidator, engine, mcp_server, style_detect, validator
+from mnemosine import consolidator, engine, maintenance, mcp_server, style_detect, validator
 from mnemosine.config import load_config
 
 
@@ -514,6 +514,23 @@ def suite_c_validators(cfg: dict) -> dict:
         r_self = style_detect.analyze_prose([("line 1", human_en)], lang="en", register="academic", style_profile=prof)
         prof_ok = r_self["voice_drift"]["match_score"] >= 80.0
 
+        # v0.5.0+ checks: .xlsx structural & Markdown fence/link
+        bad_xlsx = td / "bad.xlsx"
+        with zipfile.ZipFile(bad_xlsx, "w") as zf:
+            zf.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="Empty" sheetId="2" r:id="rId2"/></sheets></workbook>')
+            zf.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>')
+            zf.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="e"><v>#REF!</v></c></row></sheetData></worksheet>')
+            zf.writestr("xl/worksheets/sheet2.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>')
+        r_xl = validator.validate_file(str(bad_xlsx), profile="academic")
+        xl_cats = {f["category"] for f in r_xl.get("findings", [])}
+        xl_ok = (not r_xl["ok"]) and {"xlsx_formula_error", "xlsx_empty_sheet"}.issubset(xl_cats)
+
+        bad_mk = td / "bad.md"
+        bad_mk.write_text("# Doc\n[broken](missing_doc.md)\n```python\nx = 1\n", encoding="utf-8")
+        r_mk = validator.validate_file(str(bad_mk), profile="academic")
+        mk_cats = {f["category"] for f in r_mk.get("findings", [])}
+        mk_ok = (not r_mk["ok"]) and {"markup_broken_link", "markup_unclosed_fence"}.issubset(mk_cats)
+
     checks = [
         {"case": "clean_prose", "findings": len(f_clean), "pass": len(f_clean) == 0},
         {"case": "ai_footprints", "findings": len(f_bad), "pass": len(f_bad) >= 3},
@@ -526,6 +543,8 @@ def suite_c_validators(cfg: dict) -> dict:
         {"case": "technical_code_fences_no_fp", "register": r_tech["register"], "score": r_tech["score"], "pass": tech_ok},
         {"case": "docx_structural_checks", "cats": sorted(bs_cats), "pass": struct_ok},
         {"case": "style_profile_roundtrip", "match_score": r_self["voice_drift"]["match_score"], "pass": prof_ok},
+        {"case": "xlsx_structural_checks", "cats": sorted(xl_cats), "pass": xl_ok},
+        {"case": "markdown_fence_and_link", "cats": sorted(mk_cats), "pass": mk_ok},
     ]
     return {"name": "Suite C - Style Compliance & V5.0 Anti-Slop", "pass": all(c["pass"] for c in checks), "checks": checks}
 
@@ -929,6 +948,12 @@ def suite_f_drift_and_active_l5(cfg: dict, db_path: Path) -> dict:
         r3 = engine.record_l5_utility(cid, -10.0, cfg=cfg, db_path=tdb)
         util_ok = (r1["utility"] == 1.5) and (r2["utility"] == 2.0) and (r3["utility"] == 0.3)
     checks.append({"case": "l5_utility_clamp", "pass": util_ok})
+
+    # 5. Non-destructive gc dry-run + 1-cycle stdlib watch smoke check
+    gc_res = maintenance.run_gc({**cfg, "db_path": db_path, "personal_db_path": db_path.with_name("missing_priv.db")}, dry_run=True)
+    checks.append({"case": "gc_dry_run_safe", "near_dups": len(gc_res["near_duplicates"]), "pass": gc_res["dry_run"] and gc_res["public_db"]["exists"]})
+    w_res = maintenance.watch_memory({**cfg, "db_path": db_path, "personal_db_path": db_path.with_name("missing_priv.db")}, interval_sec=0.05, max_cycles=1)
+    checks.append({"case": "watch_single_cycle", "cycles": w_res["cycles"], "pass": w_res["cycles"] == 1})
 
     return {"name": "Suite F - Hygiene drift_scan & Active L5", "pass": all(c["pass"] for c in checks), "checks": checks}
 
