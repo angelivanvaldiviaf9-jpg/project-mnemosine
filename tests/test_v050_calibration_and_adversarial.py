@@ -221,7 +221,8 @@ class TestV050CalibrationAndAdversarial(unittest.TestCase):
             [sys.executable, str(SRC_DIR / "mnemosine" / "validator.py"), "--text", corp.SLOP_EN_DOCS[0][1], "--detect", "--explain"],
             text=True, capture_output=True, encoding="utf-8", timeout=15,
         )
-        self.assertEqual(p_exp.returncode, 0, p_exp.stderr)
+        # SLOP_EN_DOCS[0] also trips the base blacklist opener, so exit code is 1
+        self.assertEqual(p_exp.returncode, 1, p_exp.stderr)
         self.assertIn("[EXPLAIN]", p_exp.stdout)
         self.assertIn("Shortest", p_exp.stdout)
         self.assertIn("pts]", p_exp.stdout)
