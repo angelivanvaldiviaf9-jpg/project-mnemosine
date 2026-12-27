@@ -16,6 +16,7 @@ from urllib.parse import unquote
 import zipfile
 import zlib
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from pathlib import Path
 
 from mnemosine import fsio, style_detect
@@ -31,11 +32,17 @@ if hasattr(sys.stderr, "reconfigure"):
 
 EMOJI_RE = re.compile(
     "["
+    "\U0001F191-\U0001F19A"
+    "\U0001F1E6-\U0001F1FF"
     "\U0001F300-\U0001F6FF"
+    "\U0001F7E0-\U0001F7EB"
     "\U0001F900-\U0001F9FF"
-    "\U0001FA70-\U0001FAFF"
+    "\U0001FA00-\U0001FAFF"
+    "\u231A-\u231B"
+    "\u23E9-\u23FA"
     "\u2600-\u26FF"
     "\u2700-\u27BF"
+    "\u2B50\u2B55"
     "]"
 )
 
@@ -105,7 +112,29 @@ def _decode_xml_for_safety_scan(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def _safe_read_xml_member(zf: zipfile.ZipFile, member_name: str) -> ET.Element:
+def _assert_safe_xml_expat(raw: bytes, member_name: str) -> None:
+    """Rejects DTD/DOCTYPE/ENTITY declarations across any encoding supported by Expat."""
+    ep = expat.ParserCreate()
+
+    def _forbid(*_args) -> None:
+        raise UnverifiableFileError(f"Unsafe XML declaration (DOCTYPE/ENTITY) in {member_name}")
+
+    ep.StartDoctypeDeclHandler = _forbid
+    ep.EntityDeclHandler = _forbid
+    ep.ElementDeclHandler = _forbid
+    ep.AttlistDeclHandler = _forbid
+    ep.NotationDeclHandler = _forbid
+    try:
+        ep.Parse(raw, True)
+    except expat.ExpatError as exc:
+        raise ET.ParseError(str(exc)) from None
+
+
+def _safe_read_xml_member(
+    zf: zipfile.ZipFile,
+    member_name: str,
+    budget: list[int] | None = None,
+) -> ET.Element:
     norm_name = posixpath.normpath(member_name.replace("\\", "/")).lstrip("/")
     if not norm_name or norm_name.startswith("..") or "/../" in f"/{norm_name}/":
         raise UnverifiableFileError(f"Unsafe ZIP member path: {member_name}")
@@ -113,14 +142,17 @@ def _safe_read_xml_member(zf: zipfile.ZipFile, member_name: str) -> ET.Element:
         raw = fh.read(MAX_XML_MEMBER_BYTES + 1)
     if len(raw) > MAX_XML_MEMBER_BYTES:
         raise UnverifiableFileError(f"XML member decompressed beyond {MAX_XML_MEMBER_BYTES} bytes: {norm_name}")
-    decoded = _decode_xml_for_safety_scan(raw)
-    if _UNSAFE_XML_TEXT_RE.search(decoded):
-        raise UnverifiableFileError(f"Unsafe XML declaration (DOCTYPE/ENTITY) in {norm_name}")
+    if budget is not None:
+        budget[0] += len(raw)
+        if budget[0] > MAX_ZIP_UNCOMPRESSED_BYTES:
+            raise UnverifiableFileError(f"ZIP uncompressed size limit exceeded (> {MAX_ZIP_UNCOMPRESSED_BYTES} bytes)")
+    _assert_safe_xml_expat(raw, norm_name)
     return ET.fromstring(raw)
 
 
 def _extract_docx_blocks(path: Path) -> list[tuple[str, str]]:
     blocks = []
+    budget = [0]
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
     with zipfile.ZipFile(path, "r") as zf:
         _validate_zip_limits(zf)
@@ -134,7 +166,7 @@ def _extract_docx_blocks(path: Path) -> list[tuple[str, str]]:
             targets.append((f_name, f"{Path(f_name).stem} p"))
 
         for xml_name, prefix in targets:
-            root = _safe_read_xml_member(zf, xml_name)
+            root = _safe_read_xml_member(zf, xml_name, budget=budget)
             for idx, p in enumerate(root.findall(".//w:p", ns), start=1):
                 txt = "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
                 if txt:
@@ -250,10 +282,12 @@ def _extract_lst_style_sz(lst_el: ET.Element | None, ns: dict[str, str]) -> dict
 
 
 def _resolve_rel_target(base_part: str, target: str) -> str:
-    if target.startswith("/"):
-        return posixpath.normpath(target.lstrip("/"))
-    base_dir = posixpath.dirname(base_part)
-    return posixpath.normpath(posixpath.join(base_dir, target)).lstrip("/")
+    norm_t = (target or "").replace("\\", "/")
+    norm_b = (base_part or "").replace("\\", "/")
+    if norm_t.startswith("/"):
+        return posixpath.normpath(norm_t.lstrip("/")).lstrip("/")
+    base_dir = posixpath.dirname(norm_b)
+    return posixpath.normpath(posixpath.join(base_dir, norm_t)).lstrip("/")
 
 
 def _load_slide_inheritance(
@@ -262,6 +296,7 @@ def _load_slide_inheritance(
     ns: dict[str, str],
     layout_cache: dict[str, tuple[dict, str | None]] | None = None,
     master_cache: dict[str, dict] | None = None,
+    budget: list[int] | None = None,
 ) -> dict:
     info: dict = {
         "layout_ph": {},
@@ -278,7 +313,7 @@ def _load_slide_inheritance(
 
     layout_path = None
     try:
-        rels_root = _safe_read_xml_member(zf, rels_name)
+        rels_root = _safe_read_xml_member(zf, rels_name, budget=budget)
     except (UnverifiableFileError, ET.ParseError, KeyError):
         return info
     for rel in rels_root:
@@ -294,7 +329,7 @@ def _load_slide_inheritance(
         info["layout_ph"], master_path = layout_cache[layout_path]
     else:
         try:
-            layout_root = _safe_read_xml_member(zf, layout_path)
+            layout_root = _safe_read_xml_member(zf, layout_path, budget=budget)
         except (UnverifiableFileError, ET.ParseError, KeyError):
             return info
         layout_ph: dict = {}
@@ -317,7 +352,7 @@ def _load_slide_inheritance(
         )
         if layout_rels in names:
             try:
-                lrels_root = _safe_read_xml_member(zf, layout_rels)
+                lrels_root = _safe_read_xml_member(zf, layout_rels, budget=budget)
                 for rel in lrels_root:
                     if "slidemaster" in (rel.get("Type") or "").lower():
                         cand = _resolve_rel_target(layout_path, rel.get("Target") or "")
@@ -338,7 +373,7 @@ def _load_slide_inheritance(
         return info
 
     try:
-        master_root = _safe_read_xml_member(zf, master_path)
+        master_root = _safe_read_xml_member(zf, master_path, budget=budget)
     except (UnverifiableFileError, ET.ParseError, KeyError):
         return info
     tx_styles = master_root.find("p:txStyles", ns)
@@ -378,10 +413,11 @@ def validate_pptx(path: Path, min_pt: float = 16.0, *, custom_hard_rules: list |
             }
             layout_cache: dict[str, tuple[dict, str | None]] = {}
             master_cache: dict[str, dict] = {}
+            budget = [0]
             for sname in slide_files:
                 snum = int(re.search(r"(\d+)", sname).group(1))
-                root = _safe_read_xml_member(zf, sname)
-                inheritance = _load_slide_inheritance(zf, sname, ns, layout_cache, master_cache)
+                root = _safe_read_xml_member(zf, sname, budget=budget)
+                inheritance = _load_slide_inheritance(zf, sname, ns, layout_cache, master_cache, budget=budget)
                 lang_flagged = False
                 shapes = root.findall(".//p:sp", ns)
                 containers = shapes if shapes else [root]
@@ -616,27 +652,37 @@ def _strip_tex_comment(line: str) -> str:
     return "".join(out)
 
 
+_VERBATIM_TEX_ENVS = frozenset({"verbatim", "verbatim*", "lstlisting", "minted", "comment"})
+_URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]{1,31}:")
+_MD_OPT_TITLE_RE = re.compile(r"""\s+(?:"[^"]*"|'[^']*')\s*$""")
+
+
 def _check_local_target_exists(base_dir: Path, raw_target: str, is_tex_cmd: str = "") -> bool:
-    t = raw_target.strip().strip("<>").strip()
+    stripped = raw_target.strip()
+    is_angle = stripped.startswith("<") and stripped.endswith(">")
+    t = stripped[1:-1].strip() if is_angle else stripped
     if not t:
         return True
-    if not is_tex_cmd and " " in t and not t.startswith('"'):
-        t = t.split(" ", 1)[0]
-    low = t.lower()
-    if low.startswith(("http://", "https://", "mailto:", "file://", "conversation://", "#")):
+    if t.startswith("#") or (_URI_SCHEME_RE.match(t) and not re.match(r"^[a-zA-Z]:[/\\]", t)):
         return True
     if any(ch in t for ch in ("$", "{", "}", "*")):
         return True
-    t = unquote(t.split("#", 1)[0].split("?", 1)[0]).strip()
-    if not t:
-        return True
-    cand = (base_dir / t)
-    if cand.exists():
-        return True
-    if is_tex_cmd == "input" and not cand.suffix and cand.with_suffix(".tex").exists():
-        return True
-    if is_tex_cmd == "includegraphics" and not cand.suffix:
-        return any(cand.with_suffix(ext).exists() for ext in (".png", ".jpg", ".jpeg", ".pdf", ".svg", ".eps"))
+    candidates = [t]
+    if not is_angle and not is_tex_cmd and " " in t:
+        no_title = _MD_OPT_TITLE_RE.sub("", t).strip()
+        candidates = [no_title, t.split(" ", 1)[0]] if no_title else [t.split(" ", 1)[0]]
+    for raw_c in candidates:
+        cleaned = unquote(raw_c.split("#", 1)[0].split("?", 1)[0]).strip()
+        if not cleaned:
+            return True
+        cand = base_dir / cleaned
+        if cand.exists():
+            return True
+        if is_tex_cmd == "input" and not cand.suffix and cand.with_suffix(".tex").exists():
+            return True
+        if is_tex_cmd == "includegraphics" and not cand.suffix:
+            if any(cand.with_suffix(ext).exists() for ext in (".png", ".jpg", ".jpeg", ".pdf", ".svg", ".eps")):
+                return True
     return False
 
 
@@ -644,34 +690,32 @@ def _analyze_markup_structure(path: Path | None, text: str, ext: str) -> list[di
     """Detects unclosed code fences/math/LaTeX envs, orphan refs, and broken local links."""
     findings: list[dict] = []
     lines = text.splitlines()
-    is_tex = ext == ".tex"
-    is_md = ext in (".md", ".rmd")
+    is_tex, is_md = (ext == ".tex"), (ext in (".md", ".rmd"))
     base_dir = path.parent if path is not None else None
-    in_fence = False
-    fence_char = ""
-    fence_line = 0
-    math_count = 0
-    last_math_line = 0
+    in_fence, fence_char, fence_len, fence_line = False, "", 0, 0
+    math_count, last_math_line = 0, 0
     labels: set[str] = set()
     refs: list[tuple[int, str]] = []
     env_stack: list[tuple[int, str]] = []
+    verbatim_env = ""
     has_tex_markers = is_tex or ("\\label{" in text or "\\begin{" in text or "$$" in text)
 
     for ln_no, raw_line in enumerate(lines, start=1):
         line = _strip_tex_comment(raw_line) if is_tex else style_detect.strip_zero_width(raw_line)
         s = line.strip()
         if is_md:
-            m_f = re.match(r"^(```|~~~)", s)
+            m_f = re.match(r"^(`{3,}|~{3,})(.*)$", s)
             if m_f:
-                ch = m_f.group(1)[0]
+                f_tok, f_rest = m_f.group(1), m_f.group(2)
                 if not in_fence:
-                    in_fence, fence_char, fence_line = True, ch, ln_no
-                elif ch == fence_char:
+                    in_fence, fence_char, fence_len, fence_line = True, f_tok[0], len(f_tok), ln_no
+                    continue
+                if f_tok[0] == fence_char and len(f_tok) >= fence_len and not f_rest.strip():
                     in_fence = False
-                continue
+                    continue
             if in_fence:
                 continue
-            scrub_inline = re.sub(r"`[^`\n]*`", " ", line)
+            scrub_inline, _ = style_detect._strip_inline_code(line)
             scrub_esc = scrub_inline.replace(r"\$", "  ")
             hits_dd = scrub_esc.count("$$")
             if hits_dd:
@@ -688,6 +732,13 @@ def _analyze_markup_structure(path: Path | None, text: str, ext: str) -> list[di
                 for mrf in _TEX_REF_RE.finditer(scrub_inline):
                     refs.append((ln_no, mrf.group(1).strip()))
         elif is_tex:
+            if verbatim_env:
+                end_m = re.search(rf"\\end\{{{re.escape(verbatim_env)}\}}", line)
+                if end_m:
+                    if env_stack and env_stack[-1][1] == verbatim_env:
+                        env_stack.pop()
+                    verbatim_env = ""
+                continue
             scrub_esc = line.replace(r"\$", "  ")
             hits_dd = scrub_esc.count("$$")
             if hits_dd:
@@ -706,6 +757,10 @@ def _analyze_markup_structure(path: Path | None, text: str, ext: str) -> list[di
                 kind, env_name = me.group(1), me.group(2)
                 if kind == "begin":
                     env_stack.append((ln_no, env_name))
+                    if env_name in _VERBATIM_TEX_ENVS:
+                        if not re.search(rf"\\end\{{{re.escape(env_name)}\}}", line[me.end():]):
+                            verbatim_env = env_name
+                            break
                 elif not env_stack or env_stack[-1][1] != env_name:
                     findings.append({"category": "latex_unclosed_env", "rule": f"Mismatched \\end{{{env_name}}}", "location": f"line {ln_no}", "snippet": raw_line.strip()[:140]})
                 else:
@@ -729,17 +784,18 @@ def validate_xlsx(path: Path, *, custom_hard_rules: list | None = None) -> dict:
     text_blocks: list[tuple[str, str]] = []
     sheet_count = 0
     try:
+        budget = [0]
         with zipfile.ZipFile(path, "r") as zf:
             _validate_zip_limits(zf)
             names = set(zf.namelist())
             if "xl/workbook.xml" not in names:
                 raise UnverifiableFileError("Missing required xl/workbook.xml in XLSX package")
-            wb_root = _safe_read_xml_member(zf, "xl/workbook.xml")
+            wb_root = _safe_read_xml_member(zf, "xl/workbook.xml", budget=budget)
             s_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
             r_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
             rels_map: dict[str, str] = {}
             if "xl/_rels/workbook.xml.rels" in names:
-                rels_root = _safe_read_xml_member(zf, "xl/_rels/workbook.xml.rels")
+                rels_root = _safe_read_xml_member(zf, "xl/_rels/workbook.xml.rels", budget=budget)
                 for rel in rels_root:
                     rid = rel.get("Id") or ""
                     tgt = rel.get("Target") or ""
@@ -750,7 +806,7 @@ def validate_xlsx(path: Path, *, custom_hard_rules: list | None = None) -> dict:
                 s_name = sh.get("name") or "Sheet"
                 rid = sh.get(f"{r_ns}id") or ""
                 tgt = rels_map.get(rid, "")
-                if tgt in names:
+                if tgt in names and not tgt.startswith(".."):
                     sheets.append((s_name, tgt))
             if not sheets:
                 for n in sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n)):
@@ -761,12 +817,12 @@ def validate_xlsx(path: Path, *, custom_hard_rules: list | None = None) -> dict:
 
             shared: list[str] = []
             if "xl/sharedStrings.xml" in names:
-                ss_root = _safe_read_xml_member(zf, "xl/sharedStrings.xml")
+                ss_root = _safe_read_xml_member(zf, "xl/sharedStrings.xml", budget=budget)
                 for si in ss_root.findall(f".//{s_ns}si"):
                     shared.append("".join(t.text or "" for t in si.findall(f".//{s_ns}t")))
 
             for s_name, s_path in sheets:
-                s_root = _safe_read_xml_member(zf, s_path)
+                s_root = _safe_read_xml_member(zf, s_path, budget=budget)
                 has_data = False
                 for cell in s_root.findall(f".//{s_ns}c"):
                     c_ref = cell.get("r") or "?"
@@ -783,8 +839,12 @@ def validate_xlsx(path: Path, *, custom_hard_rules: list | None = None) -> dict:
                         findings.append({"category": "xlsx_formula_error", "rule": f"Formula/cell error '{v_txt or 'ERROR'}'", "location": f"{s_name}!{c_ref}", "snippet": f"{s_name}!{c_ref}: {v_txt or c_type}"})
                     elif c_type == "s" and v_txt.isdigit():
                         idx = int(v_txt)
-                        if 0 <= idx < len(shared) and shared[idx].strip():
-                            text_blocks.append((f"{s_name}!{c_ref}", shared[idx]))
+                        if 0 <= idx < len(shared):
+                            s_val = shared[idx]
+                            if s_val.strip() in _XLSX_ERROR_VALUES:
+                                findings.append({"category": "xlsx_formula_error", "rule": f"Formula/cell error '{s_val.strip()}'", "location": f"{s_name}!{c_ref}", "snippet": f"{s_name}!{c_ref}: {s_val.strip()}"})
+                            elif s_val.strip():
+                                text_blocks.append((f"{s_name}!{c_ref}", s_val))
                     elif is_txt:
                         text_blocks.append((f"{s_name}!{c_ref}", is_txt))
                     elif c_type == "str" and v_txt:
@@ -801,6 +861,7 @@ def validate_xlsx(path: Path, *, custom_hard_rules: list | None = None) -> dict:
 def _validate_ooxml_minimal(path: Path, ext: str) -> dict:
     kind = ext.lstrip(".")
     try:
+        budget = [0]
         with zipfile.ZipFile(path, "r") as zf:
             _validate_zip_limits(zf)
             names = set(zf.namelist())
@@ -813,10 +874,21 @@ def _validate_ooxml_minimal(path: Path, ext: str) -> dict:
                 if "xl/workbook.xml" not in names:
                     raise UnverifiableFileError("Missing required xl/workbook.xml in XLSX package")
                 targets = ["xl/workbook.xml"]
-                sheets = sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
+                sheets: list[str] = []
+                if "xl/_rels/workbook.xml.rels" in names:
+                    rels_root = _safe_read_xml_member(zf, "xl/_rels/workbook.xml.rels", budget=budget)
+                    for rel in rels_root:
+                        if "worksheet" in (rel.get("Type") or "").lower():
+                            cand = _resolve_rel_target("xl/workbook.xml", rel.get("Target") or "")
+                            if cand in names and not cand.startswith(".."):
+                                sheets.append(cand)
+                if not sheets:
+                    sheets = sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
                 if not sheets:
                     raise UnverifiableFileError("XLSX contains no worksheets")
                 targets.extend(sheets)
+                if "xl/sharedStrings.xml" in names:
+                    targets.append("xl/sharedStrings.xml")
             else:
                 targets = sorted(
                     [n for n in names if re.match(r"ppt/slides/slide\d+\.xml$", n)],
@@ -825,7 +897,7 @@ def _validate_ooxml_minimal(path: Path, ext: str) -> dict:
                 if not targets:
                     raise UnverifiableFileError("PPTX contains no slides")
             for member in targets:
-                _safe_read_xml_member(zf, member)
+                _safe_read_xml_member(zf, member, budget=budget)
     except _OOXML_ERRORS as exc:
         return {
             "file": str(path),
@@ -1024,8 +1096,16 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
+        active_cfg = None
+        if args.build_style_profile or args.style_profile or args.custom_rules:
+            try:
+                from mnemosine.config import load_config
+
+                active_cfg = load_config()
+            except Exception:
+                active_cfg = None
         if args.build_style_profile:
-            prof = style_detect.build_style_profile([Path(args.build_style_profile)])
+            prof = style_detect.build_style_profile([Path(args.build_style_profile)], cfg=active_cfg)
             payload = json.dumps(prof, ensure_ascii=False, indent=2) + "\n"
             if args.out:
                 fsio.atomic_write_text(Path(args.out), payload)
@@ -1034,8 +1114,8 @@ def main() -> None:
                 print(payload, end="")
             sys.exit(0)
 
-        loaded_profile = style_detect.load_style_profile(Path(args.style_profile)) if args.style_profile else None
-        loaded_rules = style_detect.load_custom_rules(Path(args.custom_rules)) if args.custom_rules else None
+        loaded_profile = style_detect.load_style_profile(Path(args.style_profile), cfg=active_cfg) if args.style_profile else None
+        loaded_rules = style_detect.load_custom_rules(Path(args.custom_rules), cfg=active_cfg) if args.custom_rules else None
 
         if args.compare:
             b_path, a_path = args.compare
