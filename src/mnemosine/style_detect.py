@@ -287,3 +287,189 @@ def _punct_rates(text: str, total_words: int) -> dict[str, float]:
         "colon": round(text.count(":") / denom, 2), "paren": round((text.count("(") + text.count(")")) / (2.0 * denom), 2),
         "question": round(text.count("?") / denom, 2), "exclamation": round(text.count("!") / denom, 2),
     }
+
+
+def analyze_prose(
+    blocks: list[tuple[str, str]],
+    *,
+    lang: str = "auto",
+    register: str = "auto",
+    file_ext: str = "",
+    style_profile: dict | None = None,
+    custom_slop_tics: list[tuple] | None = None,
+) -> dict:
+    """Runs bilingual anti-slop, burstiness, MATTR, repetition, and paragraph rhythm analysis."""
+    req_lang = str(lang or "auto").strip().lower()
+    req_reg = str(register or "auto").strip().lower()
+    if req_lang not in VALID_LANGS:
+        raise ValueError(f"Invalid lang {lang!r}; expected one of {VALID_LANGS}")
+    if req_reg not in VALID_REGISTERS:
+        raise ValueError(f"Invalid register {register!r}; expected one of {VALID_REGISTERS}")
+
+    info = extract_prose_blocks(blocks)
+    paragraphs = info["paragraphs"]
+    full_text = " ".join(t for _, t in info["prose_blocks"])
+    det_lang = detect_language(full_text) if req_lang == "auto" else req_lang
+    det_reg = detect_register(info, file_ext=file_ext) if req_reg == "auto" else req_reg
+    rp = REGISTER_PROFILES[det_reg]
+    scale = float(rp["tic_scale"])
+
+    findings: list[dict] = []
+    weighted_tics = 0.0
+    sent_lengths: list[int] = []
+    para_lengths: list[int] = []
+    para_openers: list[tuple[str, str, str]] = []
+    content_tokens: list[str] = []
+    all_tokens_lc: list[str] = []
+    ordinal_starts: list[tuple[str, str, str]] = []
+    connectors_seen: dict[str, list[tuple[str, str]]] = {}
+    triads_seen: list[tuple[str, str, str]] = []
+    stops = STOPWORDS_ES if det_lang == "es" else (STOPWORDS_EN if det_lang == "en" else (STOPWORDS_ES | STOPWORDS_EN))
+
+    tics: list[tuple] = []
+    if det_lang in ("es", "mixed"):
+        tics.extend(STRUCTURAL_TICS_ES)
+    if det_lang in ("en", "mixed"):
+        tics.extend(STRUCTURAL_TICS_EN)
+    if custom_slop_tics:
+        tics.extend(custom_slop_tics)
+
+    conn_res = []
+    if det_lang in ("es", "mixed"):
+        conn_res.append(_CONNECTORS_ES_RE)
+    if det_lang in ("en", "mixed"):
+        conn_res.append(_CONNECTORS_EN_RE)
+
+    for loc, txt in paragraphs:
+        pw = _WORD_RE.findall(txt)
+        all_tokens_lc.extend(w.lower() for w in pw)
+        if len(pw) < 4:
+            continue
+        content_tokens.extend(w.lower() for w in pw if len(w) > 2 and _norm_basic(w) not in stops)
+        if len(pw) >= 15:
+            para_lengths.append(len(pw))
+        if len(pw) >= 6:
+            para_openers.append((loc, " ".join(_norm_basic(w) for w in pw[:2]), txt[:140]))
+
+        sents = split_sentences(txt)
+        prev_first, run_len, run_loc = "", 0, loc
+        for s in sents:
+            sw = _WORD_RE.findall(s)
+            if len(sw) >= 4:
+                sent_lengths.append(len(sw))
+                first = _norm_basic(sw[0])
+                if first and first == prev_first:
+                    run_len += 1
+                else:
+                    if run_len >= 3:
+                        weighted_tics += 2.5 * scale
+                        findings.append({"location": run_loc, "type": "repeated_opener", "rule": f"3+ consecutive sentences start with '{prev_first}'", "match": prev_first, "snippet": s[:140], "hint": "Vary the opening word or combine two short sentences."})
+                    prev_first, run_len, run_loc = first, 1, loc
+        if run_len >= 3:
+            weighted_tics += 2.5 * scale
+            findings.append({"location": run_loc, "type": "repeated_opener", "rule": f"3+ consecutive sentences start with '{prev_first}'", "match": prev_first, "snippet": txt[:140], "hint": "Vary the opening word across consecutive sentences."})
+
+        semi_cnt = txt.count(";")
+        if semi_cnt >= int(rp["semicolon_min"]):
+            weighted_tics += 3.5 * scale
+            findings.append({"location": loc, "type": "serial_symmetry", "rule": f"Long chain with {semi_cnt} semicolons in one block", "match": f"{semi_cnt} semicolons", "snippet": txt[:140], "hint": "Break chained clauses into shorter sentences."})
+
+        m_ord = _ORDINAL_START_RE.match(txt)
+        if m_ord:
+            ordinal_starts.append((loc, m_ord.group(0), txt[:140]))
+
+        for tic_item in tics:
+            t_type, t_weight, t_rule, t_re = tic_item[0], float(tic_item[1]), tic_item[2], tic_item[3]
+            t_hint = tic_item[4] if len(tic_item) > 4 else "Rewrite with concrete, direct phrasing."
+            t_lang = tic_item[5] if len(tic_item) > 5 else "all"
+            if t_lang not in ("all", det_lang) and det_lang != "mixed":
+                continue
+            for m in t_re.finditer(txt):
+                weighted_tics += t_weight * scale
+                findings.append({"location": loc, "type": t_type, "rule": t_rule, "match": m.group(0)[:80], "snippet": txt[:140], "hint": t_hint})
+
+        for c_re in conn_res:
+            for mc in c_re.finditer(txt):
+                key = re.sub(r"\s+", " ", mc.group(1).lower())
+                connectors_seen.setdefault(key, []).append((loc, txt[:140]))
+
+        for mt in _FORCED_TRIAD_RE.finditer(txt):
+            w1, w2, w3 = mt.group(1), mt.group(2), mt.group(3)
+            if not (w1[0].isupper() and w2[0].isupper() and w3[0].isupper()):
+                triads_seen.append((loc, mt.group(0)[:80], txt[:140]))
+
+    for key, occ in connectors_seen.items():
+        if len(occ) >= 3:
+            for loc, frag in occ[2:]:
+                weighted_tics += 2.5 * scale
+                findings.append({"location": loc, "type": "repeated_connector", "rule": f"Connector '{key}' repeated {len(occ)} times", "match": key, "snippet": frag, "hint": "Cut redundant transitions or vary sentence flow."})
+
+    if len(ordinal_starts) >= 2:
+        for loc, ini, frag in ordinal_starts:
+            weighted_tics += 2.5 * scale
+            findings.append({"location": loc, "type": "serial_symmetry", "rule": "Consecutive blocks use symmetric ordinal openers", "match": ini, "snippet": frag, "hint": "Lead each block with its subject instead of ordinal labels."})
+
+    triad_min = int(rp["triad_min"])
+    if len(triads_seen) >= triad_min:
+        for loc, hit, frag in triads_seen[triad_min - 1 :]:
+            weighted_tics += 2.0 * scale
+            findings.append({"location": loc, "type": "forced_triad", "rule": f"Frequent rule-of-three padding ({len(triads_seen)} triads)", "match": hit, "snippet": frag, "hint": "Keep only the essential items or give one concrete example."})
+
+    opener_counts = Counter(op for _, op, _ in para_openers if op)
+    for op, cnt in opener_counts.items():
+        if cnt >= 3:
+            hits = [(loc, frag) for loc, o, frag in para_openers if o == op]
+            weighted_tics += 2.5 * scale
+            findings.append({"location": hits[2][0], "type": "repeated_opener", "rule": f"{cnt} paragraphs open with '{op}'", "match": op, "snippet": hits[2][1], "hint": "Diversify paragraph openings across sections."})
+
+    words_analyzed = len(all_tokens_lc)
+    para_cv = _cv(para_lengths) if len(para_lengths) >= 4 else 0.0
+    min_para_cv = float(rp["min_para_cv"])
+    if min_para_cv > 0.0 and len(para_lengths) >= 4 and para_cv < min_para_cv:
+        weighted_tics += 3.0 * scale
+        findings.append({"location": paragraphs[0][0], "type": "paragraph_monotony", "rule": f"Uniform paragraph lengths (CV {para_cv:.2f} < {min_para_cv:.2f})", "match": f"CV={para_cv:.2f}", "snippet": f"{len(para_lengths)} paragraphs average {sum(para_lengths)/len(para_lengths):.1f} words", "hint": "Mix short punchy paragraphs with longer analytical ones."})
+
+    sent_cv = _cv(sent_lengths)
+    avg_sent = (sum(sent_lengths) / len(sent_lengths)) if sent_lengths else 0.0
+    mattr = compute_mattr(all_tokens_lc, window=50)
+    punct = _punct_rates(full_text, words_analyzed)
+
+    if words_analyzed < 30 and not findings:
+        return {
+            "score": None, "level": "INSUFFICIENT_TEXT", "insufficient_text": True,
+            "detected_lang": det_lang, "register": det_reg,
+            "words_analyzed": words_analyzed, "sentences_analyzed": len(sent_lengths),
+            "paragraphs_analyzed": len(para_lengths), "avg_sentence_words": round(avg_sent, 1),
+            "sentence_cv": round(sent_cv, 3), "paragraph_cv": round(para_cv, 3),
+            "mattr": round(mattr, 3) if mattr is not None else None,
+            "tics_per_100w": 0.0, "score_breakdown": {}, "repeated_trigrams": [],
+            "slop_findings": [], "punct_per_100w": punct,
+        }
+
+    trigram_min = int(rp["trigram_min"])
+    trigrams = Counter(" ".join(content_tokens[i : i + 3]) for i in range(max(0, len(content_tokens) - 2)))
+    rep_tri = [(tg, cnt) for tg, cnt in trigrams.most_common(10) if cnt >= trigram_min]
+    excess_tri = sum(cnt - (trigram_min - 1) for _, cnt in rep_tri)
+
+    tics_score = max(0.0, min(64.0, 64.0 - (weighted_tics / max(words_analyzed / 100.0, 1.0)) * 7.2))
+    burst_score = min(20.0, (sent_cv / float(rp["target_cv"])) * 20.0) if len(sent_lengths) >= 3 else (14.0 if not findings else 12.0)
+    tri_pts = max(0.0, 8.0 - excess_tri * 1.5)
+    mattr_pts = min(8.0, (mattr / float(rp["mattr_target"])) * 8.0) if mattr is not None else 6.0
+    score = round(max(0.0, min(100.0, tics_score + burst_score + tri_pts + mattr_pts)), 1)
+    level = "NATURAL" if score >= float(rp["natural_min"]) else ("REVIEW_RHYTHM" if score >= float(rp["review_min"]) else "AI_TEMPLATE")
+
+    result = {
+        "score": score, "level": level, "insufficient_text": False,
+        "detected_lang": det_lang, "register": det_reg,
+        "words_analyzed": words_analyzed, "sentences_analyzed": len(sent_lengths),
+        "paragraphs_analyzed": len(para_lengths), "avg_sentence_words": round(avg_sent, 1),
+        "sentence_cv": round(sent_cv, 3), "paragraph_cv": round(para_cv, 3),
+        "mattr": round(mattr, 3) if mattr is not None else None,
+        "tics_per_100w": round((len(findings) / max(1, words_analyzed)) * 100.0, 2),
+        "score_breakdown": {"tics": round(tics_score, 1), "burstiness": round(burst_score, 1), "trigrams": round(tri_pts, 1), "mattr": round(mattr_pts, 1)},
+        "repeated_trigrams": [{"trigram": tg, "count": cnt} for tg, cnt in rep_tri],
+        "slop_findings": findings, "punct_per_100w": punct,
+    }
+    if style_profile is not None:
+        raise NotImplementedError("style_profile comparison is enabled in Phase 2.")
+    return result
