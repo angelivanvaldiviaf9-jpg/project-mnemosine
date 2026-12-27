@@ -61,33 +61,7 @@ _PRIV_UID_RE = re.compile(r"\bpriv:[a-f0-9]{16}(?::\d+)?\b", re.I)
 
 
 def _is_personal_queue_entry(obj: dict | None, text: str, cfg: dict | None = None) -> bool:
-    if isinstance(obj, dict):
-        if str(obj.get("compartment") or "").strip().lower() == "personal":
-            return True
-        if bool(obj.get("is_personal")):
-            return True
-        path_val = str(obj.get("path") or obj.get("file") or "").replace("\\", "/").strip()
-        if path_val:
-            p_low = engine.normalize_text(path_val)
-            if _PERSONAL_PATH_RE.search(p_low) or any(
-                pref in p_low for pref in engine._PERSONAL_STEM_PREFIXES
-            ):
-                return True
-    norm_txt = engine.normalize_text(engine.strip_zero_width(text))
-    if not norm_txt:
-        return False
-    if any(pk in norm_txt for pk in PERSONAL_SKIP_HINTS):
-        return True
-    if _PERSONAL_PATH_RE.search(norm_txt) or _PRIV_UID_RE.search(norm_txt):
-        return True
-    if any(pref in norm_txt for pref in engine._PERSONAL_STEM_PREFIXES):
-        return True
-    if cfg:
-        for raw_pat in (cfg.get("compartments") or {}).get("personal") or ():
-            pat = engine.normalize_text(str(raw_pat).replace("\\", "/").strip())
-            if pat and pat in norm_txt:
-                return True
-    return False
+    return engine.security.is_personal_queue_entry(obj, text, cfg=cfg, extra_hints=PERSONAL_SKIP_HINTS)
 
 
 def is_correction_signal(msg: str, cfg: dict | None = None) -> bool:
@@ -1229,146 +1203,149 @@ def process_consolidation_queue(
     if not q_path.exists():
         return {"status": "empty_queue", "processed": 0, "skipped_corrupt": 0, "skipped_personal": 0, "remaining": 0}
 
-    processed_counts: Counter[str] = Counter()
-    discard_personal_counts: Counter[str] = Counter()
-    discard_consolidated_counts: Counter[str] = Counter()
-    texts: list[str] = []
-    seen_cids: set[str] = set()
-    cur_chars = 0
-    skipped_corrupt = 0
-    skipped_personal = 0
-    read_bytes = 0
-    engine._write_runtime_meta(q_path.parent, cfg=cfg)
-    with fsio.file_lock(q_path, timeout=2.0):
-        if not q_path.exists():
-            return {"status": "empty_queue", "processed": 0, "skipped_corrupt": 0, "skipped_personal": 0, "remaining": 0}
-        with q_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
-            while read_bytes < MAX_QUEUE_SCAN_BYTES:
-                line = fh.readline(min(65536, MAX_QUEUE_SCAN_BYTES - read_bytes))
-                if not line:
-                    break
-                line_bytes = len(line.encode("utf-8", errors="ignore"))
-                if read_bytes + line_bytes >= MAX_QUEUE_SCAN_BYTES and not line.endswith("\n"):
-                    break
-                read_bytes += line_bytes
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    obj = json.loads(stripped)
-                except json.JSONDecodeError:
-                    skipped_corrupt += 1
-                    continue
-                if not isinstance(obj, dict):
-                    skipped_corrupt += 1
-                    continue
-                fp = _queue_entry_fingerprint(obj, stripped)
-                if obj.get("consolidated") is True:
-                    discard_consolidated_counts[fp] += 1
-                    continue
-                txt = engine.strip_zero_width(str(obj.get("text") or "")).strip()
-                if not txt:
-                    continue
-                if _is_personal_queue_entry(obj, txt, cfg=cfg):
-                    skipped_personal += 1
-                    discard_personal_counts[fp] += 1
-                    continue
-                is_new_fp = fp not in processed_counts
-                add_chars = (len(txt) + (1 if texts else 0)) if is_new_fp else 0
-                if texts and (len(texts) >= max(1, int(max_batch_items)) or (is_new_fp and cur_chars + add_chars > max(1, int(max_batch_chars)))):
-                    break
-                processed_counts[fp] += 1
-                cid_val = str(obj.get("conversation_id") or "").strip()
-                if cid_val and cid_val.lower() != "unknown":
-                    seen_cids.add(cid_val)
-                if is_new_fp:
-                    texts.append(txt)
-                    cur_chars += add_chars
+    worker_lock = q_path.with_name(q_path.name + ".worker")
+    with fsio.file_lock(worker_lock, timeout=15.0):
+        processed_counts: Counter[str] = Counter()
+        discard_personal_counts: Counter[str] = Counter()
+        discard_consolidated_counts: Counter[str] = Counter()
+        texts: list[str] = []
+        seen_cids: set[str] = set()
+        cur_chars = 0
+        skipped_corrupt = 0
+        skipped_personal = 0
+        read_bytes = 0
+        if queue_path is None:
+            engine._write_runtime_meta(q_path.parent, cfg=cfg)
+        with fsio.file_lock(q_path, timeout=2.0):
+            if not q_path.exists():
+                return {"status": "empty_queue", "processed": 0, "skipped_corrupt": 0, "skipped_personal": 0, "remaining": 0}
+            with q_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+                while read_bytes < MAX_QUEUE_SCAN_BYTES:
+                    line = fh.readline(min(65536, MAX_QUEUE_SCAN_BYTES - read_bytes))
+                    if not line:
+                        break
+                    line_bytes = len(line.encode("utf-8", errors="ignore"))
+                    if read_bytes + line_bytes >= MAX_QUEUE_SCAN_BYTES and not line.endswith("\n"):
+                        break
+                    read_bytes += line_bytes
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        obj = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        skipped_corrupt += 1
+                        continue
+                    if not isinstance(obj, dict):
+                        skipped_corrupt += 1
+                        continue
+                    fp = _queue_entry_fingerprint(obj, stripped)
+                    if obj.get("consolidated") is True:
+                        discard_consolidated_counts[fp] += 1
+                        continue
+                    txt = engine.strip_zero_width(str(obj.get("text") or "")).strip()
+                    if not txt:
+                        continue
+                    if _is_personal_queue_entry(obj, txt, cfg=cfg):
+                        skipped_personal += 1
+                        discard_personal_counts[fp] += 1
+                        continue
+                    is_new_fp = fp not in processed_counts
+                    add_chars = (len(txt) + (1 if texts else 0)) if is_new_fp else 0
+                    if texts and (len(texts) >= max(1, int(max_batch_items)) or (is_new_fp and cur_chars + add_chars > max(1, int(max_batch_chars)))):
+                        break
+                    processed_counts[fp] += 1
+                    cid_val = str(obj.get("conversation_id") or "").strip()
+                    if cid_val and cid_val.lower() != "unknown":
+                        seen_cids.add(cid_val)
+                    if is_new_fp:
+                        texts.append(txt)
+                        cur_chars += add_chars
 
-    discard_total = discard_personal_counts + discard_consolidated_counts
-    if not texts:
-        if discard_total and not dry_run and not extract_only:
-            _drain_queue_file(q_path, discard_total)
+        discard_total = discard_personal_counts + discard_consolidated_counts
+        if not texts:
+            if discard_total and not dry_run and not extract_only:
+                _drain_queue_file(q_path, discard_total)
+            return {
+                "status": "no_pending_public_items",
+                "processed": 0,
+                "skipped_corrupt": skipped_corrupt,
+                "skipped_personal": skipped_personal,
+            }
+
+        delimited = wrap_untrusted_data("\n".join(texts))
+        if not delimited:
+            return {
+                "status": "no_valid_excerpt",
+                "processed": 0,
+                "skipped_corrupt": skipped_corrupt,
+                "skipped_personal": skipped_personal,
+            }
+        cand_block, allowed_uids = build_supersedes_candidates(delimited, cfg)
+        model_input = f"{delimited}\n\n{cand_block}" if cand_block else delimited
+
+        if extract_only:
+            return {
+                "mode": "extract_only_batch_queue",
+                "source": source,
+                "queue_count": len(texts),
+                "system_prompt": CONSOLIDATOR_SYSTEM_PROMPT,
+                "delimited_excerpt": delimited,
+                "supersedes_candidates": sorted(allowed_uids),
+                "supersedes_block": cand_block,
+                "skipped_corrupt": skipped_corrupt,
+                "skipped_personal": skipped_personal,
+            }
+
+        if apply_json_raw is not None:
+            raw_res = _parse_json_output(apply_json_raw)
+        elif analyzer_fn is not None:
+            raw_res = analyzer_fn(model_input)
+        elif legacy_ollama:
+            raw_res = analyze_excerpt(model_input, cfg)
+        else:
+            raw_res = analyze_with_cloud(model_input)
+
+        if not isinstance(raw_res, dict) or not any(
+            k in raw_res for k in ("new_facts", "dpo_pairs", "antibodies")
+        ):
+            raise ValueError("Consolidation JSON missing required schema keys (new_facts, dpo_pairs, antibodies).")
+
+        validated = validate_consolidation_output(
+            raw_res,
+            allow_personal=False,
+            allowed_supersedes_uids=allowed_uids,
+        )
+        if dry_run:
+            return {
+                "status": "dry_run",
+                "processed": sum(processed_counts.values()),
+                "skipped_corrupt": skipped_corrupt,
+                "skipped_personal": skipped_personal,
+                "result": validated,
+            }
+
+        eff_session_id = session_id or (next(iter(seen_cids)) if len(seen_cids) == 1 else "")
+        write_summary = append_to_inbox(
+            source,
+            validated,
+            cfg,
+            allow_personal=False,
+            promote_l5=promote_l5,
+            session_id=eff_session_id,
+            allowed_supersedes_uids=allowed_uids,
+        )
+
+        remaining = _drain_queue_file(q_path, processed_counts + discard_total)
         return {
-            "status": "no_pending_public_items",
-            "processed": 0,
-            "skipped_corrupt": skipped_corrupt,
-            "skipped_personal": skipped_personal,
-        }
-
-    delimited = wrap_untrusted_data("\n".join(texts))
-    if not delimited:
-        return {
-            "status": "no_valid_excerpt",
-            "processed": 0,
-            "skipped_corrupt": skipped_corrupt,
-            "skipped_personal": skipped_personal,
-        }
-    cand_block, allowed_uids = build_supersedes_candidates(delimited, cfg)
-    model_input = f"{delimited}\n\n{cand_block}" if cand_block else delimited
-
-    if extract_only:
-        return {
-            "mode": "extract_only_batch_queue",
-            "source": source,
-            "queue_count": len(texts),
-            "system_prompt": CONSOLIDATOR_SYSTEM_PROMPT,
-            "delimited_excerpt": delimited,
-            "supersedes_candidates": sorted(allowed_uids),
-            "supersedes_block": cand_block,
-            "skipped_corrupt": skipped_corrupt,
-            "skipped_personal": skipped_personal,
-        }
-
-    if apply_json_raw is not None:
-        raw_res = _parse_json_output(apply_json_raw)
-    elif analyzer_fn is not None:
-        raw_res = analyzer_fn(model_input)
-    elif legacy_ollama:
-        raw_res = analyze_excerpt(model_input, cfg)
-    else:
-        raw_res = analyze_with_cloud(model_input)
-
-    if not isinstance(raw_res, dict) or not any(
-        k in raw_res for k in ("new_facts", "dpo_pairs", "antibodies")
-    ):
-        raise ValueError("Consolidation JSON missing required schema keys (new_facts, dpo_pairs, antibodies).")
-
-    validated = validate_consolidation_output(
-        raw_res,
-        allow_personal=False,
-        allowed_supersedes_uids=allowed_uids,
-    )
-    if dry_run:
-        return {
-            "status": "dry_run",
+            "status": "drained",
             "processed": sum(processed_counts.values()),
+            "remaining": remaining,
             "skipped_corrupt": skipped_corrupt,
             "skipped_personal": skipped_personal,
+            "write": write_summary,
             "result": validated,
         }
-
-    eff_session_id = session_id or (next(iter(seen_cids)) if len(seen_cids) == 1 else "")
-    write_summary = append_to_inbox(
-        source,
-        validated,
-        cfg,
-        allow_personal=False,
-        promote_l5=promote_l5,
-        session_id=eff_session_id,
-        allowed_supersedes_uids=allowed_uids,
-    )
-
-    remaining = _drain_queue_file(q_path, processed_counts + discard_total)
-    return {
-        "status": "drained",
-        "processed": sum(processed_counts.values()),
-        "remaining": remaining,
-        "skipped_corrupt": skipped_corrupt,
-        "skipped_personal": skipped_personal,
-        "write": write_summary,
-        "result": validated,
-    }
 
 
 def main() -> None:
