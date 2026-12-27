@@ -58,6 +58,7 @@ file (the "config base"). All other relative paths below (`memory_dir`,
 | `sqlite_synchronous` | `FULL` | SQLite `PRAGMA synchronous` (`OFF`/`NORMAL`/`FULL`/`EXTRA`). Lower = faster, less crash-safe. |
 | `dirty_check_cooldown_sec` | `5.0` | Minimum seconds between mtime/size dirty-checks on hot reads (`>= 0`). |
 | `consolidation_queue_threshold` | `8` | Pending queue items at which the `SessionStart` hook prints the `--batch-queue` reminder. |
+| `drift_extra_roots` | `[]` | Extra repository roots (resolved relative to `workspace_root`) checked by `drift_scan` for cross-repo path references. |
 | `retrieval_log_path` | `""` (disabled) | Optional JSONL append log of retrieval events (tool, query length, result ids, latency; never the query text). |
 
 ## Environment variables

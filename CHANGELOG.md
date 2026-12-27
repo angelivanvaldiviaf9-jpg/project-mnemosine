@@ -44,15 +44,46 @@ semantic versioning.
   `REVIEW_RHYTHM`, fails and updates public L5 utility on `AI_TEMPLATE` /
   below `validator_min_score`, and applies `custom_validator_rules_path`
   `hard_rules` when `profile == "academic"`.
-- Calibration corpus (`8` bilingual multi-paragraph docs, `55.9` pt gap between
-  human and slop), hostile adversarial suites, and `4` new Suite C checks in
-  `benchmark.py`.
+- Calibration corpus (`36` bilingual documents covering academic EN/ES, slop
+  EN/ES, heavy tech reports with code/tables/logs, technical Spanglish, and
+  short 35-65 word summaries; `59.9` pt mean gap, `47.9` pt min gap), hostile
+  adversarial suites, and Suite C/F checks in `benchmark.py`.
+- `--explain` flag in `style_detect.py` and `validator.py` printing the 4 score
+  component breakdowns, shortest/longest sentence extremes, and the exact
+  offending sentence + estimated points lost per penalty.
+- Structural `.xlsx` validator (`xlsx_empty_sheet`, `xlsx_formula_error` with
+  `Sheet!Cell` location, safe XML/ZIP checks) and Markdown/LaTeX markup checks
+  (`markup_unclosed_fence`, `markup_unclosed_math`, `markup_broken_link`,
+  `latex_orphan_ref`, `latex_unclosed_env`); `.xlsx` and `.tex` added to
+  `post_write_check.py`.
+- Non-destructive `mnemosine gc` subcommand (`FTS5 optimize`,
+  `wal_checkpoint(TRUNCATE)`, `VACUUM`, `historical` archival of stale
+  low-utility L5 entries, Jaccard near-duplicate `supersedes` report, and
+  `--prune-runtime-state` for orphaned temp dirs).
+- Zero-dependency `mnemosine watch` polling watcher reusing incremental
+  dirty-checking (`--interval`, `--max-cycles`, fail-closed `--personal`).
+- Extended `mnemosine doctor` from `7` to `11` checks (`db_health_and_fts5`,
+  `mcp_tools_budget`, `memory_symlink_isolation`,
+  `hook_latency_and_runtime_state`) with an ASCII health summary table.
+- Optional `drift_extra_roots` config key for resolving cross-repo paths plus
+  1st-level mentioned subproject resolution in `drift_scan` (`papelera/` and
+  `__pycache__/` skipped).
 
 ### Fixed
 
+- `resolve_runtime_dir()` keeps state inside temporary run roots when
+  `db_path` lives under OS temp (eliminating leaked `%TEMP%\mnemosine_state`
+  folders from tests/benchmarks) and writes `runtime_meta.json` for safe GC.
+- `mnemosine doctor` probes MCP with `record_telemetry=False` so synthetic
+  isolation denials no longer pollute `mcp_telemetry.jsonl`.
+- `_sync_dirty_files_if_needed()` skips `_apply_supersedes` when only `mtime`
+  changed without SHA-256 content changes, short-circuits `PRAGMA table_info`
+  when `user_version >= 3`, and `_record_usage()` deduplicates chunk IDs.
 - ReDoS alternation guard now tracks exact group start indices (including
   non-capturing `(?:...)`) so patterns like `(|foo)+` and `(a|aa)+` are always
   rejected.
+- `maintenance.py` skips symlink children during temp state pruning and probes
+  renamed `personal/` directory targets in `check_memory_symlinks()`.
 - `repeated_opener` reports the first sentence snippet of the run instead of
   the sentence that broke the run.
 - `load_style_profile` rejects non-finite or boolean values inside `mattr` and

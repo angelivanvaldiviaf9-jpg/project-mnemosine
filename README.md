@@ -33,7 +33,7 @@ flowchart TD
 ### Layer Breakdown
 - **L1 (Lightweight Router):** Keeps startup context under 85 tokens (`<= 340` chars) while routing agents to exact compartments, operational cognitive preferences (`cognitive-profile.md`), progressive skills, and a 1-line `--batch-queue` alert when pending consolidation items reach threshold (`8`).
 - **L2 (Lossless Hybrid Engine):** Indexes Markdown (including atomic row-by-row `antibodies.md` splitting) and JSONL by section headers with `mtime_ns` + `size` fail-soft dirty-checking (`user_version=3`, configurable `dirty_check_cooldown_sec: 5.0`), partial index `idx_chunks_supersedes` (batched SQL-indexed `supersedes` resolution), `write_tx` (`BEGIN IMMEDIATE`), SHA-256 incremental updates, exact per-chunk line ranges, and 4 memory scopes (`one_off`, `recurring`, `global_rule`, `contextual_exception`). Runs single-JOIN `SQLite FTS5` reusing precomputed `text_norm` (skipping `embedding` when vectors are off, prefix wildcard `*` matching for `len >= 4`, `text_norm` LIKE fallback), active-first filtering (keeping `pending` chunks that carry `supersedes`), dynamic score-gap cutoff (`0.42` ratio / `0.28` floor), WAL-safe fast `_record_usage` (`NORMAL` only on `wal`, `FULL` on rollback), compact TSV 8-column `search_index` with `preview_only` SQL projection and boundary/casefold-safe heading stripping, lossless `(path, validity, compartment)` overlap trimming, cross-tool `seen_chunks` stubs warmed by `get_details` (never caching `personal` or truncated chunks, invalidated on `validity`/`scope`/`heading`/`text` change), `one_off` half-life forgetting decay, active reuse reinforcement, `max_per_file=2` deduplication, and `search_index` -> `get_details` 2-step progressive disclosure, while physically isolating `personal` in `mnemosine_personal.db` and scrubbing secrets on every write.
-- **L3 (Style Compliance Validator & Hooks):** Enforces deterministic rules via zero-dependency validators (`.docx` body + headers/footers + fake TOC/callout structural checks, `.pptx` font size `>= 16 pt` with layout/master inheritance and language-mismatch check, `.java` Allman braces ignoring `/* ... */` multiline comments, OOXML/ZIP bomb & XXE checks returning `UNVERIFIABLE` on invalid packages), bilingual (EN/ES) anti-slop and rhythm detection (`style_detect.py`: burstiness, paragraph monotony, O(N) MATTR, forced triads, hedging, register presets, voice baselines, ReDoS-guarded custom rules, `--compare`), and runtime lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse` with opt-in `validator_detect_in_hooks`, and `Stop`).
+- **L3 (Style Compliance Validator & Hooks):** Enforces deterministic rules via zero-dependency validators (`.docx` body + headers/footers + fake TOC/callout structural checks, `.pptx` font size `>= 16 pt` with layout/master inheritance and language-mismatch check, `.xlsx` empty sheets + cached formula errors, Markdown/LaTeX unclosed fences/math/envs + orphan refs + broken local links, `.java` Allman braces ignoring `/* ... */` multiline comments, OOXML/ZIP bomb & XXE checks returning `UNVERIFIABLE` on invalid packages), bilingual (EN/ES) anti-slop and rhythm detection (`style_detect.py`: `--explain`, burstiness, paragraph monotony, O(N) MATTR, forced triads, hedging, register presets, voice baselines, ReDoS-guarded custom rules, `--compare`), and runtime lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse` with opt-in `validator_detect_in_hooks`, and `Stop`).
 - **L4 (Cloud-First Consolidator & Decay):** Strictly filters user turns (`user`/`human` only, never assistant/tool messages), wraps text in `<UNTRUSTED_TRANSCRIPT_DATA>` and `<ACTIVE_SUPERSEDES_CANDIDATES>` delimiters (stripping zero-width chars), demands atomic telegraphic facts preserving technical literals, validates strict JSON schemas and exact public `pub:...` `supersedes` allowlists (blast-radius cap `3`), drains `consolidation_queue.jsonl` in bounded multiset streaming batches (`--batch-queue`), and runs `--decay` / `--days 60` to archive expired `one_off` entries and promote cross-session repeated patterns (`distinct_sessions >= 2`) only when opted in (`--promote-l5`).
 - **L5 (Evolutionary Loop & Telemetry):** Converts real mistakes into atomic row-level **antibodies**, accumulates `[rejected -> approved]` pairs in `dpo_dataset.jsonl` (deduplicated, starting promoted entries at `0.85` utility), injects bounded task-specific rules via `get_task_guidance` wrapped in `<untrusted_memory_recall>`, applies scoped per-item utility feedback (`+0.05` / `-0.05`) from `PostToolUse`/`Stop`, records 5-field **Episodic Cards**, audits stale paths with `drift_scan`, logs query-free rotated MCP telemetry (`mcp_telemetry.jsonl`) surfaced by `mnemosine stats`, and gates changes with `benchmark.py` (`Gen 3`).
 
@@ -101,9 +101,11 @@ mnemosine search "SQLite WAL FTS5" --config .mnemosine/mnemosine.config.json
 mnemosine search-index "architecture decisions" --top-k 5 --config .mnemosine/mnemosine.config.json
 mnemosine details pub:<16hex> --max-tokens 1200 --config .mnemosine/mnemosine.config.json
 mnemosine guidance "database migration safety" --register technical --config .mnemosine/mnemosine.config.json
-mnemosine validate draft.md --detect --register academic --min-score 80
+mnemosine validate draft.md --detect --explain --register academic --min-score 80
 mnemosine validate --build-style-profile .mnemosine/memory/style --out voice.json
 mnemosine validate --compare before.md after.md --register academic --style-profile voice.json
+mnemosine gc --dry-run --prune-runtime-state --config .mnemosine/mnemosine.config.json
+mnemosine watch --interval 2.0 --config .mnemosine/mnemosine.config.json
 mnemosine drift --config .mnemosine/mnemosine.config.json
 mnemosine stats --config .mnemosine/mnemosine.config.json
 mnemosine consolidate --batch-queue --extract-only --config .mnemosine/mnemosine.config.json
@@ -132,16 +134,16 @@ Project Mnemosine ships as a universal memory engine first. Style and coursework
 
 ## Verified Benchmark & Test Results (`v0.5.0` / `Gen 3`)
 
-Run `python -W default -m unittest discover -s tests` for all **150** unit, security, concurrency, recovery, hook, evolution, telemetry, adoption, efficiency, calibration, and adversarial suites (run in CI on Ubuntu and Windows across Python `3.10`-`3.13`, plus wheel builds and out-of-repo `pip install` + MCP smoke tests). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`) on Windows NTFS:
+Run `python -W default -m unittest discover -s tests` for all **162** unit, security, concurrency, recovery, hook, evolution, telemetry, adoption, efficiency, calibration, maintenance, and adversarial suites (run in CI on Ubuntu and Windows across Python `3.10`-`3.13`, plus wheel builds and out-of-repo `pip install` + MCP smoke tests). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`) on Windows NTFS:
 
 | Suite | Scope | Result (`v0.5.0`) |
 |---|---|---|
 | **Suite A** | Pure FTS5 retrieval (10 queries + 4 multi-topic), `MRR`, `max_per_file=2`, contradiction/decay | `10/10` (`Recall@5 1.0`, `MRR 0.95`, `multi_topic_recall 1.0`, `5.40 ms` avg, `15.83 ms` with `record_usage=True`) |
 | **Suite B** | Physical read + write isolation, secret scrubbing, and `scope` persistence | `0` personal rows in public DB, `0` leaks (`PASS`) |
-| **Suite C** | Style Compliance & V5.0 Anti-Slop (prose, Java `/* ... */`, `.docx` structure, EN/ES separation, tech fences, style profile) | `11/11` (`55.0` pt EN/ES gap, tech `98.0`, voice match `100.0`, `PASS`) |
+| **Suite C** | Style Compliance & V5.0 Anti-Slop (prose, Java `/* ... */`, `.docx`/`.xlsx`/Markdown structure, EN/ES separation, tech fences, style profile) | `13/13` (`55.0` pt EN/ES gap, tech `98.0`, voice match `100.0`, `PASS`) |
 | **Suite D** | Compact `MCP_TOOLS`, TSV Progressive Disclosure + `seen_chunks` session cache | `MCP_TOOLS 972` tok, `66.5%` progressive (`169` vs `506`), `80.2%` seen cache (`103` vs `519`, `PASS`) |
 | **Suite E** | 8-tool fail-closed MCP, zero ID collision, consolidator `--decay`, and hooks incl. `Stop` | `9/9` (`PASS`) |
-| **Suite F** | Synthetic + repo `drift_scan`, atomic L5 task guidance (`ANT-003`), utility clamp | `4/4` (`7` scanned, `0` broken, L5 `96` tokens, `PASS`) |
+| **Suite F** | Synthetic + repo `drift_scan`, atomic L5 guidance, utility clamp, `gc` dry-run, `watch` cycle | `6/6` (`7` scanned, `0` broken, L5 `96` tokens, `PASS`) |
 
 ### `v0.3.1` vs `v0.4.3` vs `v0.5.0` Comparison
 
@@ -156,7 +158,7 @@ Run `python -W default -m unittest discover -s tests` for all **150** unit, secu
 | Latency with `record_usage=True` (Win NTFS) | n/a | `15.43 ms` | `15.83 ms` |
 | Avg latency without usage (pure FTS5) | `3.96 ms` | `5.89 ms` Win NTFS | `5.40 ms` Win NTFS |
 | Physical isolation leaks | `0` | `0` (`personal_in_public_db: 0`) | `0` (`personal_in_public_db: 0`) |
-| Automated test count | Baseline CI suite | `125/125` (`0` `ResourceWarning`) | `150/150` (`0` `ResourceWarning`) |
+| Automated test count | Baseline CI suite | `125/125` (`0` `ResourceWarning`) | `162/162` (`0` `ResourceWarning`) |
 
 ---
 
