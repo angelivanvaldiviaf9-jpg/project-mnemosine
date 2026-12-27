@@ -488,9 +488,9 @@ def suite_c_validators(cfg: dict) -> dict:
     sep_gap = round(min(r_hes["score"], r_hen["score"]) - max(r_ses["score"], r_sen["score"]), 1)
     sep_ok = (r_hes["score"] >= 82.0) and (r_hen["score"] >= 82.0) and (r_ses["score"] < 65.0) and (r_sen["score"] < 65.0) and (sep_gap >= 20.0)
 
-    tech_md = "# Storage\n\nThe indexer uses `SQLite` with `FTS5` and `--config mnemosine.config.json`.\n\n```bash\nmnemosine index --config mnemosine.config.json\n```\n\nEach `JSON` record keeps `chunk_uid`, `path`, and `scope` without dropping lines. When `dirty_check_cooldown_sec` expires, `engine.py` checks `mtime_ns` and `size` before running `PRAGMA quick_check(1)`."
+    tech_md = "# Storage\n\nThe indexer uses `SQLite` with `FTS5` and `--config mnemosine.config.json` to keep local notes fast and predictable across sessions.\n\n```bash\nmnemosine index --config mnemosine.config.json\n```\n\nEach `JSON` record keeps `chunk_uid`, `path`, and `scope` without dropping lines. When `dirty_check_cooldown_sec` expires, `engine.py` checks `mtime_ns` and `size` before running `PRAGMA quick_check(1)` so stale records never hide new decisions. Tests verify every boundary cleanly with zero external packages."
     r_tech = style_detect.analyze_prose([(f"line {i}", l) for i, l in enumerate(tech_md.splitlines(), 1)], lang="auto", register="auto", file_ext=".md")
-    tech_ok = (r_tech["register"] == "technical") and (r_tech["score"] >= 80.0)
+    tech_ok = (r_tech["register"] == "technical") and (r_tech["score"] is not None) and (r_tech["score"] >= 80.0)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         td = Path(tmpdir)
