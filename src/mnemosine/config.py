@@ -90,8 +90,40 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
     return parsed
 
 
+_AGENT_HOOK_DIRS = frozenset({".agents", ".claude", ".opencode", ".gemini"})
+
+
+def _candidate_config_paths(cwd: Path) -> list[Path]:
+    """Builds bounded config discovery candidates without walking arbitrary parent trees."""
+    candidates = [
+        cwd / "mnemosine.config.json",
+        cwd / ".mnemosine" / "mnemosine.config.json",
+    ]
+    if cwd.name.lower() in _AGENT_HOOK_DIRS and cwd.parent != cwd:
+        candidates.extend(
+            (
+                cwd.parent / "mnemosine.config.json",
+                cwd.parent / ".mnemosine" / "mnemosine.config.json",
+            )
+        )
+    elif (
+        cwd.name.lower() == "hooks"
+        and cwd.parent != cwd
+        and cwd.parent.name.lower() in _AGENT_HOOK_DIRS
+        and cwd.parent.parent != cwd.parent
+    ):
+        candidates.extend(
+            (
+                cwd.parent.parent / "mnemosine.config.json",
+                cwd.parent.parent / ".mnemosine" / "mnemosine.config.json",
+            )
+        )
+    candidates.append(REPO_ROOT / "mnemosine.config.json")
+    return candidates
+
+
 def load_config(config_path: str | Path | None = None) -> dict:
-    """Loads config from arg, MNEMOSINE_CONFIG, cwd, repo root, or embedded DEFAULT_CONFIG.
+    """Loads config from arg, MNEMOSINE_CONFIG, cwd (or agent hook parent), repo root, or DEFAULT_CONFIG.
 
     `mnemosine.config.example.json` is intentionally NOT part of the discovery
     chain: it points at the demo `examples/` store, so picking it up silently
@@ -104,11 +136,7 @@ def load_config(config_path: str | Path | None = None) -> dict:
         chosen = Path(os.environ["MNEMOSINE_CONFIG"]).resolve()
     else:
         cwd = Path.cwd().resolve()
-        for cand in (
-            cwd / "mnemosine.config.json",
-            cwd / ".mnemosine" / "mnemosine.config.json",
-            REPO_ROOT / "mnemosine.config.json",
-        ):
+        for cand in _candidate_config_paths(cwd):
             if cand.exists():
                 chosen = cand.resolve()
                 break

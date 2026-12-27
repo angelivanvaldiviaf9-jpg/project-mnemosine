@@ -6,6 +6,24 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-27
+
+### Added
+
+- Spanish compartment alias mapping (`estilo`/`tecnico`/`escuela`) in antibodies
+  and DPO JSONL parsing (commit `d28b422`).
+- Regression test `test_agent_hook_dir_discovery_is_bounded` covering `.agents`,
+  `.agents/hooks`, and arbitrary subdirectory isolation.
+
+### Fixed
+
+- Bounded `mnemosine.config.json` discovery via `_candidate_config_paths(cwd)`
+  so hooks invoked from `.agents`, `.claude`, `.opencode`, or `.gemini` (and
+  their `hooks/` subdirectory) resolve the workspace config instead of falling
+  back to an empty default store and splitting `sessions.jsonl`,
+  `consolidation_queue.jsonl`, and `l5_state.json`. Arbitrary subdirectories
+  still do not walk up parent directories.
+
 ## [0.4.3] - 2026-12-24
 
 ### Added

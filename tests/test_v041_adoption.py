@@ -35,11 +35,11 @@ class TestV041Adoption(unittest.TestCase):
         pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_txt, flags=re.M)
         self.assertIsNotNone(m)
-        self.assertEqual(m.group(1), "0.4.3")
-        self.assertEqual(mnemosine.__version__, "0.4.3")
+        self.assertEqual(m.group(1), "0.4.4")
+        self.assertEqual(mnemosine.__version__, "0.4.4")
 
         init_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.4.3")
+        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.4.4")
         ping_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "ping"})
         self.assertEqual(ping_resp, {"jsonrpc": "2.0", "id": 2, "result": {}})
 
@@ -77,6 +77,34 @@ class TestV041Adoption(unittest.TestCase):
             self.assertEqual(loaded["episodes_path"], (expected_mem / "technical" / "episodes.md").resolve())
             self.assertFalse(loaded["allow_personal_read"])
             self.assertEqual(loaded["validator_profile"], "minimal")
+
+    def test_agent_hook_dir_discovery_is_bounded(self) -> None:
+        with tempfile.TemporaryDirectory() as td_repo, tempfile.TemporaryDirectory() as td_ws:
+            empty_repo = Path(td_repo)
+            ws = Path(td_ws).resolve()
+            root_cfg = ws / "mnemosine.config.json"
+            root_cfg.write_text(json.dumps({"memory_dir": ".memoria", "db_path": ".memoria/mnemosine.db"}), encoding="utf-8")
+            agents_dir = ws / ".agents"
+            hooks_dir = agents_dir / "hooks"
+            arbitrary_dir = ws / "subproject"
+            hooks_dir.mkdir(parents=True)
+            arbitrary_dir.mkdir(parents=True)
+
+            env = {k: v for k, v in os.environ.items() if k not in ("MNEMOSINE_CONFIG", "MNEMOSINE_VALIDATOR_PROFILE")}
+            with patch.dict(os.environ, env, clear=True), patch.object(config, "REPO_ROOT", empty_repo):
+                with patch.object(Path, "cwd", return_value=agents_dir):
+                    cfg_agents = config.load_config()
+                with patch.object(Path, "cwd", return_value=hooks_dir):
+                    cfg_hooks = config.load_config()
+                with patch.object(Path, "cwd", return_value=arbitrary_dir):
+                    cfg_other = config.load_config()
+
+            self.assertEqual(cfg_agents["config_file"], root_cfg.resolve())
+            self.assertEqual(cfg_hooks["config_file"], root_cfg.resolve())
+            self.assertEqual(cfg_agents["db_path"], (ws / ".memoria" / "mnemosine.db").resolve())
+            # Hostile/boundary check: arbitrary subdirectories must NOT inherit parent config.
+            self.assertIsNone(cfg_other["config_file"])
+            self.assertEqual(cfg_other["db_path"], (arbitrary_dir / ".mnemosine" / "mnemosine.db").resolve())
 
     def test_cli_init_gitignore_and_doctor(self) -> None:
         with tempfile.TemporaryDirectory() as td:
