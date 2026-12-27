@@ -220,6 +220,7 @@ def _cmd_doctor(argv: list[str]) -> int:
                 },
                 allow_personal_read=False,
                 cfg=cfg,
+                record_telemetry=False,
             )
             is_err = bool(((denied or {}).get("result") or {}).get("isError"))
             defaults_safe = (not cfg.get("allow_personal_read", False)) and (not cfg.get("allow_personal_write", False))
@@ -237,8 +238,8 @@ def _cmd_doctor(argv: list[str]) -> int:
 
     if cfg is not None:
         try:
-            init_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, cfg=cfg)
-            ping_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "ping"}, cfg=cfg)
+            init_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, cfg=cfg, record_telemetry=False)
+            ping_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "ping"}, cfg=cfg, record_telemetry=False)
             ver = (((init_resp or {}).get("result") or {}).get("serverInfo") or {}).get("version")
             mcp_ok = (ver == __version__) and ((ping_resp or {}).get("result") == {})
             add(

@@ -1907,8 +1907,13 @@ def _sync_dirty_files_if_needed(
     try:
         conn_ro = connect_db_readonly(db_path)
         try:
-            fcols = {r["name"] for r in conn_ro.execute("PRAGMA table_info(files)").fetchall()}
-            has_v3 = {"mtime_ns", "size"}.issubset(fcols)
+            uv_row = conn_ro.execute("PRAGMA user_version;").fetchone()
+            user_ver = int(uv_row[0]) if uv_row else 0
+            if user_ver >= 3:
+                has_v3 = True
+            else:
+                fcols = {r["name"] for r in conn_ro.execute("PRAGMA table_info(files)").fetchall()}
+                has_v3 = {"mtime_ns", "size"}.issubset(fcols)
             if has_v3:
                 rows = conn_ro.execute(
                     f"SELECT path, mtime, mtime_ns, size FROM files WHERE {where_clause}"
@@ -1978,7 +1983,7 @@ def _sync_dirty_files_if_needed(
                     changed, _ = index_file(conn_w, fp, rel, comp, cfg, force=False, use_embeddings=use_embeddings)
                 if changed:
                     synced_count += 1
-            if modified_or_new or removed_count:
+            if synced_count or removed_count:
                 with write_tx(conn_w):
                     _apply_supersedes(conn_w)
         finally:
@@ -1995,8 +2000,8 @@ def _sync_dirty_files_if_needed(
 def _record_usage(items: list[dict], db_path: Path, personal_db_path: Path) -> None:
     if not items:
         return
-    pub_ids = [r["id"] for r in items if r.get("compartment") != "personal"]
-    priv_ids = [r["id"] for r in items if r.get("compartment") == "personal"]
+    pub_ids = sorted({int(r["id"]) for r in items if r.get("compartment") != "personal" and int(r["id"]) > 0})
+    priv_ids = sorted({int(r["id"]) for r in items if r.get("compartment") == "personal" and int(r["id"]) > 0})
     today_str = datetime.now().strftime("%Y-%m-%d")
 
     for target_db, id_list in ((db_path, pub_ids), (personal_db_path, priv_ids)):
@@ -2692,7 +2697,11 @@ def get_task_guidance(
 
 
 def resolve_runtime_dir(cfg: dict | None = None, db_path: Path | None = None) -> Path:
-    """Returns a runtime state directory outside the workspace (honors MNEMOSINE_STATE_DIR)."""
+    """Returns a runtime state directory outside the workspace (honors MNEMOSINE_STATE_DIR).
+
+    When the target DB lives inside a temporary subdirectory (tests/benchmarks),
+    places runtime state under that temp root so TemporaryDirectory cleans it up.
+    """
     env_dir = os.environ.get("MNEMOSINE_STATE_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
@@ -2702,9 +2711,35 @@ def resolve_runtime_dir(cfg: dict | None = None, db_path: Path | None = None) ->
         target_db = Path(cfg["db_path"])
     else:
         target_db = Path(load_config()["db_path"])
+    resolved_db = target_db.resolve()
     base_name = f"mnemosine_state_{os.getuid()}" if hasattr(os, "getuid") else "mnemosine_state"
-    db_hash = hashlib.sha256(str(target_db.resolve()).encode("utf-8")).hexdigest()[:16]
+    db_hash = hashlib.sha256(str(resolved_db).encode("utf-8")).hexdigest()[:16]
+    try:
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        if resolved_db.is_relative_to(tmp_root):
+            rel_parts = resolved_db.relative_to(tmp_root).parts
+            if len(rel_parts) >= 2 and rel_parts[0].lower() not in (base_name.lower(), "mnemosine_state", "mnemosine_logs"):
+                return tmp_root / rel_parts[0] / ".mnemosine_runtime" / db_hash
+    except OSError:
+        pass
     return Path(tempfile.gettempdir()) / base_name / db_hash
+
+
+def _write_runtime_meta(rt_dir: Path, cfg: dict | None = None, db_path: Path | None = None) -> None:
+    meta_path = rt_dir / "runtime_meta.json"
+    if meta_path.exists():
+        return
+    try:
+        if db_path is not None:
+            target_db = Path(db_path).resolve()
+        elif cfg is not None and cfg.get("db_path"):
+            target_db = Path(cfg["db_path"]).resolve()
+        else:
+            return
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        fsio.atomic_write_text(meta_path, json.dumps({"db_path": str(target_db)}, ensure_ascii=False))
+    except OSError:
+        pass
 
 
 def save_l5_guidance_state(
@@ -2746,6 +2781,7 @@ def save_l5_guidance_state(
             "applied": False,
         }
         fsio.atomic_write_text(sp, json.dumps(data, ensure_ascii=False, indent=2))
+    _write_runtime_meta(sp.parent, cfg=cfg, db_path=db_path)
     return sp
 
 
@@ -3180,16 +3216,23 @@ def drift_scan(cfg: dict | None = None) -> dict:
     cfg = cfg or load_config()
     mem_dir: Path = cfg["memory_dir"]
     ws_root: Path = cfg["workspace_root"]
-    skip_dirs = ("backups/", "trash/", "personal/", "benchmarks_out/")
+    skip_dirs = ("backups/", "trash/", "papelera/", "personal/", "benchmarks_out/", "__pycache__/")
     files_scanned = 0
     refs_verified = 0
+    resolved_extra = 0
     broken: list[dict] = []
 
     if not mem_dir.exists():
-        return {"files_scanned": 0, "refs_verified": 0, "broken": [], "total_broken": 0}
+        return {"files_scanned": 0, "refs_verified": 0, "resolved_subproject_or_extra": 0, "broken": [], "total_broken": 0}
 
     mem_resolved = mem_dir.resolve()
     ws_resolved = ws_root.resolve()
+    extra_roots = [Path(r).resolve() for r in (cfg.get("drift_extra_roots") or []) if r]
+    ws_subdirs = [
+        d for d in ws_resolved.iterdir()
+        if d.is_dir() and not d.name.startswith(".") and d.name.lower() not in ("__pycache__", "node_modules")
+    ] if ws_resolved.exists() else []
+
     for fp in sorted(mem_dir.rglob("*.md")):
         try:
             fp_resolved = fp.resolve()
@@ -3209,8 +3252,14 @@ def drift_scan(cfg: dict | None = None) -> dict:
         in_fence = False
         section_historical = False
         seen_in_file: set[str] = set()
+        raw_doc = fp.read_text(encoding="utf-8", errors="replace")
+        norm_doc = normalize_text(raw_doc)
+        mentioned_subdirs = [
+            d for d in ws_subdirs
+            if len(d.name) >= 3 and re.search(rf"(?<!\w){re.escape(normalize_text(d.name))}(?!\w)", norm_doc)
+        ]
 
-        for lineno, raw_line in enumerate(fp.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        for lineno, raw_line in enumerate(raw_doc.splitlines(), start=1):
             s = raw_line.strip()
             if s.startswith("```"):
                 in_fence = not in_fence
@@ -3248,12 +3297,29 @@ def drift_scan(cfg: dict | None = None) -> dict:
                     continue
                 seen_in_file.add(cand)
                 refs_verified += 1
-                if not cand_resolved.exists():
+                if cand_resolved.exists():
+                    continue
+                found_alt = False
+                for er in extra_roots:
+                    alt = (er / cand).resolve(strict=False)
+                    if alt.is_relative_to(er) and alt.exists():
+                        found_alt = True
+                        break
+                if not found_alt:
+                    for sd in mentioned_subdirs:
+                        alt = (sd / cand).resolve(strict=False)
+                        if alt.is_relative_to(sd) and alt.exists():
+                            found_alt = True
+                            break
+                if found_alt:
+                    resolved_extra += 1
+                else:
                     broken.append({"file": rel_ws, "line": lineno, "referenced_path": cand})
 
     return {
         "files_scanned": files_scanned,
         "refs_verified": refs_verified,
+        "resolved_subproject_or_extra": resolved_extra,
         "broken": broken,
         "total_broken": len(broken),
     }
@@ -3344,6 +3410,7 @@ def record_mcp_telemetry(
                 rot_path = tel_path.with_name(tel_path.name + ".1")
                 fsio._replace_with_retry(tel_path, rot_path)
             fsio._append_unlocked(tel_path, line)
+        _write_runtime_meta(tel_path.parent, cfg=cfg)
     except Exception as exc:
         sys.stderr.write(f"[mnemosine] Telemetry skipped (fail-soft): {type(exc).__name__}: {exc}\n")
 

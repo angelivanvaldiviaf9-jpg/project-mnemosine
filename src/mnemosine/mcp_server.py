@@ -475,6 +475,7 @@ def handle_request(
     allow_personal_read: bool | None = None,
     allow_personal_write: bool | None = None,
     cfg: dict | None = None,
+    record_telemetry: bool = True,
 ) -> dict | None:
     # Never stay silent: a malformed payload must still produce a JSON-RPC error,
     # otherwise a client waiting on that id hangs until its own timeout.
@@ -550,6 +551,11 @@ def handle_request(
             "allow_personal_write": bool(write_priv),
         }
         t0 = time.perf_counter()
+
+        def _tel(**kw) -> None:
+            if record_telemetry:
+                engine.record_mcp_telemetry(active_cfg, **kw)
+
         tel_hits: int | None = None
         tel_seen_hits = 0
         tel_writes = 0
@@ -635,19 +641,13 @@ def handle_request(
                 inc_priv = bool(args.get("include_personal", False))
                 tel_personal = bool(inc_priv or requests_priv_uid)
                 if requests_priv_uid and not inc_priv:
-                    engine.record_mcp_telemetry(
-                        active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        is_error=True, is_personal=True, session_id=_SESSION_ID,
-                    )
+                    _tel(tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0, is_error=True, is_personal=True, session_id=_SESSION_ID)
                     return _tool_error(
                         req_id,
                         "Access denied: include_personal=true is required for personal (`priv:`) chunk IDs.",
                     )
                 if (inc_priv or requests_priv_uid) and not read_priv:
-                    engine.record_mcp_telemetry(
-                        active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        is_error=True, is_personal=True, session_id=_SESSION_ID,
-                    )
+                    _tel(tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0, is_error=True, is_personal=True, session_id=_SESSION_ID)
                     return _tool_error(
                         req_id,
                         "Access denied: personal compartment read is disabled on this MCP server.",
@@ -699,10 +699,7 @@ def handle_request(
             elif name == "query_personal_profile":
                 tel_personal = True
                 if not read_priv:
-                    engine.record_mcp_telemetry(
-                        active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        is_error=True, is_personal=True, session_id=_SESSION_ID,
-                    )
+                    _tel(tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0, is_error=True, is_personal=True, session_id=_SESSION_ID)
                     return _tool_error(
                         req_id,
                         "Access denied: personal compartment read is disabled on this MCP server.",
@@ -741,10 +738,7 @@ def handle_request(
                 if comp not in ALLOWED_ALL_COMPS:
                     raise ValidationError("Disallowed compartment")
                 if comp == "personal" and not write_priv:
-                    engine.record_mcp_telemetry(
-                        active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        is_error=True, is_personal=True, session_id=_SESSION_ID,
-                    )
+                    _tel(tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0, is_error=True, is_personal=True, session_id=_SESSION_ID)
                     return _tool_error(
                         req_id,
                         "Access denied: personal compartment write is disabled on this MCP server.",
@@ -819,14 +813,10 @@ def handle_request(
                 tel_writes = 1
                 text = json.dumps(res, ensure_ascii=False)
             else:
-                engine.record_mcp_telemetry(
-                    active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    is_error=True, session_id=_SESSION_ID,
-                )
+                _tel(tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0, is_error=True, session_id=_SESSION_ID)
                 return _tool_error(req_id, f"Unknown tool: {name}")
 
-            engine.record_mcp_telemetry(
-                active_cfg,
+            _tel(
                 tool=name,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
                 is_error=False,
@@ -844,17 +834,11 @@ def handle_request(
             }
         except ValidationError as ve:
             sys.stderr.write(f"[mnemosine-mcp] Validation warning: {ve}\n")
-            engine.record_mcp_telemetry(
-                active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
-                is_error=True, is_personal=tel_personal, session_id=_SESSION_ID,
-            )
+            _tel(tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0, is_error=True, is_personal=tel_personal, session_id=_SESSION_ID)
             return _tool_error(req_id, "Invalid parameters for Project Mnemosine.")
         except Exception as e:
             sys.stderr.write(f"[mnemosine-mcp] Internal error: {type(e).__name__}: {e}\n")
-            engine.record_mcp_telemetry(
-                active_cfg, tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0,
-                is_error=True, is_personal=tel_personal, session_id=_SESSION_ID,
-            )
+            _tel(tool=name, latency_ms=(time.perf_counter() - t0) * 1000.0, is_error=True, is_personal=tel_personal, session_id=_SESSION_ID)
             return _tool_error(req_id, "Internal error while processing Mnemosine request.")
         finally:
             sys.stdout = orig_stdout

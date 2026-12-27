@@ -33,6 +33,7 @@ DEFAULT_CONFIG: dict = {
     "sqlite_synchronous": "FULL",
     "dirty_check_cooldown_sec": 5.0,
     "consolidation_queue_threshold": 8,
+    "drift_extra_roots": [],
     "compartments": {
         "style": ["style/"],
         "academic": ["academic/"],
@@ -266,6 +267,14 @@ def load_config(config_path: str | Path | None = None) -> dict:
     raw_cr = str(raw.get("custom_validator_rules_path") or "").strip()
     if raw_cr:
         custom_rules_resolved = str(_resolve_path(ws_base, raw_cr))
+    raw_extra = raw.get("drift_extra_roots") or []
+    drift_extra_roots: list[str] = []
+    if isinstance(raw_extra, list):
+        for item in raw_extra:
+            if isinstance(item, str) and item.strip():
+                drift_extra_roots.append(str(_resolve_path(ws_base, item.strip())))
+    else:
+        sys.stderr.write("[mnemosine] Invalid drift_extra_roots (expected list); ignoring.\n")
 
     return {
         "config_file": chosen,
@@ -314,5 +323,6 @@ def load_config(config_path: str | Path | None = None) -> dict:
             queue_thr_default,
             minimum=1,
         ),
+        "drift_extra_roots": drift_extra_roots,
         "compartments": comp_map,
     }
