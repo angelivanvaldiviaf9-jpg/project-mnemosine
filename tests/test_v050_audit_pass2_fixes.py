@@ -31,10 +31,12 @@ class TestV050AuditPass2Fixes(unittest.TestCase):
             r"(ab|a\Bb)+$",
             r"(?x)(a\ b|a b)+$",
             r"a*a*a*a*a*b",
+            r"a*a*b",
+            r".*.*b",
         ):
             with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
                 style_detect._check_safe_regex(bad, ignore_case=False)
-        for ok in (r"(foo|bar)+", r"(\.|aa)+", r"foo.*bar.*baz"):
+        for ok in (r"(foo|bar)+", r"(\.|aa)+", r"foo.*bar.*baz", r"\w+\s+\w+", r"\d+\s*\.\s*\d+\s*\.\s*\d+"):
             self.assertIsNotNone(style_detect._check_safe_regex(ok, ignore_case=False))
 
     def test_pptx_slidelayout_dtd_and_utf16le_valueerror_caught(self) -> None:
@@ -215,19 +217,35 @@ class TestV050AuditPass2Fixes(unittest.TestCase):
             if q_file.exists():
                 self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", q_file.read_text(encoding="utf-8"))
 
-        for bad_cmd in ("del APUNTES.md", "rm APUNTES.md", "rmdir important_dir", "git restore .", "git branch -D main", "git push --force"):
+        for bad_cmd in (
+            "del APUNTES.md",
+            "echo ok; del APUNTES.md",
+            "cmd /c del secret.txt",
+            "rm APUNTES.md",
+            "rmdir important_dir",
+            "git restore .",
+            "git branch -D main",
+            "git push --force",
+        ):
             p = subprocess.run(
                 [sys.executable, str(hooks / "guard_destructive.py")],
                 input=json.dumps({"toolCall": {"args": {"CommandLine": bad_cmd}}}),
                 text=True, capture_output=True, encoding="utf-8", timeout=15, check=True,
             )
             self.assertEqual(json.loads(p.stdout)["decision"], "ask", f"Guard allowed {bad_cmd!r}")
-        p_ok = subprocess.run(
-            [sys.executable, str(hooks / "guard_destructive.py")],
-            input=json.dumps({"toolCall": {"args": {"CommandLine": "git branch -d merged_branch"}}}),
-            text=True, capture_output=True, encoding="utf-8", timeout=15, check=True,
-        )
-        self.assertEqual(json.loads(p_ok.stdout)["decision"], "allow")
+        for ok_cmd in (
+            "git branch -d merged_branch",
+            'python -m mnemosine search "aislamiento del perfil"',
+            'git commit -m "fix del motor"',
+            "docker run --rm alpine",
+            "git restore --staged foo.py",
+        ):
+            p_ok = subprocess.run(
+                [sys.executable, str(hooks / "guard_destructive.py")],
+                input=json.dumps({"toolCall": {"args": {"CommandLine": ok_cmd}}}),
+                text=True, capture_output=True, encoding="utf-8", timeout=15, check=True,
+            )
+            self.assertEqual(json.loads(p_ok.stdout)["decision"], "allow", f"Guard blocked {ok_cmd!r}")
 
 
 if __name__ == "__main__":

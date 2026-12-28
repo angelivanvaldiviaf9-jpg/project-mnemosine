@@ -694,6 +694,23 @@ def _parse_group_open(pattern: str, i: int, cur_fold_i: bool) -> tuple[int, list
     raise ValueError("Unsupported regex group construct in custom rule.")
 
 
+def _atoms_overlap(a: str, b: str, fold_i: bool) -> bool:
+    if a == b or "." in (a, b) or "[]" in (a, b):
+        return True
+    if fold_i and len(a) == 1 and len(b) == 1 and a.lower() == b.lower():
+        return True
+    disjoint = (frozenset({r"\w", r"\s"}), frozenset({r"\d", r"\s"}), frozenset({r"\w", r"\W"}), frozenset({r"\d", r"\D"}), frozenset({r"\s", r"\S"}))
+    if frozenset({a, b}) in disjoint:
+        return False
+    classes = (r"\w", r"\W", r"\d", r"\D", r"\s", r"\S")
+    if a in classes or b in classes:
+        cls, lit = (a, b) if (a in classes and b not in classes) else ((b, a) if (b in classes and a not in classes) else ("", ""))
+        if cls and len(lit) == 1:
+            return {r"\w": lit.isalnum() or lit == "_", r"\W": not (lit.isalnum() or lit == "_"), r"\d": lit.isdigit(), r"\D": not lit.isdigit(), r"\s": lit.isspace(), r"\S": not lit.isspace()}[cls]
+        return True
+    return False
+
+
 def _check_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
     if not isinstance(pattern, str) or not pattern.strip():
         raise ValueError("Custom rule pattern must be a non-empty string.")
@@ -704,14 +721,19 @@ def _check_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
     # Static nested/polynomial quantifier, lookaround-quantifier, and literal-only alternation guard.
     stack: list[list[object]] = []
     in_class, cls_start, i, n, prev_was_quant = False, -1, 0, len(pattern), False
-    cur_fold_i, unbounded_run, last_atom = ignore_case, 0, ""
+    cur_fold_i, prev_unbounded, cur_atom = ignore_case, None, ""
     while i < n:
         ch = pattern[i]
         if ch == "\\":
-            last_atom = pattern[i : i + 2]; i += 2; prev_was_quant = False; continue
+            cur_atom = pattern[i : i + 2]; i += 2; prev_was_quant = False
+            if i >= n or _is_repeating_quant_at(pattern, i)[1] == 0:
+                prev_unbounded = None
+            continue
         if in_class:
             if ch == "]" and i > cls_start:
-                in_class = False; last_atom = "[]"
+                in_class = False; cur_atom = "[]"
+                if i + 1 >= n or _is_repeating_quant_at(pattern, i + 1)[1] == 0:
+                    prev_unbounded = None
             i += 1; continue
         if ch == "[":
             in_class = True; cls_start = i + 2 if (i + 1 < n and pattern[i + 1] == "^") else i + 1; prev_was_quant = False; i += 1; continue
@@ -721,9 +743,9 @@ def _check_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
                 cur_fold_i = flag_upd
             if frame is not None:
                 stack.append(frame)
-            prev_was_quant = False; unbounded_run = 0; continue
+            prev_was_quant = False; prev_unbounded = None; cur_atom = ""; continue
         if ch == "|" and stack:
-            stack[-1][1] = True; prev_was_quant = False; unbounded_run = 0; i += 1; continue
+            stack[-1][1] = True; prev_was_quant = False; prev_unbounded = None; cur_atom = ""; i += 1; continue
         if ch == ")":
             has_q, has_alt, inner_start, is_look, fold_i = (lambda f: (bool(f[0]), bool(f[1]), int(f[2]), bool(f[3]), bool(f[4])))(stack.pop() if stack else [False, False, i, False, cur_fold_i])
             nxt_idx = i + 1
@@ -746,23 +768,26 @@ def _check_safe_regex(pattern: str, ignore_case: bool = True) -> re.Pattern:
             if is_opt:
                 for open_f in stack:
                     open_f[0] = True
-                prev_was_quant = True; i = nxt_idx + span; continue
-            prev_was_quant = False; unbounded_run = 0; i += 1; continue
+                prev_was_quant = True; prev_unbounded = None; cur_atom = ""; i = nxt_idx + span; continue
+            prev_was_quant = False; prev_unbounded = None; cur_atom = ""; i += 1; continue
         is_rep, span, is_opt = _is_repeating_quant_at(pattern, i)
         if span > 0:
             if is_rep and prev_was_quant:
                 raise ValueError("Unsafe regex: consecutive quantifiers detected.")
             if is_rep and (pattern[i] in ("*", "+") or (pattern[i] == "{" and ",}" in pattern[i : i + span])):
-                unbounded_run += 1
-                if unbounded_run >= 3:
-                    raise ValueError("Unsafe regex: adjacent unbounded quantifiers detected.")
+                if prev_unbounded is not None and cur_atom and _atoms_overlap(prev_unbounded, cur_atom, cur_fold_i):
+                    raise ValueError("Unsafe regex: adjacent overlapping unbounded quantifiers detected.")
+                prev_unbounded = cur_atom or "."
+            elif not is_opt:
+                prev_unbounded = None
             if is_opt:
                 for open_f in stack:
                     open_f[0] = True
             prev_was_quant = True; i += span; continue
-        if ch != last_atom and not (i + 1 < n and pattern[i + 1] in ("*", "+", "?")):
-            unbounded_run = 0
-        last_atom = ch; prev_was_quant = False; i += 1
+        cur_atom = ch; prev_was_quant = False
+        if i + 1 >= n or _is_repeating_quant_at(pattern, i + 1)[1] == 0:
+            prev_unbounded = None
+        i += 1
     try:
         return re.compile(pattern, re.I if ignore_case else 0)
     except re.error as exc:

@@ -13,13 +13,13 @@ if hasattr(sys.stdout, "reconfigure"):
 
 DESTRUCTIVE_RE = re.compile(
     r"(?:\b(?:Remove-Item|ri|Clear-Content|clc)\b|"
-    r"(?<![/\\.\w])(?:rm|rmdir|rd|del|erase)(?=[/\s]|$)|"
+    r"(?:^|[;|&(\n\r]\s*|\bcmd(?:\.exe)?\s+/c\s+|\bpowershell(?:\.exe)?\s+-(?:c|command)\s+)(?:rm|rmdir|rd|del|erase)(?=[/\s]|$)|"
     r"\bformat\s+[a-z]:|"
     r"\bgit\b[^\n;|&]*\s+(?:"
     r"reset\b[^\n;|&]*\s--hard\b|"
     r"clean\b[^\n;|&]*\s(?:-[a-z]*f[a-z]*\b|--force\b)|"
     r"checkout\b[^\n;|&]*\s(?:--(?:\s|$)|-[a-z]*f\b|--force\b)|"
-    r"restore\b|"
+    r"restore\b(?![^\n;|&]*--staged\b)|"
     r"branch\b[^\n;|&]*\s+(?-i:-D\b)|"
     r"push\b[^\n;|&]*\s(?:--force\b|--force-with-lease\b|-[a-z]*f\b)"
     r")|"
