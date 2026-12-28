@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -36,6 +37,7 @@ def _compact_one_db(db_path: Path, *, dry_run: bool) -> dict:
     if dry_run:
         return {"path": str(db_path), "exists": True, "bytes_before": before, "bytes_after": before, "bytes_saved": 0, "compacted": False}
     with fsio.file_lock(db_path, timeout=15.0):
+        engine.invalidate_ro_pool(db_path)
         conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
         try:
             conn.execute("PRAGMA busy_timeout=15000;")
@@ -69,24 +71,75 @@ def _find_near_duplicates(conn: sqlite3.Connection, threshold: float, max_pairs:
             (int(r["id"]), str(r["chunk_uid"] or ""), str(r["path"]), str(r["heading"] or ""), str(r["doc_date"] or ""), toks)
         )
 
+    thr = max(0.05, min(1.0, float(threshold))) if float(threshold) > 0.0 else 0.0
     pairs: list[dict] = []
     for comp, items in by_comp.items():
-        # Bound quadratic scan per compartment while keeping deterministic order.
-        capped = items[:400]
-        for i in range(len(capped)):
-            id_a, uid_a, path_a, head_a, date_a, tok_a = capped[i]
+        n_items = len(items)
+        if n_items < 2:
+            continue
+        if thr == 0.0:
+            for i in range(n_items):
+                id_a, uid_a, path_a, head_a, date_a, tok_a = items[i]
+                la = len(tok_a)
+                for j in range(i + 1, n_items):
+                    id_b, uid_b, path_b, head_b, date_b, tok_b = items[j]
+                    if path_a == path_b and head_a == head_b:
+                        continue
+                    inter = len(tok_a & tok_b)
+                    union = la + len(tok_b) - inter
+                    sim = (inter / union) if union else 0.0
+                    older_uid = uid_a if (date_a, id_a) <= (date_b, id_b) else uid_b
+                    newer_uid = uid_b if older_uid == uid_a else uid_a
+                    pairs.append({
+                        "compartment": comp,
+                        "similarity": round(sim, 3),
+                        "older_uid": older_uid,
+                        "newer_uid": newer_uid,
+                        "paths": [path_a, path_b],
+                        "suggestion": f"supersedes: {older_uid}" if older_uid else f"id:{id_a}",
+                    })
+                    if len(pairs) >= max_pairs:
+                        return pairs
+            continue
+
+        # Exact Jaccard prefix-filtering over rare tokens (zero false negatives).
+        df: dict[str, int] = {}
+        for item in items:
+            for tok in item[5]:
+                df[tok] = df.get(tok, 0) + 1
+
+        prefixes: list[list[str]] = []
+        postings: dict[str, list[int]] = {}
+        for idx, item in enumerate(items):
+            toks = item[5]
+            ordered = sorted(toks, key=lambda t: (df[t], t))
+            p_len = max(1, len(toks) - math.ceil(thr * len(toks)) + 1)
+            pref = ordered[:p_len]
+            prefixes.append(pref)
+            for tok in pref:
+                postings.setdefault(tok, []).append(idx)
+
+        for i in range(n_items):
+            cands: set[int] = set()
+            for tok in prefixes[i]:
+                for j in postings[tok]:
+                    if j > i:
+                        cands.add(j)
+            if not cands:
+                continue
+            id_a, uid_a, path_a, head_a, date_a, tok_a = items[i]
             la = len(tok_a)
-            for j in range(i + 1, len(capped)):
-                id_b, uid_b, path_b, head_b, date_b, tok_b = capped[j]
+            for j in sorted(cands):
+                id_b, uid_b, path_b, head_b, date_b, tok_b = items[j]
                 if path_a == path_b and head_a == head_b:
                     continue
                 lb = len(tok_b)
-                if min(la, lb) / max(la, lb) < threshold:
+                if min(la, lb) / max(la, lb) < thr:
                     continue
                 inter = len(tok_a & tok_b)
                 union = la + lb - inter
                 sim = (inter / union) if union else 0.0
-                if sim >= threshold:
+                if sim >= thr:
                     older_uid = uid_a if (date_a, id_a) <= (date_b, id_b) else uid_b
                     newer_uid = uid_b if older_uid == uid_a else uid_a
                     pairs.append({

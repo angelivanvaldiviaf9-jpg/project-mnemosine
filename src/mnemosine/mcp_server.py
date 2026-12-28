@@ -860,43 +860,44 @@ def main() -> None:
     if args.allow_personal_write:
         ALLOW_PERSONAL_WRITE = True
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except json.JSONDecodeError as e:
-            sys.stderr.write(f"[mnemosine-mcp] Parse error: {e}\n")
-            send_response(_rpc_error(None, -32700, "Parse error: invalid JSON"))
-            continue
-
-        if isinstance(req, list):
-            # JSON-RPC 2.0 batch: answer every element, including non-object ones.
-            if not req:
-                send_response(_rpc_error(None, -32600, "Invalid Request: empty batch"))
+    with engine.readonly_conn_pool():
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
                 continue
-            responses = []
-            for item in req:
-                try:
-                    resp = handle_request(item)
-                except Exception as e:  # pragma: no cover - defensive
-                    sys.stderr.write(f"[mnemosine-mcp] Internal error: {type(e).__name__}: {e}\n")
-                    resp = _rpc_error(item.get("id") if isinstance(item, dict) else None, -32603, "Internal error")
-                if resp is not None:
-                    responses.append(resp)
-            if responses:
-                send_response(responses)
-            continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as e:
+                sys.stderr.write(f"[mnemosine-mcp] Parse error: {e}\n")
+                send_response(_rpc_error(None, -32700, "Parse error: invalid JSON"))
+                continue
 
-        try:
-            resp = handle_request(req)
-            if resp is not None:
-                send_response(resp)
-        except Exception as e:
-            sys.stderr.write(f"[mnemosine-mcp] Internal error: {type(e).__name__}: {e}\n")
-            req_id = req.get("id") if isinstance(req, dict) else None
-            send_response(_rpc_error(req_id, -32603, "Internal server error"))
+            if isinstance(req, list):
+                # JSON-RPC 2.0 batch: answer every element, including non-object ones.
+                if not req:
+                    send_response(_rpc_error(None, -32600, "Invalid Request: empty batch"))
+                    continue
+                responses = []
+                for item in req:
+                    try:
+                        resp = handle_request(item)
+                    except Exception as e:  # pragma: no cover - defensive
+                        sys.stderr.write(f"[mnemosine-mcp] Internal error: {type(e).__name__}: {e}\n")
+                        resp = _rpc_error(item.get("id") if isinstance(item, dict) else None, -32603, "Internal error")
+                    if resp is not None:
+                        responses.append(resp)
+                if responses:
+                    send_response(responses)
+                continue
+
+            try:
+                resp = handle_request(req)
+                if resp is not None:
+                    send_response(resp)
+            except Exception as e:
+                sys.stderr.write(f"[mnemosine-mcp] Internal error: {type(e).__name__}: {e}\n")
+                req_id = req.get("id") if isinstance(req, dict) else None
+                send_response(_rpc_error(req_id, -32603, "Internal server error"))
 
 
 if __name__ == "__main__":
