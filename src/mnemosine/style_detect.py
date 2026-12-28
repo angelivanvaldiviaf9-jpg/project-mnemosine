@@ -1,6 +1,7 @@
 """Bilingual (EN/ES) deterministic anti-slop, rhythm, and stylometry analyzer."""
 
 from collections import Counter
+import functools
 import json
 import math
 import os
@@ -154,10 +155,30 @@ def _strip_inline_code(line: str) -> tuple[str, int]:
     return "".join(out), hits
 
 
-def _norm_basic(text: str) -> str:
+_WS_RUN_RE = re.compile(r"\s+")
+
+
+@functools.lru_cache(maxsize=4096)
+def _norm_short_cached(text: str) -> str:
+    if text.isascii():
+        if text.isalpha():
+            return text.lower()
+        return " ".join(text.split()).lower()
     nfkd = unicodedata.normalize("NFKD", strip_zero_width(text))
     no_acc = "".join(c for c in nfkd if not unicodedata.combining(c))
-    return re.sub(r"\s+", " ", no_acc).strip().lower()
+    return _WS_RUN_RE.sub(" ", no_acc).strip().lower()
+
+
+def _norm_basic(text: str) -> str:
+    if not text:
+        return ""
+    if len(text) <= 64:
+        return _norm_short_cached(text)
+    if text.isascii():
+        return " ".join(text.split()).lower()
+    nfkd = unicodedata.normalize("NFKD", strip_zero_width(text))
+    no_acc = "".join(c for c in nfkd if not unicodedata.combining(c))
+    return _WS_RUN_RE.sub(" ", no_acc).strip().lower()
 
 
 def split_sentences(text: str) -> list[str]:

@@ -5,9 +5,6 @@ import posixpath
 from pathlib import Path
 import re
 import unicodedata
-import urllib.error
-import urllib.request
-from urllib.parse import urlparse
 
 COMPARTMENTS_PUBLIC = ("style", "technical", "academic")
 COMPARTMENTS_ALL = ("style", "technical", "academic", "personal")
@@ -202,80 +199,93 @@ def is_personal_queue_entry(
                     return True
     return False
 
-_SECRET_PATTERNS = (
+_SECRET_PATTERN_SPECS = (
     (
-        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S),
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        re.S,
         "[REDACTED_PRIVATE_KEY]",
     ),
     (
-        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\n]*(?:\n(?![ \t]*\n)[^\n]*)*"),
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\n]*(?:\n(?![ \t]*\n)[^\n]*)*",
+        0,
         "[REDACTED_PRIVATE_KEY]",
     ),
     (
-        re.compile(r"\bssh-(?:rsa|ed25519|dss)\s+[A-Za-z0-9+/=]{32,}(?:\s+[^\s\n]+)?"),
+        r"\bssh-(?:rsa|ed25519|dss)\s+[A-Za-z0-9+/=]{32,}(?:\s+[^\s\n]+)?",
+        0,
         "[REDACTED_SSH_KEY]",
     ),
     (
-        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+        0,
         "[REDACTED_JWT]",
     ),
     (
-        re.compile(
-            r"\b(?:sk-(?:proj-|ant-[A-Za-z0-9_\-]{1,32}-)?[A-Za-z0-9_\-]{16,}|"
-            r"(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|"
-            r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
-            r"glpat-[A-Za-z0-9_\-=]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|"
-            r"pypi-[A-Za-z0-9_\-]{20,}|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}|"
-            r"AIza[0-9A-Za-z_\-]{30,}|xox[baprs]-[0-9A-Za-z\-]{10,}|"
-            r"(?:AKIA|ASIA)[0-9A-Z]{16})\b"
-        ),
+        r"\b(?:sk-(?:proj-|ant-[A-Za-z0-9_\-]{1,32}-)?[A-Za-z0-9_\-]{16,}|"
+        r"(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|"
+        r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+        r"glpat-[A-Za-z0-9_\-=]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|"
+        r"pypi-[A-Za-z0-9_\-]{20,}|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}|"
+        r"AIza[0-9A-Za-z_\-]{30,}|xox[baprs]-[0-9A-Za-z\-]{10,}|"
+        r"(?:AKIA|ASIA)[0-9A-Z]{16})\b",
+        0,
         "[REDACTED_SECRET]",
     ),
     (
-        re.compile(r"\b(Bearer\s+)(?![\[<])[A-Za-z0-9._\-+/=]{12,}", re.I),
+        r"\b(Bearer\s+)(?![\[<])[A-Za-z0-9._\-+/=]{12,}",
+        re.I,
         r"\1[REDACTED_TOKEN]",
     ),
     (
-        re.compile(r"\b(Authorization\s*:\s*Basic\s+)(?![\[<])[A-Za-z0-9+/]{8,}={0,2}\b", re.I),
+        r"\b(Authorization\s*:\s*Basic\s+)(?![\[<])[A-Za-z0-9+/]{8,}={0,2}\b",
+        re.I,
         r"\1[REDACTED_BASIC_AUTH]",
     ),
     (
-        re.compile(r"\b(Basic\s+)(?=[A-Za-z0-9+/=]*[0-9+/=])(?![\[<])[A-Za-z0-9+/]{12,}={0,2}\b", re.I),
+        r"\b(Basic\s+)(?=[A-Za-z0-9+/=]*[0-9+/=])(?![\[<])[A-Za-z0-9+/]{12,}={0,2}\b",
+        re.I,
         r"\1[REDACTED_BASIC_AUTH]",
     ),
     (
-        re.compile(r"(?<![A-Za-z0-9+.\-])([a-zA-Z][a-zA-Z0-9+.\-]{0,15}://)(?![\[<])(?:[^/\s:@]*):([^/\s@]+)@"),
+        r"(?<![A-Za-z0-9+.\-])([a-zA-Z][a-zA-Z0-9+.\-]{0,15}://)(?![\[<])(?:[^/\s:@]*):([^/\s@]+)@",
+        0,
         r"\1[REDACTED_CREDS]@",
     ),
     (
-        re.compile(
-            r"\b((?:[A-Za-z0-9_]{0,40}?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
-            r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
-            r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*(['\"`]))"
-            r"(?![\[<])(?!(?:true|false|null|none)\2)(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})\2)((?:(?!\2)[^\n]){6,})(\2)",
-            re.I,
-        ),
+        r"\b((?:[A-Za-z0-9_]{0,40}?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
+        r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
+        r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*(['\"`]))"
+        r"(?![\[<])(?!(?:true|false|null|none)\2)(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})\2)((?:(?!\2)[^\n]){6,})(\2)",
+        re.I,
         r"\1[REDACTED_SECRET]\4",
     ),
     (
-        re.compile(
-            r"\b((?:[A-Za-z0-9_]{0,40}?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
-            r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
-            r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*)"
-            r"(?![\[<'\"`])(?!(?:true|false|null|none)\b)(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})\b)([^\s'\"`,;&|}\]>\n]{6,})",
-            re.I,
-        ),
+        r"\b((?:[A-Za-z0-9_]{0,40}?(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|"
+        r"client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|"
+        r"aws_secret_access_key|secret)['\"]?\s*[:=]\s*)"
+        r"(?![\[<'\"`])(?!(?:true|false|null|none)\b)(?!(?-i:[A-Z]+(?:_[A-Z0-9]+){2,})\b)([^\s'\"`,;&|}\]>\n]{6,})",
+        re.I,
         r"\1[REDACTED_SECRET]",
     ),
     (
-        re.compile(
-            r"\b((?:my\s+|mi\s+)?(?:password|passwd|contrase[nñ]a)\s+(?:is|was|es|era)\s+['\"`]?)"
-            r"(?![\[<])([^\s'\"`,.;&|}\]>\n]{4,})",
-            re.I,
-        ),
+        r"\b((?:my\s+|mi\s+)?(?:password|passwd|contrase[nñ]a)\s+(?:is|was|es|era)\s+['\"`]?)"
+        r"(?![\[<])([^\s'\"`,.;&|}\]>\n]{4,})",
+        re.I,
         r"\1[REDACTED_SECRET]",
     ),
 )
+
+_SECRET_PATTERNS_CACHE: tuple[tuple[re.Pattern, str], ...] | None = None
+_SAFE_REDIRECT_HANDLER_CLS: type | None = None
+
+
+def _get_secret_patterns() -> tuple[tuple[re.Pattern, str], ...]:
+    global _SECRET_PATTERNS_CACHE
+    if _SECRET_PATTERNS_CACHE is None:
+        _SECRET_PATTERNS_CACHE = tuple(
+            (re.compile(pat, flags), repl) for pat, flags, repl in _SECRET_PATTERN_SPECS
+        )
+    return _SECRET_PATTERNS_CACHE
 
 
 def strip_zero_width(text: str) -> str:
@@ -297,7 +307,7 @@ def scrub_secrets(text: str) -> tuple[str, int]:
     candidate = strip_zero_width(text)
     cleaned = candidate
     total = 0
-    for pattern, replacement in _SECRET_PATTERNS:
+    for pattern, replacement in _get_secret_patterns():
         cleaned, n = pattern.subn(replacement, cleaned)
         total += n
     if total == 0:
@@ -306,9 +316,12 @@ def scrub_secrets(text: str) -> tuple[str, int]:
 
 
 def normalize_text(text: str) -> str:
-    nfkd = unicodedata.normalize("NFKD", text or "")
-    stripped = "".join(c for c in nfkd if not unicodedata.combining(c))
-    return stripped.lower()
+    if not text:
+        return ""
+    if text.isascii():
+        return text.lower()
+    nfkd = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
 
 
 def _neutralize_meta_colons(text: str) -> str:
@@ -408,6 +421,8 @@ def classify_compartment(rel_to_memory: str, cfg: dict) -> str | None:
 
 def validate_endpoint_url(url: str, *, allow_insecure_remote: bool = False) -> str:
     """Allows HTTPS everywhere and HTTP only on loopback unless explicitly opted in."""
+    from urllib.parse import urlparse
+
     cleaned = str(url or "").strip()
     if not cleaned:
         raise ValueError("Endpoint URL must not be empty.")
@@ -429,37 +444,58 @@ def validate_endpoint_url(url: str, *, allow_insecure_remote: bool = False) -> s
     raise ValueError(f"Disallowed URL scheme '{scheme}' in endpoint URL.")
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Re-validates redirect targets, blocks HTTPS->HTTP downgrade, and strips auth on host change."""
+def _get_safe_redirect_handler_cls() -> type:
+    global _SAFE_REDIRECT_HANDLER_CLS
+    if _SAFE_REDIRECT_HANDLER_CLS is None:
+        import urllib.error
+        import urllib.request
+        from urllib.parse import urlparse
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        old_parsed = urlparse(req.full_url)
-        new_parsed = urlparse(newurl)
-        if old_parsed.scheme.lower() == "https" and new_parsed.scheme.lower() != "https":
-            raise urllib.error.HTTPError(
-                newurl, code, f"Blocked insecure redirect downgrade to {new_parsed.scheme}", headers, fp
-            )
-        try:
-            validate_endpoint_url(newurl)
-        except ValueError as exc:
-            raise urllib.error.HTTPError(newurl, code, f"Blocked redirect target: {exc}", headers, fp) from None
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is None:
-            return None
-        old_origin = (old_parsed.scheme.lower(), (old_parsed.hostname or "").lower(), old_parsed.port)
-        new_origin = (new_parsed.scheme.lower(), (new_parsed.hostname or "").lower(), new_parsed.port)
-        if old_origin != new_origin:
-            for hdr_name in list(new_req.headers.keys()):
-                if hdr_name.lower() == "authorization":
-                    del new_req.headers[hdr_name]
-            for hdr_name in list(new_req.unredirected_hdrs.keys()):
-                if hdr_name.lower() == "authorization":
-                    del new_req.unredirected_hdrs[hdr_name]
-        return new_req
+        class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+            """Re-validates redirect targets, blocks HTTPS->HTTP downgrade, and strips auth on host change."""
+
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                old_parsed = urlparse(req.full_url)
+                new_parsed = urlparse(newurl)
+                if old_parsed.scheme.lower() == "https" and new_parsed.scheme.lower() != "https":
+                    raise urllib.error.HTTPError(
+                        newurl, code, f"Blocked insecure redirect downgrade to {new_parsed.scheme}", headers, fp
+                    )
+                try:
+                    validate_endpoint_url(newurl)
+                except ValueError as exc:
+                    raise urllib.error.HTTPError(newurl, code, f"Blocked redirect target: {exc}", headers, fp) from None
+                new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                if new_req is None:
+                    return None
+                old_origin = (old_parsed.scheme.lower(), (old_parsed.hostname or "").lower(), old_parsed.port)
+                new_origin = (new_parsed.scheme.lower(), (new_parsed.hostname or "").lower(), new_parsed.port)
+                if old_origin != new_origin:
+                    for hdr_name in list(new_req.headers.keys()):
+                        if hdr_name.lower() == "authorization":
+                            del new_req.headers[hdr_name]
+                    for hdr_name in list(new_req.unredirected_hdrs.keys()):
+                        if hdr_name.lower() == "authorization":
+                            del new_req.unredirected_hdrs[hdr_name]
+                return new_req
+
+        _SAFE_REDIRECT_HANDLER_CLS = _SafeRedirectHandler
+    return _SAFE_REDIRECT_HANDLER_CLS
 
 
-def urlopen_safe(req: urllib.request.Request, *, timeout: int = 120):
+def urlopen_safe(req, *, timeout: int = 120):
     """Opens HTTP(S) requests with redirect re-validation and cross-origin auth stripping."""
+    import urllib.request
+
     validate_endpoint_url(req.full_url)
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    handler_cls = _get_safe_redirect_handler_cls()
+    opener = urllib.request.build_opener(handler_cls())
     return opener.open(req, timeout=timeout)
+
+
+def __getattr__(name: str):
+    if name == "_SECRET_PATTERNS":
+        return _get_secret_patterns()
+    if name == "_SafeRedirectHandler":
+        return _get_safe_redirect_handler_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

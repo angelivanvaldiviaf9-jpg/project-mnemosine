@@ -143,41 +143,11 @@ def _safe_read_xml_member(
     return ET.fromstring(raw)
 
 
-def _extract_docx_blocks(path: Path) -> list[tuple[str, str]]:
-    blocks = []
-    budget = [0]
-    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-    with zipfile.ZipFile(path, "r") as zf:
-        _validate_zip_limits(zf)
-        names = set(zf.namelist())
-        if "word/document.xml" not in names:
-            raise UnverifiableFileError("Missing required word/document.xml in DOCX package")
-        targets: list[tuple[str, str]] = [("word/document.xml", "paragraph")]
-        for h_name in sorted(n for n in names if re.match(r"word/header\d*\.xml$", n)):
-            targets.append((h_name, f"{Path(h_name).stem} p"))
-        for f_name in sorted(n for n in names if re.match(r"word/footer\d*\.xml$", n)):
-            targets.append((f_name, f"{Path(f_name).stem} p"))
-
-        for xml_name, prefix in targets:
-            root = _safe_read_xml_member(zf, xml_name, budget=budget)
-            for idx, p in enumerate(root.findall(".//w:p", ns), start=1):
-                txt = "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
-                if txt:
-                    blocks.append((f"{prefix} {idx}", txt))
-    return blocks
-
-
-def _analyze_docx_structure(path: Path) -> list[dict]:
+def _analyze_docx_document_root(root: ET.Element) -> list[dict]:
     """Detects table-simulated TOC without native Word TOC and gray left-bar callout overuse."""
     findings: list[dict] = []
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
     w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    with zipfile.ZipFile(path, "r") as zf:
-        _validate_zip_limits(zf)
-        if "word/document.xml" not in zf.namelist():
-            return findings
-        root = _safe_read_xml_member(zf, "word/document.xml", budget=[0])
-
     body = root.find("w:body", ns)
     if body is None:
         return findings
@@ -227,6 +197,52 @@ def _analyze_docx_structure(path: Path) -> list[dict]:
     if len(callouts) >= 3:
         findings.append({"category": "docx_callout_overuse", "rule": f"Overuse of shaded left-border callout boxes ({len(callouts)} paragraphs)", "location": f"paragraphs {', '.join(str(c[0]) for c in callouts[:5])}", "snippet": callouts[0][1] or "Shaded left-border box"})
     return findings
+
+
+def _extract_docx_blocks_and_structure(path: Path) -> tuple[list[tuple[str, str]], list[dict]]:
+    blocks: list[tuple[str, str]] = []
+    budget = [0]
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    with zipfile.ZipFile(path, "r") as zf:
+        _validate_zip_limits(zf)
+        names = set(zf.namelist())
+        if "word/document.xml" not in names:
+            raise UnverifiableFileError("Missing required word/document.xml in DOCX package")
+        doc_root = _safe_read_xml_member(zf, "word/document.xml", budget=budget)
+        for idx, p in enumerate(doc_root.findall(".//w:p", ns), start=1):
+            txt = "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
+            if txt:
+                blocks.append((f"paragraph {idx}", txt))
+        struct_findings = _analyze_docx_document_root(doc_root)
+
+        extra_targets: list[tuple[str, str]] = []
+        for h_name in sorted(n for n in names if re.match(r"word/header\d*\.xml$", n)):
+            extra_targets.append((h_name, f"{Path(h_name).stem} p"))
+        for f_name in sorted(n for n in names if re.match(r"word/footer\d*\.xml$", n)):
+            extra_targets.append((f_name, f"{Path(f_name).stem} p"))
+
+        for xml_name, prefix in extra_targets:
+            root = _safe_read_xml_member(zf, xml_name, budget=budget)
+            for idx, p in enumerate(root.findall(".//w:p", ns), start=1):
+                txt = "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
+                if txt:
+                    blocks.append((f"{prefix} {idx}", txt))
+    return blocks, struct_findings
+
+
+def _extract_docx_blocks(path: Path) -> list[tuple[str, str]]:
+    blocks, _ = _extract_docx_blocks_and_structure(path)
+    return blocks
+
+
+def _analyze_docx_structure(path: Path) -> list[dict]:
+    """Detects table-simulated TOC without native Word TOC and gray left-bar callout overuse."""
+    with zipfile.ZipFile(path, "r") as zf:
+        _validate_zip_limits(zf)
+        if "word/document.xml" not in zf.namelist():
+            return []
+        root = _safe_read_xml_member(zf, "word/document.xml", budget=[0])
+    return _analyze_docx_document_root(root)
 
 
 def _has_clear_spanish(text: str) -> bool:
@@ -1021,8 +1037,7 @@ def validate_file(
         return res
     if ext == ".docx":
         try:
-            blocks = _extract_docx_blocks(p)
-            struct_findings = _analyze_docx_structure(p)
+            blocks, struct_findings = _extract_docx_blocks_and_structure(p)
         except _OOXML_ERRORS as exc:
             return {
                 "file": str(p),
