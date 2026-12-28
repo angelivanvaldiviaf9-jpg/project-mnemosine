@@ -383,6 +383,42 @@ class TestV050Optimizations(unittest.TestCase):
             self.assertEqual(len(pool._conns), 0)
             self.assertIsNone(engine._ACTIVE_RO_POOL.get())
 
+    def test_opt7_compiled_compartment_cache_mutation_safety_and_speed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            cfg = _make_cfg(ws)
+            security._compile_compartment_rules.cache_clear()
+
+            self.assertEqual(security.classify_compartment("technical/note.md", cfg), "technical")
+            self.assertEqual(security.classify_compartment("technical/note.md", cfg), "technical")
+            self.assertEqual(security._compile_compartment_rules.cache_info().hits, 1)
+
+            # Dot-files (matching Path.stem parity) and path traversal edge cases.
+            self.assertTrue(security.is_personal_rel_path("personal.md", cfg))
+            self.assertTrue(security.is_personal_rel_path("personal-notes.md", cfg))
+            self.assertFalse(security.is_personal_rel_path(".personal.md", cfg))
+            self.assertEqual(security.classify_compartment(".personal.md", cfg), "technical")
+            self.assertFalse(security.is_personal_rel_path(".gitignore", cfg))
+            self.assertIsNone(security.classify_compartment("../personal/x.md", cfg))
+            self.assertFalse(security.is_personal_rel_path("../personal/x.md", cfg))
+
+            # In-place mutation of cfg["compartments"] (including Spanish aliases) must take effect immediately.
+            cfg["compartments"]["privado"] = ["boveda/"]
+            cfg["compartments"]["estilo"] = ["voz/"]
+            cfg["compartments"]["tecnico"] = ["lab/"]
+            cfg["compartments"]["escuela"] = ["clases/"]
+            self.assertEqual(security.classify_compartment("boveda/secreto.md", cfg), "personal")
+            self.assertTrue(security.is_personal_rel_path("boveda/secreto.md", cfg))
+            self.assertEqual(security.classify_compartment("voz/tono.md", cfg), "style")
+            self.assertEqual(security.classify_compartment("lab/notas.md", cfg), "technical")
+            self.assertEqual(security.classify_compartment("clases/java.md", cfg), "academic")
+
+            # In-place mutation of inbox_by_compartment.personal must take effect immediately.
+            custom_priv_inbox = cfg["memory_dir"] / "technical" / "custom_priv_in.md"
+            cfg["inbox_by_compartment"]["personal"] = str(custom_priv_inbox)
+            self.assertEqual(security.classify_compartment("technical/custom_priv_in.md", cfg), "personal")
+            self.assertTrue(security.is_personal_rel_path("technical/custom_priv_in.md", cfg))
+
 
 if __name__ == "__main__":
     unittest.main()
