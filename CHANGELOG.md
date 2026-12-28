@@ -88,6 +88,58 @@ semantic versioning.
   the sentence that broke the run.
 - `load_style_profile` rejects non-finite or boolean values inside `mattr` and
   `punct_per_100w`.
+- Two-pass adversarial security and robustness audit (36 real bugs fixed
+  across Pass 1, Pass 2, and review, plus 22 regression tests):
+  - OOXML/XML safety: replaced byte/string DTD scan with Expat
+    `ParserCreate()` handlers (closing UTF-16BE without BOM bypass), caught
+    Expat `ValueError` for unsupported multi-byte encodings as `UNVERIFIABLE`,
+    enforced cumulative ZIP decompression budgets (including
+    `_analyze_docx_structure` and `validate_xlsx`), propagated
+    `UnverifiableFileError` in `_load_slide_inheritance`, rejected leading `/`
+    or `..` before `normpath`, removed dead XML scan helpers, checked XLSX
+    worksheet `Type`/`TargetMode` and `inlineStr`/`sharedStrings` error cells,
+    normalized backslash `.rels` targets, and scanned `xl/sharedStrings.xml` in
+    `minimal` mode.
+  - Isolation and compartments: `assert_distinct_db_paths()` (including
+    hardlink `os.path.samefile`) in `config.py`, `engine.py`, and `doctor`;
+    `classify_compartment()` + `is_personal_rel_path()` prioritizing `personal`
+    and Spanish `privado` aliases, nested prefixes, `inbox_by_compartment`, and
+    `posixpath.normpath`; `is_personal_queue_entry()` shared by `consolidator`
+    and `session_start`; `security._ZERO_WIDTH_RE` aligned with `style_detect`;
+    `load_config()` validating `custom_validator_rules_path` and
+    `style_profile_path` with `inbox_by_compartment` + `workspace_root`;
+    `validator.py` CLI passing `cfg` (fail-closed if config fails to load);
+    `list_source_files()` matching full relative prefixes; `is_link_or_junction()`
+    with Python 3.10/3.11 Windows reparse-point fallback in
+    `check_memory_symlinks()` (catching root loops, `personal`-named escapes,
+    and non-indexable targets) and `build_style_profile()`.
+  - ReDoS, Unicode, and markup: hardened `_check_safe_regex()` against optional
+    nested quantifiers, standalone/inline flags (`(?i)`, `(?x)`), named groups,
+    non-literal quantified alternations, named/escaped backreferences, and
+    adjacent overlapping unbounded quantifiers (while preserving `\w+\s+\w+` and
+    `\d+\.\d+`); normalized `strip_zero_width()` to NFC with soft-hyphen
+    stripping; extended `EMOJI_RE` and `_CLI_PATH_RE`; fixed backslash-escaped
+    backticks, multi-backtick spans, fence length/info-string rules, unclosed
+    frontmatter, HTML comments, even-backslash `\$`, LaTeX verbatim parsing,
+    CommonMark `<file with spaces>`, and UNC/absolute/trailing-junk link checks;
+    rejected non-finite `min_score`.
+  - Runtime, concurrency, and hooks: `connect_db_readonly()` refuses missing
+    DBs (no 0-byte ghost files); `_stored_rel_path()` fixes external
+    `memory_dir` in `get_task_guidance()` and `run_gc()`; `gc_archived`
+    persists across unchanged reindex; `run_gc(dry_run=True)` opens DB
+    read-only; `_prune_orphan_runtime_dirs()` keeps non-empty queues even with
+    `runtime_meta.json`; `watch_memory()` initializes missing DBs and reports
+    `personal_removed`; `fsio.file_lock()` parses `timeout` before `os.open`;
+    `process_consolidation_queue()` holds a `.worker` lock across read/write/drain;
+    `session_start.py` avoids importing `engine`/`consolidator`;
+    `stop_session_capture.py` scrubs up to 100k chars before slicing and writes
+    `runtime_meta.json`; `post_write_check.py` passes `cfg` and skips logging
+    personal paths; `guard_destructive.py` blocks verb-position flagless
+    delete aliases, `git restore` (allowing `--staged`), `git branch -D`, and
+    `git push --force`.
+  - Deferred intentionally: `resolve_runtime_dir()` keeps `str(resolved_db)`
+    hashing to preserve existing Windows runtime directory hashes; editing
+    archived chunk text creates a new content-addressed `chunk_uid`.
 
 ## [0.4.4] - 2026-12-27
 

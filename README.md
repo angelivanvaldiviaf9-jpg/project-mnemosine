@@ -134,7 +134,7 @@ Project Mnemosine ships as a universal memory engine first. Style and coursework
 
 ## Verified Benchmark & Test Results (`v0.5.0` / `Gen 3`)
 
-Run `python -W default -m unittest discover -s tests` for all **162** unit, security, concurrency, recovery, hook, evolution, telemetry, adoption, efficiency, calibration, maintenance, and adversarial suites (run in CI on Ubuntu and Windows across Python `3.10`-`3.13`, plus wheel builds and out-of-repo `pip install` + MCP smoke tests). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`) on Windows NTFS:
+Run `python -W default -m unittest discover -s tests` for all **184** unit, security, concurrency, recovery, hook, evolution, telemetry, adoption, efficiency, calibration, maintenance, and adversarial suites (run in CI on Ubuntu and Windows across Python `3.10`-`3.13`, plus wheel builds and out-of-repo `pip install` + MCP smoke tests). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`) on Windows NTFS:
 
 | Suite | Scope | Result (`v0.5.0`) |
 |---|---|---|
@@ -158,7 +158,7 @@ Run `python -W default -m unittest discover -s tests` for all **162** unit, secu
 | Latency with `record_usage=True` (Win NTFS) | n/a | `15.43 ms` | `15.83 ms` |
 | Avg latency without usage (pure FTS5) | `3.96 ms` | `5.89 ms` Win NTFS | `5.40 ms` Win NTFS |
 | Physical isolation leaks | `0` | `0` (`personal_in_public_db: 0`) | `0` (`personal_in_public_db: 0`) |
-| Automated test count | Baseline CI suite | `125/125` (`0` `ResourceWarning`) | `162/162` (`0` `ResourceWarning`) |
+| Automated test count | Baseline CI suite | `125/125` (`0` `ResourceWarning`) | `184/184` (`0` `ResourceWarning`) |
 
 ---
 
