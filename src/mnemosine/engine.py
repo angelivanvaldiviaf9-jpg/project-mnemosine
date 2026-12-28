@@ -9,12 +9,15 @@ on every write path, and supporting 4 memory scopes with forgetting-curve decay,
 """
 
 import argparse
+import contextvars
+import functools
 import hashlib
 import json
 import math
 import os
 import re
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -54,7 +57,6 @@ from mnemosine.security import (
     _META_KEY_NAMES,
     _PERSONAL_STEM_PREFIXES,
     _RESERVED_PROJECT_RE,
-    _SECRET_PATTERNS,
     _UNICODE_BREAKS_RE,
     _ZERO_WIDTH_RE,
     _neutralize_meta_colons,
@@ -466,6 +468,110 @@ def connect_db_readonly(db_path: Path) -> sqlite3.Connection:
             raise
     conn.row_factory = sqlite3.Row
     return conn
+
+
+class ReadOnlyConnPool:
+    """Per-context read-only SQLite connection pool keyed by resolved DB path."""
+
+    def __init__(self) -> None:
+        self._conns: dict[str, tuple[sqlite3.Connection, tuple[int, int, int]]] = {}
+
+    @staticmethod
+    def _key(db_path: Path) -> str:
+        return str(Path(db_path).resolve(strict=False))
+
+    def get(self, db_path: Path) -> sqlite3.Connection:
+        p = Path(db_path)
+        if not p.exists() or not p.is_file():
+            self.evict(p)
+            raise FileNotFoundError(f"SQLite database file not found: {p}")
+        try:
+            st = p.stat()
+        except OSError:
+            self.evict(p)
+            raise FileNotFoundError(f"SQLite database file not found: {p}") from None
+        if st.st_size == 0:
+            self.evict(p)
+            raise sqlite3.DatabaseError(f"Empty SQLite database file: {p.name}")
+        key = self._key(p)
+        sig = (int(st.st_ino), int(st.st_ctime_ns), int(st.st_size))
+        entry = self._conns.get(key)
+        if entry is not None:
+            conn, old_sig = entry
+            if sig[0] != 0 and old_sig[0] == sig[0] and old_sig[1] == sig[1]:
+                return conn
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            self._conns.pop(key, None)
+        conn = connect_db_readonly(p)
+        self._conns[key] = (conn, sig)
+        return conn
+
+    def evict(self, db_path: Path) -> None:
+        key = self._key(db_path)
+        entry = self._conns.pop(key, None)
+        if entry is not None:
+            try:
+                entry[0].close()
+            except sqlite3.Error:
+                pass
+
+    def close_all(self) -> None:
+        items = list(self._conns.values())
+        self._conns.clear()
+        for conn, _sig in items:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+_ACTIVE_RO_POOL: contextvars.ContextVar[ReadOnlyConnPool | None] = contextvars.ContextVar(
+    "_ACTIVE_RO_POOL", default=None
+)
+
+
+@contextmanager
+def readonly_conn_pool():
+    """Reuses read-only SQLite connections within the context and closes all on exit."""
+    pool = ReadOnlyConnPool()
+    token = _ACTIVE_RO_POOL.set(pool)
+    try:
+        yield pool
+    finally:
+        _ACTIVE_RO_POOL.reset(token)
+        pool.close_all()
+
+
+def invalidate_ro_pool(db_path: Path | None = None) -> None:
+    """Closes and evicts cached read-only connections before writes, VACUUM, or rebuilds."""
+    pool = _ACTIVE_RO_POOL.get()
+    if pool is None:
+        return
+    if db_path is None:
+        pool.close_all()
+    else:
+        pool.evict(db_path)
+
+
+@contextmanager
+def _acquire_readonly_db(db_path: Path):
+    pool = _ACTIVE_RO_POOL.get()
+    if pool is None:
+        conn = connect_db_readonly(db_path)
+        try:
+            yield conn
+        finally:
+            conn.close()
+        return
+    conn = pool.get(db_path)
+    try:
+        yield conn
+    except (sqlite3.DatabaseError, FileNotFoundError):
+        pool.evict(db_path)
+        raise
 
 
 def _l2_normalize(vec: list[float]) -> list[float]:
@@ -916,56 +1022,118 @@ def chunk_jsonl(content: str, base_line: int = 1) -> list[dict]:
     return chunks
 
 
-def list_source_files(cfg: dict, include_personal: bool = True) -> list[tuple[Path, str, str]]:
+def _entry_is_link_or_junction(entry: os.DirEntry, st_l: os.stat_result | None) -> bool:
+    """Returns True for symlinks and NTFS junctions without misclassifying OneDrive cloud files."""
+    try:
+        if entry.is_symlink():
+            return True
+    except OSError:
+        return True
+    fn = getattr(entry, "is_junction", None)
+    if callable(fn):
+        try:
+            if fn():
+                return True
+        except OSError:
+            return True
+    if os.name == "nt" and st_l is not None:
+        attrs = getattr(st_l, "st_file_attributes", 0)
+        tag = getattr(st_l, "st_reparse_tag", 0)
+        if (attrs & 0x0400) and tag in (0, 0xA0000003, 0xA000000C):
+            return True
+    return False
+
+
+def _list_source_files_with_stat(
+    cfg: dict, include_personal: bool = True
+) -> list[tuple[Path, str, str, int, int, float]]:
     mem_dir: Path = cfg["memory_dir"]
     ws_root: Path = cfg["workspace_root"]
-    candidates: list[tuple[Path, str, str]] = []
+    candidates: list[tuple[Path, str, str, int, int, float]] = []
     if not mem_dir.exists():
         return candidates
     mem_resolved = mem_dir.resolve()
     ws_resolved = ws_root.resolve()
+    ws_has_mem = mem_resolved.is_relative_to(ws_resolved)
+    mem_rel_to_ws = mem_resolved.relative_to(ws_resolved).as_posix() if ws_has_mem else ""
+    valid_exts = (".md", ".jsonl", ".txt")
 
-    for root_str, dirnames, filenames in os.walk(mem_dir, topdown=True):
-        root_path = Path(root_str)
-        kept_dirs: list[str] = []
-        for d in sorted(dirnames):
-            d_low = d.lower()
-            if d_low in _EXCLUDED_DIR_PARTS:
+    def _walk(cur_raw: Path, cur_res: Path, rel_prefix: str) -> None:
+        try:
+            with os.scandir(cur_raw) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                st_l = entry.stat(follow_symlinks=False)
+            except OSError:
                 continue
-            rel_d = (root_path / d).relative_to(mem_dir).as_posix()
-            if not include_personal and security.is_personal_rel_path(f"{rel_d}/_probe.md", cfg):
+            is_link = _entry_is_link_or_junction(entry, st_l)
+            if stat.S_ISDIR(st_l.st_mode):
+                if is_link:
+                    continue
+                if entry.name.lower() in _EXCLUDED_DIR_PARTS:
+                    continue
+                rel_d = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+                if not include_personal and security.is_personal_rel_path(f"{rel_d}/_probe.md", cfg):
+                    continue
+                _walk(cur_raw / entry.name, cur_res / entry.name, rel_d)
                 continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
 
-        for fname in sorted(filenames):
-            if Path(fname).suffix.lower() not in (".md", ".jsonl", ".txt"):
+            if os.path.splitext(entry.name)[1].lower() not in valid_exts:
                 continue
-            fp = root_path / fname
-            rel_mem_raw = fp.relative_to(mem_dir).as_posix()
+            rel_mem_raw = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
             comp_raw = classify_compartment(rel_mem_raw, cfg)
             if comp_raw is None:
                 continue
             if not include_personal and comp_raw == "personal":
                 continue
-            if not fp.is_file():
-                continue
-            try:
-                fp_resolved = fp.resolve()
-            except OSError:
-                continue
-            if not fp_resolved.is_relative_to(mem_resolved):
-                continue
-            rel_mem_res = fp_resolved.relative_to(mem_resolved).as_posix()
-            comp = classify_compartment(rel_mem_res, cfg)
-            if comp is None or comp_raw != comp:
-                continue
-            if not include_personal and comp == "personal":
-                continue
-            rel_ws = fp_resolved.relative_to(ws_resolved).as_posix() if fp_resolved.is_relative_to(ws_resolved) else rel_mem_res
-            candidates.append((fp_resolved, rel_ws, comp))
+
+            if is_link:
+                fp = cur_raw / entry.name
+                if not fp.is_file():
+                    continue
+                try:
+                    fp_resolved = fp.resolve()
+                    st_f = fp_resolved.stat()
+                except OSError:
+                    continue
+                if not fp_resolved.is_relative_to(mem_resolved):
+                    continue
+                rel_mem_res = fp_resolved.relative_to(mem_resolved).as_posix()
+                comp = classify_compartment(rel_mem_res, cfg)
+                if comp is None or comp_raw != comp:
+                    continue
+                if not include_personal and comp == "personal":
+                    continue
+                rel_ws = (
+                    fp_resolved.relative_to(ws_resolved).as_posix()
+                    if fp_resolved.is_relative_to(ws_resolved)
+                    else rel_mem_res
+                )
+                candidates.append((fp_resolved, rel_ws, comp, st_f.st_size, st_f.st_mtime_ns, st_f.st_mtime))
+            else:
+                if not stat.S_ISREG(st_l.st_mode):
+                    continue
+                fp_resolved = cur_res / entry.name
+                rel_ws = (
+                    (f"{mem_rel_to_ws}/{rel_mem_raw}" if mem_rel_to_ws and mem_rel_to_ws != "." else rel_mem_raw)
+                    if ws_has_mem
+                    else rel_mem_raw
+                )
+                candidates.append((fp_resolved, rel_ws, comp_raw, st_l.st_size, st_l.st_mtime_ns, st_l.st_mtime))
+
+    _walk(mem_resolved, mem_resolved, "")
     candidates.sort(key=lambda item: item[1])
     return candidates
+
+
+def list_source_files(cfg: dict, include_personal: bool = True) -> list[tuple[Path, str, str]]:
+    return [
+        (fp, rel, comp)
+        for fp, rel, comp, _sz, _mns, _mt in _list_source_files_with_stat(cfg, include_personal=include_personal)
+    ]
 
 
 def _validate_write_dest(
@@ -1561,6 +1729,7 @@ def _sync_partition_db(
     use_embeddings: bool,
     prune: bool = False,
 ) -> dict:
+    invalidate_ro_pool(db_path)
     conn = connect_db(db_path)
     try:
         removed = _check_purge_guard(conn, candidates, is_personal, prune)
@@ -1630,6 +1799,7 @@ def index_all(
         (target_priv_db, personal_files, True),
     ):
         if part_db.exists():
+            invalidate_ro_pool(part_db)
             pre_conn = connect_db(part_db, synchronous=sync_mode)
             try:
                 _check_purge_guard(pre_conn, part_files, is_priv, prune)
@@ -1694,6 +1864,12 @@ def _parse_iso_date(val: str) -> date | None:
         return datetime.strptime(val[:10], "%Y-%m-%d").date()
     except ValueError:
         return None
+
+
+@functools.lru_cache(maxsize=2048)
+def _compile_token_pattern(tok: str) -> re.Pattern:
+    pat = rf"(?<!\w){re.escape(tok)}" if len(tok) >= 4 else rf"(?<!\w){re.escape(tok)}(?!\w)"
+    return re.compile(pat, re.UNICODE)
 
 
 def _fts_expr(tokens: list[str]) -> str:
@@ -1783,10 +1959,7 @@ def _search_conn(
 
     results = []
     tok_set = set(tokens)
-    tok_patterns = [
-        re.compile(rf"(?<!\w){re.escape(t)}" if len(t) >= 4 else rf"(?<!\w){re.escape(t)}(?!\w)", re.UNICODE)
-        for t in tokens
-    ]
+    tok_pairs = [(t, _compile_token_pattern(t)) for t in tokens]
     today = datetime.now().date()
     for r in rows:
         cid = r["id"]
@@ -1803,14 +1976,14 @@ def _search_conn(
         body_norm = str(r["text_norm"] or "") or normalize_text(r["text"])
         haystack = f"{head_norm} {body_norm}"
         header_hits = sum(1 for t in tok_set if t in head_norm)
-        matched_tokens = sum(1 for pat in tok_patterns if pat.search(haystack)) if tok_patterns else 0
+        matched_tokens = sum(1 for t, pat in tok_pairs if t in haystack and pat.search(haystack)) if tok_pairs else 0
         if used_like_fallback and matched_tokens == 0 and tokens:
             matched_tokens = sum(1 for t in tokens[:6] if t in haystack)
 
-        if tok_patterns and q_vec is None and matched_tokens == 0:
+        if tok_pairs and q_vec is None and matched_tokens == 0:
             continue
 
-        cov = (matched_tokens / len(tok_patterns)) if tok_patterns else 1.0
+        cov = (matched_tokens / len(tok_pairs)) if tok_pairs else 1.0
         cov_factor = 0.40 + 0.60 * cov
         header_boost = min(0.15, 0.04 * header_hits)
 
@@ -1907,17 +2080,17 @@ def _sync_dirty_files_if_needed(
     if eff_cd > 0 and last_check is not None and (now_mono - last_check) < eff_cd:
         return {"synced": 0, "removed": 0, "cooldown_hit": True}
 
-    all_cands = list_source_files(cfg, include_personal=is_personal)
-    candidates = (
-        [(fp, rel, comp) for fp, rel, comp in all_cands if comp == "personal"]
+    all_cands = _list_source_files_with_stat(cfg, include_personal=is_personal)
+    candidates_stat = (
+        [item for item in all_cands if item[2] == "personal"]
         if is_personal
-        else [(fp, rel, comp) for fp, rel, comp in all_cands if comp != "personal"]
+        else [item for item in all_cands if item[2] != "personal"]
     )
+    candidates = [(fp, rel, comp) for fp, rel, comp, _sz, _mns, _mt in candidates_stat]
     where_clause = "compartment = 'personal'" if is_personal else "compartment != 'personal'"
 
     try:
-        conn_ro = connect_db_readonly(db_path)
-        try:
+        with _acquire_readonly_db(db_path) as conn_ro:
             uv_row = conn_ro.execute("PRAGMA user_version;").fetchone()
             user_ver = int(uv_row[0]) if uv_row else 0
             if user_ver >= 3:
@@ -1938,8 +2111,6 @@ def _sync_dirty_files_if_needed(
                     f"SELECT path, mtime FROM files WHERE {where_clause}"
                 ).fetchall()
                 db_meta = {str(r["path"]): (float(r["mtime"] or 0.0), 0, -1) for r in rows}
-        finally:
-            conn_ro.close()
     except FileNotFoundError:
         return {"synced": 0, "removed": 0}
     except sqlite3.DatabaseError as exc:
@@ -1951,22 +2122,18 @@ def _sync_dirty_files_if_needed(
 
     modified_or_new: list[tuple[Path, str, str]] = []
     active_paths: set[str] = set()
-    for fp, rel, comp in candidates:
+    for fp, rel, comp, st_size, st_mtime_ns, st_mtime in candidates_stat:
         active_paths.add(rel)
-        try:
-            st = fp.stat()
-        except OSError:
-            continue
         meta = db_meta.get(rel)
         if meta is None:
             modified_or_new.append((fp, rel, comp))
             continue
         db_mtime, db_mtime_ns, db_size = meta
-        if db_size != st.st_size:
+        if db_size != st_size:
             modified_or_new.append((fp, rel, comp))
-        elif db_mtime_ns > 0 and st.st_mtime_ns != db_mtime_ns:
+        elif db_mtime_ns > 0 and st_mtime_ns != db_mtime_ns:
             modified_or_new.append((fp, rel, comp))
-        elif db_mtime_ns == 0 and abs(st.st_mtime - db_mtime) > 1e-3:
+        elif db_mtime_ns == 0 and abs(st_mtime - db_mtime) > 1e-3:
             modified_or_new.append((fp, rel, comp))
 
     deleted = set(db_meta.keys()) - active_paths
@@ -1977,6 +2144,7 @@ def _sync_dirty_files_if_needed(
     synced_count = 0
     removed_count = 0
     try:
+        invalidate_ro_pool(db_path)
         conn_w = connect_db(db_path, timeout=db_timeout)
         try:
             if deleted:
@@ -2108,11 +2276,8 @@ def search(
     if pub_allowed and target_db.exists():
         for attempt in range(2):
             try:
-                conn_pub = connect_db_readonly(target_db)
-                try:
+                with _acquire_readonly_db(target_db) as conn_pub:
                     results.extend(_search_conn(conn_pub, pub_allowed, tokens, q_vec, preview_only=_preview_only))
-                finally:
-                    conn_pub.close()
                 break
             except FileNotFoundError:
                 break
@@ -2124,11 +2289,8 @@ def search(
     if priv_requested and target_priv_db.exists():
         for attempt in range(2):
             try:
-                conn_priv = connect_db_readonly(target_priv_db)
-                try:
+                with _acquire_readonly_db(target_priv_db) as conn_priv:
                     results.extend(_search_conn(conn_priv, ["personal"], tokens, q_vec, preview_only=_preview_only))
-                finally:
-                    conn_priv.close()
                 break
             except FileNotFoundError:
                 break
@@ -2312,6 +2474,7 @@ def _recover_corrupt_db_if_needed(
     if not Path(cfg["memory_dir"]).exists():
         return False
     need_rebuild = False
+    invalidate_ro_pool(db_file)
     with fsio.file_lock(db_file):
         if not db_file.exists():
             need_rebuild = True
@@ -2413,14 +2576,11 @@ def get_details(
         )
         for attempt in range(2):
             try:
-                conn_pub = connect_db_readonly(target_db)
-                try:
+                with _acquire_readonly_db(target_db) as conn_pub:
                     for item in _fetch_details_from_db(conn_pub, pub_ints, pub_uids, list(COMPARTMENTS_PUBLIC)):
                         found_pub_int[item["id"]] = item
                         if item.get("uid"):
                             found_pub_uid[item["uid"]] = item
-                finally:
-                    conn_pub.close()
                 break
             except FileNotFoundError:
                 break
@@ -2439,14 +2599,11 @@ def get_details(
         )
         for attempt in range(2):
             try:
-                conn_priv = connect_db_readonly(target_priv_db)
-                try:
+                with _acquire_readonly_db(target_priv_db) as conn_priv:
                     for item in _fetch_details_from_db(conn_priv, priv_ints, priv_uids, ["personal"]):
                         found_priv_int[item["id"]] = item
                         if item.get("uid"):
                             found_priv_uid[item["uid"]] = item
-                finally:
-                    conn_priv.close()
                 break
             except FileNotFoundError:
                 break
@@ -2552,88 +2709,85 @@ def get_task_guidance(
     style_rows: list = []
     style_bm25: dict[int, float] = {}
     try:
-        conn = connect_db_readonly(target_db)
-    except FileNotFoundError:
-        return {"task": task, "register": norm_reg, "dpo_pairs": [], "antibodies": [], "style_rules": [], "tokens_est": 0}
-    try:
-        c_ph = ",".join("?" for _ in allowed)
-        bm25_scores: dict[int, float] = {}
-        if tokens:
-            fts_expr = _fts_expr(tokens)
-            try:
-                sql_fts = f"""
-                    SELECT c.id, bm25(chunks_fts) AS bscore
-                    FROM chunks_fts
-                    JOIN chunks c ON chunks_fts.rowid = c.id
-                    WHERE chunks_fts MATCH ?
-                      AND c.compartment IN ({c_ph})
-                      AND c.validity = 'active'
-                      AND LOWER(c.path) NOT LIKE '%inbox%'
-                      AND (c.path = ? OR c.path = ?)
-                    ORDER BY bscore ASC
-                    LIMIT 40
-                """
-                for r in conn.execute(sql_fts, [fts_expr, *allowed, dpo_rel, anti_rel]).fetchall():
-                    bm25_scores[r["id"]] = max(0.0, -float(r["bscore"]))
-            except sqlite3.OperationalError as e:
-                sys.stderr.write(f"[mnemosine] L5 FTS warning: {e}\n")
-
-        sel_cols = "id, path, compartment, heading, line_start, line_end, validity, utility, text"
-        if bm25_scores:
-            id_list = list(bm25_scores.keys())
-            id_ph = ",".join("?" for _ in id_list)
-            rows = conn.execute(
-                f"SELECT {sel_cols} FROM chunks WHERE id IN ({id_ph}) AND compartment IN ({c_ph}) AND validity = 'active' AND LOWER(path) NOT LIKE '%inbox%'",
-                [*id_list, *allowed],
-            ).fetchall()
-        elif not tokens:
-            rows = conn.execute(
-                f"""
-                SELECT {sel_cols} FROM chunks
-                WHERE compartment IN ({c_ph})
-                  AND validity = 'active'
-                  AND LOWER(path) NOT LIKE '%inbox%'
-                  AND (path = ? OR path = ?)
-                LIMIT 20
-                """,
-                [*allowed, dpo_rel, anti_rel],
-            ).fetchall()
-        else:
-            rows = []
-
-        if style_limit > 0 and "style" in allowed:
+        with _acquire_readonly_db(target_db) as conn:
+            c_ph = ",".join("?" for _ in allowed)
+            bm25_scores: dict[int, float] = {}
             if tokens:
+                fts_expr = _fts_expr(tokens)
                 try:
-                    for r in conn.execute(
-                        """
+                    sql_fts = f"""
                         SELECT c.id, bm25(chunks_fts) AS bscore
                         FROM chunks_fts
                         JOIN chunks c ON chunks_fts.rowid = c.id
                         WHERE chunks_fts MATCH ?
-                          AND c.compartment = 'style'
+                          AND c.compartment IN ({c_ph})
                           AND c.validity = 'active'
                           AND LOWER(c.path) NOT LIKE '%inbox%'
+                          AND (c.path = ? OR c.path = ?)
                         ORDER BY bscore ASC
-                        LIMIT 20
-                        """,
-                        [_fts_expr(tokens)],
-                    ).fetchall():
-                        style_bm25[r["id"]] = max(0.0, -float(r["bscore"]))
+                        LIMIT 40
+                    """
+                    for r in conn.execute(sql_fts, [fts_expr, *allowed, dpo_rel, anti_rel]).fetchall():
+                        bm25_scores[r["id"]] = max(0.0, -float(r["bscore"]))
                 except sqlite3.OperationalError as e:
-                    sys.stderr.write(f"[mnemosine] L5 style FTS warning: {e}\n")
-            if style_bm25:
-                s_ids = list(style_bm25.keys())
-                s_ph = ",".join("?" for _ in s_ids)
-                style_rows = conn.execute(
-                    f"SELECT {sel_cols} FROM chunks WHERE id IN ({s_ph}) AND compartment = 'style' AND validity = 'active' AND LOWER(path) NOT LIKE '%inbox%'",
-                    s_ids,
+                    sys.stderr.write(f"[mnemosine] L5 FTS warning: {e}\n")
+
+            sel_cols = "id, path, compartment, heading, line_start, line_end, validity, utility, text"
+            if bm25_scores:
+                id_list = list(bm25_scores.keys())
+                id_ph = ",".join("?" for _ in id_list)
+                rows = conn.execute(
+                    f"SELECT {sel_cols} FROM chunks WHERE id IN ({id_ph}) AND compartment IN ({c_ph}) AND validity = 'active' AND LOWER(path) NOT LIKE '%inbox%'",
+                    [*id_list, *allowed],
+                ).fetchall()
+            elif not tokens:
+                rows = conn.execute(
+                    f"""
+                    SELECT {sel_cols} FROM chunks
+                    WHERE compartment IN ({c_ph})
+                      AND validity = 'active'
+                      AND LOWER(path) NOT LIKE '%inbox%'
+                      AND (path = ? OR path = ?)
+                    LIMIT 20
+                    """,
+                    [*allowed, dpo_rel, anti_rel],
                 ).fetchall()
             else:
-                style_rows = conn.execute(
-                    f"SELECT {sel_cols} FROM chunks WHERE compartment = 'style' AND validity = 'active' AND LOWER(path) NOT LIKE '%inbox%' ORDER BY COALESCE(utility, 1.0) DESC, id ASC LIMIT 12"
-                ).fetchall()
-    finally:
-        conn.close()
+                rows = []
+
+            if style_limit > 0 and "style" in allowed:
+                if tokens:
+                    try:
+                        for r in conn.execute(
+                            """
+                            SELECT c.id, bm25(chunks_fts) AS bscore
+                            FROM chunks_fts
+                            JOIN chunks c ON chunks_fts.rowid = c.id
+                            WHERE chunks_fts MATCH ?
+                              AND c.compartment = 'style'
+                              AND c.validity = 'active'
+                              AND LOWER(c.path) NOT LIKE '%inbox%'
+                            ORDER BY bscore ASC
+                            LIMIT 20
+                            """,
+                            [_fts_expr(tokens)],
+                        ).fetchall():
+                            style_bm25[r["id"]] = max(0.0, -float(r["bscore"]))
+                    except sqlite3.OperationalError as e:
+                        sys.stderr.write(f"[mnemosine] L5 style FTS warning: {e}\n")
+                if style_bm25:
+                    s_ids = list(style_bm25.keys())
+                    s_ph = ",".join("?" for _ in s_ids)
+                    style_rows = conn.execute(
+                        f"SELECT {sel_cols} FROM chunks WHERE id IN ({s_ph}) AND compartment = 'style' AND validity = 'active' AND LOWER(path) NOT LIKE '%inbox%'",
+                        s_ids,
+                    ).fetchall()
+                else:
+                    style_rows = conn.execute(
+                        f"SELECT {sel_cols} FROM chunks WHERE compartment = 'style' AND validity = 'active' AND LOWER(path) NOT LIKE '%inbox%' ORDER BY COALESCE(utility, 1.0) DESC, id ASC LIMIT 12"
+                    ).fetchall()
+    except FileNotFoundError:
+        return {"task": task, "register": norm_reg, "dpo_pairs": [], "antibodies": [], "style_rules": [], "tokens_est": 0}
 
     max_bm = max(bm25_scores.values()) if bm25_scores else 1.0
     if max_bm <= 1e-9:
@@ -3021,6 +3175,7 @@ def save_fact(
                     "secrets_redacted": total_secrets,
                     "duplicate": True,
                 }
+        invalidate_ro_pool(dest_db)
         conn = connect_db(dest_db)
         try:
             prev_sha, start_line = _snapshot_file_for_append(dest, cfg, use_emb)
@@ -3098,6 +3253,7 @@ def save_episode(
         f"- **Status:** {status} | scope: global_rule\n"
     )
     with fsio.file_lock(dest):
+        invalidate_ro_pool(target_db)
         conn = connect_db(target_db)
         try:
             prev_sha, start_line = _snapshot_file_for_append(dest, cfg, use_emb)
@@ -3177,6 +3333,7 @@ def log_dpo_pair(
                 except json.JSONDecodeError:
                     continue
             idx = max(max_id + 1, len(lines_nonempty) + 1)
+        invalidate_ro_pool(target_db)
         conn = connect_db(target_db)
         try:
             obj = {
