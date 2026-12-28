@@ -68,6 +68,36 @@ semantic versioning.
 - Optional `drift_extra_roots` config key for resolving cross-repo paths plus
   1st-level mentioned subproject resolution in `drift_scan` (`papelera/` and
   `__pycache__/` skipped).
+- Technical reference guides `docs/architecture.md`,
+  `docs/mcp-and-cli-reference.md`, and `docs/security-and-isolation.md` updated
+  to `v0.5.0` and included in repository Markdown validation checks.
+
+### Changed
+
+- Applied 7 profiled performance optimizations across core retrieval, discovery,
+  maintenance, and validation (plus `7` regression/isolation tests in
+  `tests/test_v050_optimizations.py`, bringing the suite to `191` tests):
+  - `os.scandir` recursive discovery reusing `DirEntry.stat()` without
+    `resolve()` on regular files plus `lru_cache(64)` compiled compartment rules
+    and fast-path `_normalize_rel_mem_path` (`80x classify_compartment`:
+    `80.09 -> 2.41 ms`; `list_source_files`: `285.63 -> 13.49 ms`; cold
+    dirty-check: `295.32 -> 18.84 ms` on Windows OneDrive NTFS).
+  - Lazy `urllib` imports and lazy compilation of `_SECRET_PATTERNS` in
+    `security.py` via PEP 562 `__getattr__` (`import mnemosine.security`:
+    `271.87 -> 113.93 ms`; `session_start.py` cold: `322.04 -> 220.98 ms`).
+  - Single-pass `.docx` ZIP/XML parsing sharing `word/document.xml` between
+    block extraction and structural checks (`150`-paragraph `.docx`:
+    `87.55/98.76 -> 60.54/68.20 ms`).
+  - Exact rare-token Jaccard prefix-filtering in `maintenance.py`
+    `_find_near_duplicates()`, removing the 400-chunk cap per compartment
+    (`run_gc(dry_run=True)`: `189.68 -> 107.33 ms`).
+  - Pure-ASCII fast-paths plus bounded `lru_cache(4096)` in
+    `style_detect._norm_basic` and `security.normalize_text` (`CHANGELOG.md`
+    validate+detect: `49.95 -> 44.98 ms`).
+  - Cached token regexes (`lru_cache(2048)`), substring pre-filter, and opt-in
+    `ReadOnlyConnPool` (`contextvars`, active in `mcp_server.main()`,
+    invalidated before writes/`VACUUM`/quarantine; warm search:
+    `15.06 -> 11.45 ms` unpooled, `6.62 ms` pooled).
 
 ### Fixed
 

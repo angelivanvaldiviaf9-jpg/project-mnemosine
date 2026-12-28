@@ -148,6 +148,9 @@ class TestV050XlsxAndMarkup(unittest.TestCase):
             REPO_ROOT / "README.es.md",
             REPO_ROOT / "CHANGELOG.md",
             REPO_ROOT / "docs" / "configuration.md",
+            REPO_ROOT / "docs" / "architecture.md",
+            REPO_ROOT / "docs" / "mcp-and-cli-reference.md",
+            REPO_ROOT / "docs" / "security-and-isolation.md",
         ]
         for fp in main_docs:
             res = validator.validate_file(str(fp), profile="academic")

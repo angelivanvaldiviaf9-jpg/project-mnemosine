@@ -112,7 +112,7 @@ mnemosine consolidate --batch-queue --extract-only --config .mnemosine/mnemosine
 ```
 Every command is also reachable as `python -m mnemosine <command>`.
 
-Reference: [`docs/configuration.md`](./docs/configuration.md) covers every config key, environment variable, the runtime state directory, and the isolation rules; [`CHANGELOG.md`](./CHANGELOG.md) tracks behaviour changes.
+Reference: [`docs/architecture.md`](./docs/architecture.md) describes the 5-layer design and SQLite schema, [`docs/mcp-and-cli-reference.md`](./docs/mcp-and-cli-reference.md) documents every MCP tool and CLI command, [`docs/security-and-isolation.md`](./docs/security-and-isolation.md) details trust boundaries and hardening, [`docs/configuration.md`](./docs/configuration.md) covers every config key and environment variable, and [`CHANGELOG.md`](./CHANGELOG.md) tracks behaviour changes.
 
 ---
 
@@ -134,7 +134,7 @@ Project Mnemosine ships as a universal memory engine first. Style and coursework
 
 ## Verified Benchmark & Test Results (`v0.5.0` / `Gen 3`)
 
-Run `python -W default -m unittest discover -s tests` for all **184** unit, security, concurrency, recovery, hook, evolution, telemetry, adoption, efficiency, calibration, maintenance, and adversarial suites (run in CI on Ubuntu and Windows across Python `3.10`-`3.13`, plus wheel builds and out-of-repo `pip install` + MCP smoke tests). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`) on Windows NTFS:
+Run `python -W default -m unittest discover -s tests` for all **191** unit, security, concurrency, recovery, hook, evolution, telemetry, adoption, efficiency, calibration, maintenance, performance, and adversarial suites (run in CI on Ubuntu and Windows across Python `3.10`-`3.13`, plus wheel builds and out-of-repo `pip install` + MCP smoke tests). Benchmark measured in isolated temporary directories on `examples/` with pure SQLite FTS5 (`9` files, `36` chunks across `academic`, `style`, `technical`, and isolated `personal`) on Windows NTFS:
 
 | Suite | Scope | Result (`v0.5.0`) |
 |---|---|---|
@@ -158,7 +158,7 @@ Run `python -W default -m unittest discover -s tests` for all **184** unit, secu
 | Latency with `record_usage=True` (Win NTFS) | n/a | `15.43 ms` | `15.83 ms` |
 | Avg latency without usage (pure FTS5) | `3.96 ms` | `5.89 ms` Win NTFS | `5.40 ms` Win NTFS |
 | Physical isolation leaks | `0` | `0` (`personal_in_public_db: 0`) | `0` (`personal_in_public_db: 0`) |
-| Automated test count | Baseline CI suite | `125/125` (`0` `ResourceWarning`) | `184/184` (`0` `ResourceWarning`) |
+| Automated test count | Baseline CI suite | `125/125` (`0` `ResourceWarning`) | `191/191` (`0` `ResourceWarning`) |
 
 ---
 
